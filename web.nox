@@ -1,4 +1,4 @@
-// nox-gpu in a page: the page's own WebGPU, through the functions of the
+// gpu in a page: the page's own WebGPU, through the functions of the
 // module "gpu" that js/gpu.js gives. gpu.nox is the API; this file hands
 // its descriptors to JavaScript as WebGPU's own dictionaries (the GPU...
 // structs below, with WebGPU's names), and its commands one call each.
@@ -436,7 +436,7 @@ heap := proc() -> std.mem.Allocator {
 };
 
 list_of := proc(T: type, n: usize) -> *mut []T {
-    return heap().alloc(T, n).ok orelse std.panic("nox-gpu: no memory for a descriptor's list");
+    return heap().alloc(T, n).ok orelse std.panic("gpu: no memory for a descriptor's list");
 };
 
 format_name := proc(f: gpu.TextureFormat) -> *str {
@@ -494,7 +494,7 @@ take_wait := proc() -> u32 {
             return u32.from(i);
         }
     }
-    std.panic("nox-gpu: 256 GPU answers awaited at once");
+    std.panic("gpu: 256 GPU answers awaited at once");
 };
 
 abandon := proc(slot: u32) {

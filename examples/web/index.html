@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nox-gpu</title>
+<title>gpu</title>
 <style>
   html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 14px system-ui, sans-serif; }
   #app { position: fixed; inset: 0; }
@@ -14,10 +14,10 @@
 <div id="app"></div>
 <div id="note"></div>
 <script type="module">
-// examples/window.nox in a page: media's canvas, nox-gpu's WebGPU.
+// examples/window.nox in a page: media's canvas, gpu's WebGPU.
 // Build (window.js: the program's glue, which loads it):
 //   nox build --target wasm32-freestanding -O fast examples/window.nox -o examples/web/window.wasm --js examples/web/window.js
-// Serve this folder with the compiler's lib/js/nox.js, nox-gpu's
+// Serve this folder with the compiler's lib/js/nox.js, gpu's
 // js/gpu.js, and media's js/media.js and js/media-sound.js beside
 // index.html.
 import { load } from "./window.js";

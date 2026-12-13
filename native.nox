@@ -1,10 +1,10 @@
-// nox-gpu on the desktop: WebGPU's C API (webgpu.h) through wgpu-native,
+// gpu on the desktop: WebGPU's C API (webgpu.h) through wgpu-native,
 // on Vulkan, Metal or Direct3D 12. gpu.nox is the API; this file turns
 // its descriptors into webgpu.h's structs. `w` is the header itself, for
 // what gpu.nox doesn't have (`gpu.backend.w`).
 //
 // wgpu-native (https://github.com/gfx-rs/wgpu-native, v29) comes from
-// nox-gpu's build.nox, fetched for the build's system. Imported by path
+// gpu's build.nox, fetched for the build's system. Imported by path
 // instead of as a package, build with `--cflag -I$WGPU/include
 // -l wgpu_native --cflag -L$WGPU/lib` (and `--cflag -Wl,-rpath,$WGPU/lib`),
 // $WGPU an unpacked release.
@@ -210,7 +210,7 @@ take_wait := proc() -> u32 {
             return u32.from(i);
         }
     }
-    std.panic("nox-gpu: 256 GPU answers awaited at once");
+    std.panic("gpu: 256 GPU answers awaited at once");
 };
 
 abandon := proc(slot: u32) {
@@ -439,7 +439,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
             break;
         }
     }
-    index := place? orelse std.panic("nox-gpu: more than 32 devices");
+    index := place? orelse std.panic("gpu: more than 32 devices");
     device_error_counts[index] mut&.store(0, .relaxed);
     desc := std.mem.zeroes(w.WGPUDeviceDescriptor);
     desc.label = view(options*.label);
@@ -606,12 +606,12 @@ buffer_map_start := proc(b: Buffer, mode: gpu.MapMode, offset: u64, size: u64) -
 };
 
 buffer_read := proc(b: Buffer, offset: u64, out: *mut []u8) {
-    mapped := ([*]u8).from(w.wgpuBufferGetConstMappedRange(b, offset, out.len)? orelse std.panic("nox-gpu: Buffer.read: those bytes aren't mapped"));
+    mapped := ([*]u8).from(w.wgpuBufferGetConstMappedRange(b, offset, out.len)? orelse std.panic("gpu: Buffer.read: those bytes aren't mapped"));
     std.mem.copy(out, mapped[0..out.len]);
 };
 
 buffer_write := proc(b: Buffer, offset: u64, bytes: *[]u8) {
-    mapped := ([*mut]u8).from(w.wgpuBufferGetMappedRange(b, offset, bytes.len)? orelse std.panic("nox-gpu: Buffer.write: those bytes aren't mapped for writing"));
+    mapped := ([*mut]u8).from(w.wgpuBufferGetMappedRange(b, offset, bytes.len)? orelse std.panic("gpu: Buffer.write: those bytes aren't mapped for writing"));
     std.mem.copy(mapped[0..bytes.len], bytes);
 };
 
@@ -730,7 +730,7 @@ ENTRIES := 64;
 device_bind_group_layout := proc(d: Device, label: *str, entries: *[]gpu.LayoutEntry) -> BindGroupLayout {
     out: [ENTRIES]w.WGPUBindGroupLayoutEntry;
     if entries.len > ENTRIES {
-        std.panic("nox-gpu: more than 64 entries in a bind group layout");
+        std.panic("gpu: more than 64 entries in a bind group layout");
     }
     for e: in entries, o: in out mut&[0..entries.len] {
         o* = std.mem.zeroes(w.WGPUBindGroupLayoutEntry);
@@ -780,7 +780,7 @@ pipeline_layout_drop := proc(l: PipelineLayout) {
 device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entries: *[]gpu.BindGroupEntry) -> BindGroup {
     out: [ENTRIES]w.WGPUBindGroupEntry;
     if entries.len > ENTRIES {
-        std.panic("nox-gpu: more than 64 entries in a bind group");
+        std.panic("gpu: more than 64 entries in a bind group");
     }
     for e: in entries, o: in out mut&[0..entries.len] {
         o* = std.mem.zeroes(w.WGPUBindGroupEntry);
@@ -809,7 +809,7 @@ CONSTANTS := 32;
 constants_of := proc(list: *[]gpu.Constant) -> [CONSTANTS]w.WGPUConstantEntry {
     out: [CONSTANTS]w.WGPUConstantEntry = undefined;
     if list.len > CONSTANTS {
-        std.panic("nox-gpu: more than 32 pipeline constants");
+        std.panic("gpu: more than 32 pipeline constants");
     }
     for c: in list, o: in out mut&[0..list.len] {
         o* = .{ .nextInChain = null, .key = view(c*.key), .value = c*.value };
@@ -858,11 +858,11 @@ device_render_pipeline := proc(d: Device, desc: *gpu.RenderPipelineDescriptor) -
     v := desc*.vertex&;
     vertex_constants := constants_of(v*.constants);
     if v*.buffers.len > VERTEX_BUFFERS {
-        std.panic("nox-gpu: more than 8 vertex buffers");
+        std.panic("gpu: more than 8 vertex buffers");
     }
     for b: in v*.buffers, i: usize in 0.. {
         if b*.attributes.len > ATTRIBUTES {
-            std.panic("nox-gpu: more than 16 attributes in a vertex buffer");
+            std.panic("gpu: more than 16 attributes in a vertex buffer");
         }
         for a: in b*.attributes, o: in attributes[i] mut&[0..b*.attributes.len] {
             o* = .{ .nextInChain = null, .format = VERTEX_FORMAT[gpu.VertexFormat.tag_of(a*.format)], .offset = a*.offset, .shaderLocation = a*.location };
@@ -908,7 +908,7 @@ device_render_pipeline := proc(d: Device, desc: *gpu.RenderPipelineDescriptor) -
     if desc*.fragment? => f: {
         fragment_constants = constants_of(f.constants);
         if f.targets.len > TARGETS {
-            std.panic("nox-gpu: more than 8 colour targets");
+            std.panic("gpu: more than 8 colour targets");
         }
         for t: in f.targets, i: usize in 0.. {
             targets[i] = std.mem.zeroes(w.WGPUColorTargetState);
@@ -1061,7 +1061,7 @@ compute_end := proc(p: ComputePass) {
 encoder_render_pass := proc(e: CommandEncoder, desc: *gpu.RenderPassDescriptor) -> RenderPass {
     colors: [TARGETS]w.WGPURenderPassColorAttachment = undefined;
     if desc*.colors.len > TARGETS {
-        std.panic("nox-gpu: more than 8 colour attachments");
+        std.panic("gpu: more than 8 colour attachments");
     }
     for c: in desc*.colors, o: in colors mut&[0..desc*.colors.len] {
         o* = std.mem.zeroes(w.WGPURenderPassColorAttachment);
@@ -1181,7 +1181,7 @@ queue_drop := proc(q: Queue) {
 queue_submit := proc(q: Queue, commands: *[]gpu.CommandBuffer) {
     raw: [16]CommandBuffer = undefined;
     if commands.len > raw.len {
-        std.panic("nox-gpu: more than 16 command buffers in one submit");
+        std.panic("gpu: more than 16 command buffers in one submit");
     }
     for c: in commands, r: in raw mut&[0..commands.len] {
         r* = c*.raw;

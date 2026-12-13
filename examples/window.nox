@@ -1,6 +1,6 @@
 // A window (media's) with a triangle the GPU draws, turning. The
-// window's `std.WindowHandle` goes to nox-gpu as it is: neither library
-// imports the other. The media library must sit next to nox-gpu
+// window's `std.WindowHandle` goes to gpu as it is: neither library
+// imports the other. The media library must sit next to gpu
 // (../../media/).
 //
 //     nox run examples/window.nox WGPU_FLAGS           (Escape or the close button quits)
@@ -140,7 +140,7 @@ main := proc() -> i32 {
     if args.len >= 2 {
         stop_after = usize.parse(args[1]*, 10).ok orelse 0;
     }
-    switch media.Window.open(.{ .title = "nox-gpu"&, .size = [640, 480] }) {
+    switch media.Window.open(.{ .title = "gpu"&, .size = [640, 480] }) {
         .ok => win: do {
             switch App.new(win, stop_after) {
                 .ok => a: do { app = a }

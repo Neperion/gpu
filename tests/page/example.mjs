@@ -1,5 +1,5 @@
 // Plays examples/web (examples/window.nox in a page: media's canvas,
-// nox-gpu's WebGPU) in headless Chrome for two seconds, then presses
+// gpu's WebGPU) in headless Chrome for two seconds, then presses
 // Escape: the program must have drawn frames without a GPU error.
 //
 //   node tests/page/example.mjs NOX.JS MEDIA
@@ -54,5 +54,5 @@ const end = logs.map((l) => /^(\d+) frames, GPU errors: (\d+)$/.exec(l)).find((m
 const frames = end ? Number(end[1]) : 0;
 console.log(`canvas ${JSON.stringify(canvas)}, running ${running}, stopped by Escape ${stopped}, ${frames} frames`);
 const ok = running && stopped && canvas && end && frames >= 10 && end[2] === "0"
-    && !logs.some((l) => l.startsWith("page error") || l.startsWith("nox-gpu:"));
+    && !logs.some((l) => l.startsWith("page error") || l.startsWith("gpu:"));
 process.exit(ok ? 0 : 1);

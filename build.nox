@@ -1,4 +1,4 @@
-// nox-gpu's own packages: wgpu-native, the desktop's WebGPU, one release
+// gpu's own packages: wgpu-native, the desktop's WebGPU, one release
 // for each system (a page uses the browser's WebGPU and needs none).
 // Its C header is `webgpu/wgpu.h` under `include`, its library
 // `wgpu_native` under `lib`. Windows: the MinGW build (the DLL goes next

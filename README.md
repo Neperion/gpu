@@ -1,4 +1,4 @@
-# nox-gpu
+# gpu
 
 The GPU for Nox programs, shaped like [WebGPU](https://www.w3.org/TR/webgpu/):
 one API on the desktop and in a page, with timers for passes. Shaders are
@@ -13,13 +13,13 @@ WGSL.
 
 ## Use
 
-nox-gpu is a package (the compiler's tooling.md, "Packages"): the
+gpu is a package (the compiler's tooling.md, "Packages"): the
 program's `build.nox` names it, and `import("gpu")` loads it.
 
 ```nox
 // build.nox, beside the program (or in a folder above it)
 deps := .{
-    .gpu = .{ .path = "../nox-gpu" },
+    .gpu = .{ .path = "../gpu" },
 };
 ```
 
@@ -147,7 +147,7 @@ The device must be asked for it: `adapter.device(s, .{ .features = [gpu.Feature{
 ### Desktop
 
 wgpu-native comes from
-[its releases](https://github.com/gfx-rs/wgpu-native/releases): nox-gpu's
+[its releases](https://github.com/gfx-rs/wgpu-native/releases): gpu's
 `build.nox` names v29 for x86_64 and aarch64 Linux, x86_64 Windows (the
 MinGW build) and x86_64 and aarch64 macOS, each with its SHA-256. The
 first build for a system downloads it into the compiler's cache; every
@@ -155,8 +155,8 @@ build then adds its header folder, its library and the run-time path by
 itself:
 
 ```sh
-nox run app.nox              # a program whose build.nox names nox-gpu
-nox run tests/compute.nox    # nox-gpu's own tests and examples, in its folder
+nox run app.nox              # a program whose build.nox names gpu
+nox run tests/compute.nox    # gpu's own tests and examples, in its folder
 ```
 
 On Windows the program finds `wgpu_native.dll` beside it or on the PATH:
@@ -206,7 +206,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
 
-Desktop: `nox run tests/X.nox` in nox-gpu's folder. Without a GPU, Mesa's lavapipe
+Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
 (`VK_ICD_FILENAMES=.../lvp_icd.json`) runs them on the processor.
 
 Page: build each with its glue beside it,

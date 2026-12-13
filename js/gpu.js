@@ -1,4 +1,4 @@
-// gpu.js: the page's half of nox-gpu (web.nox): the functions of the
+// gpu.js: the page's half of gpu (web.nox): the functions of the
 // module "gpu", one each, over the browser's WebGPU. The program is built
 // with `--js app.js`, and that glue calls them with JavaScript's own
 // values: WebGPU's objects themselves, descriptors as WebGPU's
@@ -80,7 +80,7 @@ export class Gpu {
         this.errors.set(device, 0);
         const counted = (event) => {
             this.errors.set(device, (this.errors.get(device) ?? 0) + 1);
-            this.log(`nox-gpu: ${event.error?.message ?? event.error ?? event}`);
+            this.log(`gpu: ${event.error?.message ?? event.error ?? event}`);
         };
         if (typeof device.addEventListener === "function") {
             device.addEventListener("uncapturederror", counted);
@@ -88,7 +88,7 @@ export class Gpu {
             device.onuncapturederror = counted;
         }
         device.lost?.then((info) => {
-            if (info.reason !== "destroyed") this.log(`nox-gpu: the device was lost: ${info.message}`);
+            if (info.reason !== "destroyed") this.log(`gpu: the device was lost: ${info.message}`);
         });
     }
 
@@ -121,7 +121,7 @@ export class Gpu {
                             self.answer(word, DONE, out, device);
                         },
                         (e) => {
-                            self.log(`nox-gpu: no device: ${e.message ?? e}`);
+                            self.log(`gpu: no device: ${e.message ?? e}`);
                             self.answer(word, FAILED);
                         });
                 },
@@ -170,19 +170,19 @@ export class Gpu {
                         },
                         (e) => {
                             // (not when it was given up: unmapped or destroyed first)
-                            if (e?.name !== "AbortError") self.log(`nox-gpu: no mapping: ${e.message ?? e}`);
+                            if (e?.name !== "AbortError") self.log(`gpu: no mapping: ${e.message ?? e}`);
                             self.answer(word, FAILED);
                         });
                 },
                 read_mapped(buffer, offset, into) {
                     const m = self.mapped.get(buffer);
-                    if (!m) throw new Error("nox-gpu: the buffer read isn't mapped");
+                    if (!m) throw new Error("gpu: the buffer read isn't mapped");
                     const at = offset - m.base;
                     into.set(m.bytes.subarray(at, at + into.length));
                 },
                 write_mapped(buffer, offset, data) {
                     const m = self.mapped.get(buffer);
-                    if (!m) throw new Error("nox-gpu: the buffer written isn't mapped");
+                    if (!m) throw new Error("gpu: the buffer written isn't mapped");
                     m.bytes.set(data, offset - m.base);
                 },
                 unmap(buffer) {
@@ -227,7 +227,7 @@ export class Gpu {
                     queue.onSubmittedWorkDone().then(
                         () => self.answer(word, DONE),
                         (e) => {
-                            self.log(`nox-gpu: the queue's work wasn't done: ${e.message ?? e}`);
+                            self.log(`gpu: the queue's work wasn't done: ${e.message ?? e}`);
                             self.answer(word, FAILED);
                         });
                 },
@@ -246,7 +246,7 @@ export class Gpu {
                     try {
                         return surface.context.getCurrentTexture();
                     } catch (e) {
-                        self.log(`nox-gpu: no texture to draw in: ${e.message ?? e}`);
+                        self.log(`gpu: no texture to draw in: ${e.message ?? e}`);
                         return null;
                     }
                 },

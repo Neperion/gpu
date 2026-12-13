@@ -1,10 +1,10 @@
-// nox-gpu: the GPU, shaped like WebGPU (https://www.w3.org/TR/webgpu/),
+// gpu: the GPU, shaped like WebGPU (https://www.w3.org/TR/webgpu/),
 // one API for the desktop and for pages. On the desktop it runs on
 // wgpu-native (Vulkan, Metal or Direct3D 12 underneath: native.nox); in a
 // page, built for wasm32-freestanding with `--js app.js`, on the page's
 // own WebGPU (web.nox, with js/gpu.js). Shaders are WGSL.
 //
-//   gpu := import("gpu");              (build.nox: `.gpu = .{ .path = "../nox-gpu" }`)
+//   gpu := import("gpu");              (build.nox: `.gpu = .{ .path = "../gpu" }`)
 //
 //   s := std.Stream.blocking();
 //   instance := gpu.Instance.new();
