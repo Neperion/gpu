@@ -1,0 +1,50 @@
+// GPU timers: a compute pass that does some work, timed over ten frames.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+
+SHADER := builtin.read_file("timer.wgsl");
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    if !adapter.has(.timestamp_query) {
+        println("skipped: the adapter can't time passes");
+        return .ok;
+    }
+    device := try adapter.device(s, .{ .features = [gpu.Feature{ .timestamp_query }]& });
+    defer device.drop();
+    timer := Timer_of(device);
+    defer timer mut&.drop();
+
+    data := device.buffer(.{ .size = 4 * 65536, .usage = .{ .storage = true } });
+    module := device.shader("busy"&, SHADER&);
+    pipeline := device.compute_pipeline(.{ .module = module });
+    group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+    for frame: in 0..10 {
+        encoder := device.encoder();
+        for label: in ["short"&, "long"&]&[..] {
+            pass := encoder.compute_pass(.{ .timestamps = timer mut&.span(label*) });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group);
+            pass.dispatch(16 if label*.eq("short"&) else 1024);
+            pass.end();
+        }
+        timer mut&.resolve(encoder);
+        device.queue.submit([encoder.finish()]&);
+        timer mut&.collect();
+    }
+    try timer mut&.flush(s);
+    short := timer&.mean("short"&)? orelse 0.0;
+    long := timer&.mean("long"&)? orelse 0.0;
+    println(f"timed: short {short > 0.0}, long {long > short}, errors {device.errors()}");
+    return .ok;
+};
+
+Timer_of := proc(device: gpu.Device) -> gpu.Timer {
+    return gpu.Timer.new(device)? orelse std.panic("no timer");
+};

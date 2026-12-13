@@ -1,0 +1,160 @@
+// A window (media's) with a triangle the GPU draws, turning. The
+// window's `std.WindowHandle` goes to nox-gpu as it is: neither library
+// imports the other. The media library must sit next to nox-gpu
+// (../../media/).
+//
+//     nox run examples/window.nox WGPU_FLAGS           (Escape or the close button quits)
+//     nox run examples/window.nox WGPU_FLAGS -- 100    (stops after 100 frames)
+//
+// WGPU_FLAGS: wgpu-native's, as in the README. In a page: examples/web/.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+media := import("../../media/media.nox");
+gpu := import("../gpu.nox");
+
+SHADER := builtin.read_file("window.wgsl");
+
+App := struct {
+    win: media.Window,
+    instance: gpu.Instance,
+    surface: gpu.Surface,
+    adapter: gpu.Adapter,
+    device: gpu.Device,
+    format: gpu.TextureFormat,
+    pipeline: gpu.RenderPipeline,
+    time: gpu.Buffer,
+    group: gpu.BindGroup,
+    start: f64,
+    frame: usize = 0,
+    stop_after: usize = 0,
+};
+
+// The GPU's half: a surface in the window, a device, the pipeline.
+App.new := proc(win: media.Window, stop_after: usize) -> Result(gpu.Error, Self) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    surface := try instance.surface(win&.handle());
+    adapter := try instance.adapter(s, .{ .surface = surface });
+    device := try adapter.device(s, .{ .label = "window"& });
+    format := surface.preferred_format(adapter);
+    size := win&.size();
+    surface.configure(device, .{ .format = format, .width = size[0], .height = size[1] });
+
+    module := device.shader("window"&, SHADER&);
+    defer module.drop();
+    pipeline := device.render_pipeline(.{
+        .label = "triangle"&,
+        .vertex = .{ .module = module, .entry = "vertex"& },
+        .fragment = .{ .module = module, .entry = "fragment"&, .targets = [gpu.ColorTarget{ .format = format }]& },
+    });
+    time := device.buffer(.{ .label = "time"&, .size = 16, .usage = .{ .uniform = true, .copy_dst = true } });
+    layout := pipeline.bind_group_layout(0);
+    defer layout.drop();
+    group := device.bind_group("time"&, layout, [gpu.BindGroupEntry.buffer(0, time)]&);
+    return Self{
+        .win = win,
+        .instance = instance,
+        .surface = surface,
+        .adapter = adapter,
+        .device = device,
+        .format = format,
+        .pipeline = pipeline,
+        .time = time,
+        .group = group,
+        .start = media.seconds(),
+        .stop_after = stop_after,
+    };
+};
+
+// One frame: false to stop.
+App.step := proc(this: *mut Self) -> bool {
+    events: [16]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        switch e* {
+            .quit do { return this.finish() }
+            .key => k: do {
+                if k.down and k.key == .escape { return this.finish() }
+            }
+            .resized => size: do { this.resize(size) }
+            else { }
+        }
+    }
+    switch this*.surface.current_texture() {
+        .ok => texture: do { this.draw(texture) }
+        .err => e: do {
+            if e == .outdated or e == .lost {
+                this.resize(this*.win&.size());     // (configured again)
+            }
+        }
+    }
+    this*.frame += 1;
+    if this*.stop_after > 0 and this*.frame >= this*.stop_after {
+        return this.finish();
+    }
+    return true;
+};
+
+App.draw := proc(this: *mut Self, texture: gpu.Texture) {
+    defer texture.drop();
+    view := texture.view();
+    defer view.drop();
+    seconds: [4]f32 = [f32.from(media.seconds() - this*.start), 0.0, 0.0, 0.0];
+    this*.device.queue.write(this*.time, 0, seconds[..]&);
+    encoder := this*.device.encoder("frame"&);
+    pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view, .clear = .{ .r = 0.02, .g = 0.02, .b = 0.05 } }]& });
+    pass.set_pipeline(this*.pipeline);
+    pass.set_bind_group(0, this*.group);
+    pass.draw(3);
+    pass.end();
+    this*.device.queue.submit([encoder.finish()]&);
+    this*.surface.present();
+};
+
+App.resize := proc(this: *mut Self, size: [2]u32) {
+    if size[0] > 0 and size[1] > 0 { // (not while minimized)
+        this*.surface.configure(this*.device, .{ .format = this*.format, .width = size[0], .height = size[1] });
+    }
+};
+
+App.finish := proc(this: *mut Self) -> bool {
+    println(f"{this*.frame} frames, GPU errors: {this*.device.errors()}");
+    this*.group.drop();
+    this*.time.drop();
+    this*.pipeline.drop();
+    this*.device.drop();
+    this*.adapter.drop();
+    this*.surface.drop();
+    this*.instance.drop();
+    this*.win mut&.close();
+    return false;
+};
+
+// The program's state lives as long as the program: in a page, `main`
+// returns before the first frame.
+static app: App = undefined;
+
+main := proc() -> i32 {
+    stop_after: usize = 0;
+    args := std.process.args();
+    if args.len >= 2 {
+        stop_after = usize.parse(args[1]*, 10).ok orelse 0;
+    }
+    switch media.Window.open(.{ .title = "nox-gpu"&, .size = [640, 480] }) {
+        .ok => win: do {
+            switch App.new(win, stop_after) {
+                .ok => a: do { app = a }
+                .err => why: do {
+                    println(f"no GPU: {why.describe()}");
+                    return 1;
+                }
+            }
+        }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

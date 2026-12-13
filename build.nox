@@ -1,0 +1,19 @@
+// nox-gpu's own packages: wgpu-native, the desktop's WebGPU, one release
+// for each system (a page uses the browser's WebGPU and needs none).
+// Its C header is `webgpu/wgpu.h` under `include`, its library
+// `wgpu_native` under `lib`. Windows: the MinGW build (the DLL goes next
+// to the program, or on the PATH).
+deps := .{
+    .wgpu = .{
+        .include = "include",
+        .lib = "lib",
+        .link = "wgpu_native",
+        .targets = .{
+            .@"x86_64-linux" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-x86_64-release.zip", .hash = "sha256-cf614af80f23c6364a13f6569e7ae4ca7367ebf6062e3d3d6e80e205264636b4" },
+            .@"aarch64-linux" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-aarch64-release.zip", .hash = "sha256-d763c855a15ab77d43638769514e4cb24b2ab025928160ffbd8b791b1d5a083f" },
+            .@"x86_64-windows" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-windows-x86_64-gnu-release.zip", .hash = "sha256-a42357359100682b195550d6a7d2fad44415e1f4770b22ef1acb73e7b2039ae5" },
+            .@"x86_64-macos" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-macos-x86_64-release.zip", .hash = "sha256-8201b3b9c05c395b9d3c8bb37d965c0c47c5e53a2e251cf6af04356f01e6c81a" },
+            .@"aarch64-macos" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-macos-aarch64-release.zip", .hash = "sha256-e3e3f6144f9b197b8199681e956391631cfc6d1cef057a1e8c5a1c6aedef5054" },
+        },
+    },
+};

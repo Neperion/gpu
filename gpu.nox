@@ -1,0 +1,1493 @@
+// nox-gpu: the GPU, shaped like WebGPU (https://www.w3.org/TR/webgpu/),
+// one API for the desktop and for pages. On the desktop it runs on
+// wgpu-native (Vulkan, Metal or Direct3D 12 underneath: native.nox); in a
+// page, built for wasm32-freestanding with `--js app.js`, on the page's
+// own WebGPU (web.nox, with js/gpu.js). Shaders are WGSL.
+//
+//   gpu := import("gpu");              (build.nox: `.gpu = .{ .path = "../nox-gpu" }`)
+//
+//   s := std.Stream.blocking();
+//   instance := gpu.Instance.new();
+//   adapter := try instance.adapter(s, .{ });
+//   device := try adapter.device(s, .{ });
+//   buffer := device.buffer(.{ .size = 1024, .usage = .{ .storage = true, .copy_src = true } });
+//   ...
+//   encoder := device.encoder();
+//   pass := encoder.compute_pass();
+//   pass.set_pipeline(pipeline);
+//   pass.set_bind_group(0, group);
+//   pass.dispatch(16);
+//   pass.end();
+//   device.queue.submit([encoder.finish()]&);
+//
+// Names are WebGPU's, written the Nox way: `createBuffer` is
+// `device.buffer`, `"rgba8unorm-srgb"` is `.rgba8unorm_srgb`, `"2d"` is
+// `.d2`, usage flags are structs of bools (`.{ .storage = true }`).
+//
+// What waits takes a Stream (std/stream.nox): getting an adapter and a
+// device, mapping a buffer, waiting for the queue. On the desktop that is
+// any Stream; in a page the program waits by suspending (JSPI), so the
+// page must call it through its glue's `suspending` (tooling.md,
+// "WebAssembly without WASI").
+//
+// Objects are handles: copying one copies the handle. `drop()` lets go of
+// one (the GPU frees the object once nothing uses it); `destroy()` frees a
+// buffer's, texture's or query set's memory at once.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+
+// The backend: a page's WebGPU, or wgpu-native.
+web := builtin.target.arch == .wasm32 and builtin.target.os == .freestanding;
+impl := import("web.nox") if web else import("native.nox");
+
+export {
+    Error,
+    Instance,
+    Adapter,
+    Device,
+    Queue,
+    Buffer,
+    Pending,
+    Texture,
+    TextureView,
+    Sampler,
+    ShaderModule,
+    BindGroupLayout,
+    PipelineLayout,
+    BindGroup,
+    ComputePipeline,
+    RenderPipeline,
+    CommandEncoder,
+    CommandBuffer,
+    ComputePass,
+    RenderPass,
+    QuerySet,
+    Surface,
+    SurfaceError,
+    Timer,
+    // descriptors and the values in them
+    AdapterOptions,
+    DeviceOptions,
+    Limits,
+    BufferDescriptor,
+    BufferUsage,
+    MapMode,
+    TextureDescriptor,
+    TextureUsage,
+    TextureViewDescriptor,
+    Extent3D,
+    Origin3D,
+    SamplerDescriptor,
+    ShaderStages,
+    LayoutEntry,
+    BindingLayout,
+    BufferLayout,
+    TextureLayout,
+    StorageTextureLayout,
+    BindGroupEntry,
+    Resource,
+    BufferRange,
+    Constant,
+    ComputePipelineDescriptor,
+    RenderPipelineDescriptor,
+    VertexState,
+    VertexBufferLayout,
+    VertexAttribute,
+    PrimitiveState,
+    DepthStencilState,
+    StencilFace,
+    MultisampleState,
+    FragmentState,
+    ColorTarget,
+    BlendState,
+    BlendComponent,
+    ColorWrites,
+    ComputePassDescriptor,
+    RenderPassDescriptor,
+    ColorAttachment,
+    DepthStencilAttachment,
+    Color,
+    PassTimestamps,
+    QuerySetDescriptor,
+    TexelCopyBuffer,
+    TexelCopyTexture,
+    TexelLayout,
+    SurfaceConfiguration,
+    PresentMode,
+    // WebGPU's enums
+    PowerPreference,
+    TextureDimension,
+    TextureViewDimension,
+    TextureAspect,
+    TextureFormat,
+    AddressMode,
+    FilterMode,
+    MipmapFilterMode,
+    CompareFunction,
+    BufferBindingType,
+    SamplerBindingType,
+    TextureSampleType,
+    StorageTextureAccess,
+    PrimitiveTopology,
+    FrontFace,
+    CullMode,
+    BlendFactor,
+    BlendOperation,
+    StencilOperation,
+    IndexFormat,
+    VertexFormat,
+    VertexStepMode,
+    LoadOp,
+    StoreOp,
+    QueryType,
+    AlphaMode,
+    Feature,
+    // the backend itself: `gpu.backend.w` is webgpu.h on the desktop
+    backend,
+    is_web,
+}
+
+backend := impl;
+is_web := web;
+
+// ------------------------------------------------------------ errors
+
+Error := union {
+    no_gpu:,             // a page without WebGPU, or whose engine can't wait (no JSPI)
+    no_adapter:,
+    no_device:,
+    no_surface:,
+    map_failed:,
+    lost:,               // the device was lost
+    canceled:,           // the task waiting was canceled
+};
+
+// What the error means, in a few words: `e.describe()`.
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .no_gpu do { return "no WebGPU here"& }
+        .no_adapter do { return "no GPU adapter"& }
+        .no_device do { return "the GPU refused to give a device"& }
+        .no_surface do { return "can't draw to that window"& }
+        .map_failed do { return "a GPU buffer couldn't be mapped"& }
+        .lost do { return "the GPU device was lost"& }
+        .canceled do { return "canceled"& }
+    }
+};
+
+// ------------------------------------------------------------ enums (WebGPU's, in its order)
+
+PowerPreference := union { low_power:, high_performance: };
+TextureDimension := union { d1:, d2:, d3: };
+TextureViewDimension := union { d1:, d2:, d2_array:, cube:, cube_array:, d3: };
+TextureAspect := union { all:, stencil_only:, depth_only: };
+TextureFormat := union {
+    r8unorm:,
+    r8snorm:,
+    r8uint:,
+    r8sint:,
+    r16unorm:,
+    r16snorm:,
+    r16uint:,
+    r16sint:,
+    r16float:,
+    rg8unorm:,
+    rg8snorm:,
+    rg8uint:,
+    rg8sint:,
+    r32uint:,
+    r32sint:,
+    r32float:,
+    rg16unorm:,
+    rg16snorm:,
+    rg16uint:,
+    rg16sint:,
+    rg16float:,
+    rgba8unorm:,
+    rgba8unorm_srgb:,
+    rgba8snorm:,
+    rgba8uint:,
+    rgba8sint:,
+    bgra8unorm:,
+    bgra8unorm_srgb:,
+    rgb9e5ufloat:,
+    rgb10a2uint:,
+    rgb10a2unorm:,
+    rg11b10ufloat:,
+    rg32uint:,
+    rg32sint:,
+    rg32float:,
+    rgba16unorm:,
+    rgba16snorm:,
+    rgba16uint:,
+    rgba16sint:,
+    rgba16float:,
+    rgba32uint:,
+    rgba32sint:,
+    rgba32float:,
+    stencil8:,
+    depth16unorm:,
+    depth24plus:,
+    depth24plus_stencil8:,
+    depth32float:,
+    depth32float_stencil8:,
+    bc1_rgba_unorm:,
+    bc1_rgba_unorm_srgb:,
+    bc2_rgba_unorm:,
+    bc2_rgba_unorm_srgb:,
+    bc3_rgba_unorm:,
+    bc3_rgba_unorm_srgb:,
+    bc4_r_unorm:,
+    bc4_r_snorm:,
+    bc5_rg_unorm:,
+    bc5_rg_snorm:,
+    bc6h_rgb_ufloat:,
+    bc6h_rgb_float:,
+    bc7_rgba_unorm:,
+    bc7_rgba_unorm_srgb:,
+    etc2_rgb8unorm:,
+    etc2_rgb8unorm_srgb:,
+    etc2_rgb8a1unorm:,
+    etc2_rgb8a1unorm_srgb:,
+    etc2_rgba8unorm:,
+    etc2_rgba8unorm_srgb:,
+    eac_r11unorm:,
+    eac_r11snorm:,
+    eac_rg11unorm:,
+    eac_rg11snorm:,
+    astc_4x4_unorm:,
+    astc_4x4_unorm_srgb:,
+    astc_5x4_unorm:,
+    astc_5x4_unorm_srgb:,
+    astc_5x5_unorm:,
+    astc_5x5_unorm_srgb:,
+    astc_6x5_unorm:,
+    astc_6x5_unorm_srgb:,
+    astc_6x6_unorm:,
+    astc_6x6_unorm_srgb:,
+    astc_8x5_unorm:,
+    astc_8x5_unorm_srgb:,
+    astc_8x6_unorm:,
+    astc_8x6_unorm_srgb:,
+    astc_8x8_unorm:,
+    astc_8x8_unorm_srgb:,
+    astc_10x5_unorm:,
+    astc_10x5_unorm_srgb:,
+    astc_10x6_unorm:,
+    astc_10x6_unorm_srgb:,
+    astc_10x8_unorm:,
+    astc_10x8_unorm_srgb:,
+    astc_10x10_unorm:,
+    astc_10x10_unorm_srgb:,
+    astc_12x10_unorm:,
+    astc_12x10_unorm_srgb:,
+    astc_12x12_unorm:,
+    astc_12x12_unorm_srgb:,
+};
+AddressMode := union { clamp_to_edge:, repeat:, mirror_repeat: };
+FilterMode := union { nearest:, linear: };
+MipmapFilterMode := union { nearest:, linear: };
+CompareFunction := union { never:, less:, equal:, less_equal:, greater:, not_equal:, greater_equal:, always: };
+BufferBindingType := union { uniform:, storage:, read_only_storage: };
+SamplerBindingType := union { filtering:, non_filtering:, comparison: };
+TextureSampleType := union { float:, unfilterable_float:, depth:, sint:, uint: };
+StorageTextureAccess := union { write_only:, read_only:, read_write: };
+PrimitiveTopology := union { point_list:, line_list:, line_strip:, triangle_list:, triangle_strip: };
+FrontFace := union { ccw:, cw: };
+CullMode := union { none:, front:, back: };
+BlendFactor := union {
+    zero:,
+    one:,
+    src:,
+    one_minus_src:,
+    src_alpha:,
+    one_minus_src_alpha:,
+    dst:,
+    one_minus_dst:,
+    dst_alpha:,
+    one_minus_dst_alpha:,
+    src_alpha_saturated:,
+    constant:,
+    one_minus_constant:,
+    src1:,
+    one_minus_src1:,
+    src1_alpha:,
+    one_minus_src1_alpha:,
+};
+BlendOperation := union { add:, subtract:, reverse_subtract:, min:, max: };
+StencilOperation := union { keep:, zero:, replace:, invert:, increment_clamp:, decrement_clamp:, increment_wrap:, decrement_wrap: };
+IndexFormat := union { uint16:, uint32: };
+VertexFormat := union {
+    uint8:,
+    uint8x2:,
+    uint8x4:,
+    sint8:,
+    sint8x2:,
+    sint8x4:,
+    unorm8:,
+    unorm8x2:,
+    unorm8x4:,
+    snorm8:,
+    snorm8x2:,
+    snorm8x4:,
+    uint16:,
+    uint16x2:,
+    uint16x4:,
+    sint16:,
+    sint16x2:,
+    sint16x4:,
+    unorm16:,
+    unorm16x2:,
+    unorm16x4:,
+    snorm16:,
+    snorm16x2:,
+    snorm16x4:,
+    float16:,
+    float16x2:,
+    float16x4:,
+    float32:,
+    float32x2:,
+    float32x3:,
+    float32x4:,
+    uint32:,
+    uint32x2:,
+    uint32x3:,
+    uint32x4:,
+    sint32:,
+    sint32x2:,
+    sint32x3:,
+    sint32x4:,
+    unorm10_10_10_2:,
+    unorm8x4_bgra:,
+};
+VertexStepMode := union { vertex:, instance: };
+LoadOp := union { load:, clear: };
+StoreOp := union { store:, discard: };
+QueryType := union { occlusion:, timestamp: };
+AlphaMode := union { opaque:, premultiplied: };
+Feature := union {
+    depth_clip_control:,
+    depth32float_stencil8:,
+    texture_compression_bc:,
+    texture_compression_bc_sliced_3d:,
+    texture_compression_etc2:,
+    texture_compression_astc:,
+    texture_compression_astc_sliced_3d:,
+    timestamp_query:,
+    indirect_first_instance:,
+    shader_f16:,
+    rg11b10ufloat_renderable:,
+    bgra8unorm_storage:,
+    float32_filterable:,
+    float32_blendable:,
+    clip_distances:,
+    dual_source_blending:,
+    subgroups:,
+    primitive_index:,
+};
+// How a window shows its pictures (the desktop's; a page has its own).
+PresentMode := union { fifo:, fifo_relaxed:, immediate:, mailbox: };
+
+// ------------------------------------------------------------ flags
+
+// A struct of bools as WebGPU's bits: each field is the bit of its index.
+flag_bits := proc(T: type, value: T) -> u64 {
+    n: u64 = 0;
+    for f: in T.fields {
+        if f.get(value) {
+            n |= u64.from(1) << f.index;
+        }
+    }
+    return n;
+};
+
+BufferUsage := struct {
+    map_read: bool = false,
+    map_write: bool = false,
+    copy_src: bool = false,
+    copy_dst: bool = false,
+    index: bool = false,
+    vertex: bool = false,
+    uniform: bool = false,
+    storage: bool = false,
+    indirect: bool = false,
+    query_resolve: bool = false,
+};
+
+BufferUsage.bits := proc(self: Self) -> u64 {
+    return flag_bits(Self, self);
+};
+
+TextureUsage := struct {
+    copy_src: bool = false,
+    copy_dst: bool = false,
+    texture_binding: bool = false,
+    storage_binding: bool = false,
+    render_attachment: bool = false,
+};
+
+TextureUsage.bits := proc(self: Self) -> u64 {
+    return flag_bits(Self, self);
+};
+
+ShaderStages := struct {
+    vertex: bool = false,
+    fragment: bool = false,
+    compute: bool = false,
+};
+
+ShaderStages.bits := proc(self: Self) -> u64 {
+    return flag_bits(Self, self);
+};
+
+ColorWrites := struct {
+    red: bool = true,
+    green: bool = true,
+    blue: bool = true,
+    alpha: bool = true,
+};
+
+ColorWrites.bits := proc(self: Self) -> u64 {
+    return flag_bits(Self, self);
+};
+
+MapMode := union { read:, write: };
+
+// ------------------------------------------------------------ instance, adapter, device
+
+Instance := struct { raw: impl.Instance };
+
+// Where adapters and windows' surfaces come from.
+Instance.new := proc() -> Self {
+    return .{ .raw = impl.instance_new() };
+};
+
+Instance.drop := proc(self: Self) {
+    impl.instance_drop(self.raw);
+};
+
+AdapterOptions := struct {
+    power: ?PowerPreference = null,
+    fallback: bool = false,              // the software adapter, if there is one
+    surface: ?Surface = null,            // one that can draw to it (the desktop's choice)
+};
+
+// The best adapter for `options`, or `.no_adapter`.
+Instance.adapter := proc(self: Self, s: std.Stream, options: AdapterOptions) -> Result(Error, Adapter) {
+    switch impl.instance_adapter(self.raw, s, options&) {
+        .ok => raw: do { return Adapter{ .raw = raw } }
+        .err => e: do { return e }
+    }
+};
+
+// A window's surface, from its `std.WindowHandle` (what a window
+// library's `handle()` gives): `.no_surface` for a kind of window this
+// backend can't draw in (a page's canvas on the desktop, an X11 window in
+// a page).
+Instance.surface := proc(self: Self, window: std.WindowHandle) -> Result(Error, Surface) {
+    raw := impl.instance_surface(self.raw, window)? orelse return .no_surface;
+    return Surface{ .raw = raw };
+};
+
+Adapter := struct { raw: impl.Adapter };
+
+Adapter.drop := proc(self: Self) {
+    impl.adapter_drop(self.raw);
+};
+
+// The adapter's name ("NVIDIA GeForce RTX 4070", "llvmpipe"), in `buffer`.
+Adapter.name := proc(self: Self, buffer: *mut []u8) -> *str {
+    return impl.adapter_name(self.raw, buffer);
+};
+
+// The most the adapter allows (ask for them in `DeviceOptions.limits`).
+Adapter.limits := proc(self: Self) -> Limits {
+    return impl.adapter_limits(self.raw);
+};
+
+Adapter.has := proc(self: Self, feature: Feature) -> bool {
+    return impl.adapter_has(self.raw, feature);
+};
+
+DeviceOptions := struct {
+    label: *str = ""&,
+    features: *[]Feature = std.mem.empty(Feature),
+    limits: ?Limits = null,              // null: WebGPU's defaults; `adapter.limits()`: all the adapter has
+};
+
+Adapter.device := proc(self: Self, s: std.Stream, options: DeviceOptions) -> Result(Error, Device) {
+    switch impl.adapter_device(self.raw, s, options&) {
+        .ok => raw: do { return Device{ .raw = raw, .queue = .{ .raw = impl.device_queue(raw) } } }
+        .err => e: do { return e }
+    }
+};
+
+// WebGPU's limits, by its names. `Limits.default()` is what every device
+// has at least.
+Limits := struct {
+    max_texture_dimension_1d: u32 = 8192,
+    max_texture_dimension_2d: u32 = 8192,
+    max_texture_dimension_3d: u32 = 2048,
+    max_texture_array_layers: u32 = 256,
+    max_bind_groups: u32 = 4,
+    max_bind_groups_plus_vertex_buffers: u32 = 24,
+    max_bindings_per_bind_group: u32 = 1000,
+    max_dynamic_uniform_buffers_per_pipeline_layout: u32 = 8,
+    max_dynamic_storage_buffers_per_pipeline_layout: u32 = 4,
+    max_sampled_textures_per_shader_stage: u32 = 16,
+    max_samplers_per_shader_stage: u32 = 16,
+    max_storage_buffers_per_shader_stage: u32 = 8,
+    max_storage_textures_per_shader_stage: u32 = 4,
+    max_uniform_buffers_per_shader_stage: u32 = 12,
+    max_uniform_buffer_binding_size: u64 = 65536,
+    max_storage_buffer_binding_size: u64 = 134217728,
+    min_uniform_buffer_offset_alignment: u32 = 256,
+    min_storage_buffer_offset_alignment: u32 = 256,
+    max_vertex_buffers: u32 = 8,
+    max_buffer_size: u64 = 268435456,
+    max_vertex_attributes: u32 = 16,
+    max_vertex_buffer_array_stride: u32 = 2048,
+    max_inter_stage_shader_variables: u32 = 16,
+    max_color_attachments: u32 = 8,
+    max_color_attachment_bytes_per_sample: u32 = 32,
+    max_compute_workgroup_storage_size: u32 = 16384,
+    max_compute_invocations_per_workgroup: u32 = 256,
+    max_compute_workgroup_size_x: u32 = 256,
+    max_compute_workgroup_size_y: u32 = 256,
+    max_compute_workgroup_size_z: u32 = 64,
+    max_compute_workgroups_per_dimension: u32 = 65535,
+};
+
+Limits.default := proc() -> Self {
+    return .{ };
+};
+
+Device := struct {
+    raw: impl.Device,
+    queue: Queue,
+};
+
+Device.drop := proc(self: Self) {
+    impl.queue_drop(self.queue.raw);
+    impl.device_drop(self.raw);
+};
+
+// What the device was given.
+Device.limits := proc(self: Self) -> Limits {
+    return impl.device_limits(self.raw);
+};
+
+Device.has := proc(self: Self, feature: Feature) -> bool {
+    return impl.device_has(self.raw, feature);
+};
+
+// How many errors the GPU reported so far that no error scope caught
+// (each is printed as it comes: on stderr, or the page's console).
+Device.errors := proc(self: Self) -> u32 {
+    return impl.device_errors(self.raw);
+};
+
+// ------------------------------------------------------------ buffers
+
+BufferDescriptor := struct {
+    label: *str = ""&,
+    size: u64,
+    usage: BufferUsage,
+    mapped: bool = false,                // mapped for writing as it is made (`write`, then `unmap`)
+};
+
+Buffer := struct { raw: impl.Buffer };
+
+Device.buffer := proc(self: Self, d: BufferDescriptor) -> Buffer {
+    return .{ .raw = impl.device_buffer(self.raw, d&) };
+};
+
+Buffer.drop := proc(self: Self) {
+    impl.buffer_drop(self.raw);
+};
+
+// Frees its memory now (it can't be used after).
+Buffer.destroy := proc(self: Self) {
+    impl.buffer_destroy(self.raw);
+};
+
+Buffer.size := proc(self: Self) -> u64 {
+    return impl.buffer_size(self.raw);
+};
+
+// Maps `size` bytes from `offset` (null: up to the end), waiting until the
+// GPU is done with them; then `read` or `write` them, and `unmap`.
+Buffer.map := proc(self: Self, s: std.Stream, mode: MapMode, offset: u64 = 0, size: ?u64 = null) -> Result(Error) {
+    return self.map_start(mode, offset, size).await(s);
+};
+
+// `map` without waiting: the mapping comes later (`Pending`), while the
+// program goes on (a frame that checks each time whether it has come).
+Buffer.map_start := proc(self: Self, mode: MapMode, offset: u64 = 0, size: ?u64 = null) -> Pending {
+    n := size? orelse impl.buffer_size(self.raw) - offset;
+    return .{ .slot = impl.buffer_map_start(self.raw, mode, offset, n) };
+};
+
+// An answer of the GPU on its way: a buffer's mapping (`map_start`) or
+// the queue's work (`Queue.done_start`). `is_done()` says, without
+// waiting, whether it has come; `await(s)` waits for it if it hasn't
+// (std's `Future` has the same names); `poll()` gives it if it has come,
+// else null, without waiting. One `await` or answered `poll` takes the
+// answer (`.map_failed`: the mapping failed) and lets go of it.
+Pending := struct { slot: u32 };
+
+Pending.is_done := proc(self: Self) -> bool {
+    return impl.map_ready(self.slot);
+};
+
+Pending.await := proc(self: Self, s: std.Stream) -> Result(Error) {
+    return impl.finish_map(s, self.slot);
+};
+
+// The answer if it has come, else null (ask again later): for a frame,
+// which mustn't wait.
+Pending.poll := proc(self: Self) -> ?Result(Error) {
+    if !impl.map_ready(self.slot) {
+        return null;
+    }
+    return impl.take_answer(self.slot);
+};
+
+// Gives up on the answer, instead of `await`ing it (a mapping that still
+// comes leaves the buffer mapped: unmap it, or drop the buffer).
+Pending.abandon := proc(self: Self) {
+    impl.abandon(self.slot);
+};
+
+// Copies mapped bytes from `offset` into `out`.
+Buffer.read := proc(self: Self, offset: u64, out: *mut []u8) {
+    impl.buffer_read(self.raw, offset, out);
+};
+
+// Copies `bytes` into the mapped bytes at `offset`.
+Buffer.write := proc(self: Self, offset: u64, bytes: *[]u8) {
+    impl.buffer_write(self.raw, offset, bytes);
+};
+
+Buffer.unmap := proc(self: Self) {
+    impl.buffer_unmap(self.raw);
+};
+
+// ------------------------------------------------------------ textures and samplers
+
+Extent3D := struct { width: u32, height: u32 = 1, depth: u32 = 1 };  // depth: or array layers
+Origin3D := struct { x: u32 = 0, y: u32 = 0, z: u32 = 0 };
+
+TextureDescriptor := struct {
+    label: *str = ""&,
+    size: Extent3D,
+    format: TextureFormat,
+    usage: TextureUsage,
+    dimension: TextureDimension = .d2,
+    mip_levels: u32 = 1,
+    samples: u32 = 1,
+    view_formats: *[]TextureFormat = std.mem.empty(TextureFormat),
+};
+
+Texture := struct { raw: impl.Texture };
+
+Device.texture := proc(self: Self, d: TextureDescriptor) -> Texture {
+    return .{ .raw = impl.device_texture(self.raw, d&) };
+};
+
+Texture.drop := proc(self: Self) {
+    impl.texture_drop(self.raw);
+};
+
+Texture.destroy := proc(self: Self) {
+    impl.texture_destroy(self.raw);
+};
+
+Texture.width := proc(self: Self) -> u32 {
+    return impl.texture_size(self.raw).width;
+};
+
+Texture.height := proc(self: Self) -> u32 {
+    return impl.texture_size(self.raw).height;
+};
+
+Texture.format := proc(self: Self) -> TextureFormat {
+    return impl.texture_format(self.raw);
+};
+
+TextureViewDescriptor := struct {
+    label: *str = ""&,
+    format: ?TextureFormat = null,       // null: the texture's
+    dimension: ?TextureViewDimension = null,
+    aspect: TextureAspect = .all,
+    base_mip: u32 = 0,
+    mip_count: ?u32 = null,              // null: the rest
+    base_layer: u32 = 0,
+    layer_count: ?u32 = null,
+};
+
+TextureView := struct { raw: impl.TextureView };
+
+Texture.view := proc(self: Self, d: TextureViewDescriptor = .{ }) -> TextureView {
+    return .{ .raw = impl.texture_view(self.raw, d&) };
+};
+
+TextureView.drop := proc(self: Self) {
+    impl.view_drop(self.raw);
+};
+
+SamplerDescriptor := struct {
+    label: *str = ""&,
+    address_u: AddressMode = .clamp_to_edge,
+    address_v: AddressMode = .clamp_to_edge,
+    address_w: AddressMode = .clamp_to_edge,
+    mag: FilterMode = .nearest,
+    min: FilterMode = .nearest,
+    mipmap: MipmapFilterMode = .nearest,
+    lod_min: f32 = 0.0,
+    lod_max: f32 = 32.0,
+    compare: ?CompareFunction = null,
+    anisotropy: u16 = 1,
+};
+
+Sampler := struct { raw: impl.Sampler };
+
+Device.sampler := proc(self: Self, d: SamplerDescriptor = .{ }) -> Sampler {
+    return .{ .raw = impl.device_sampler(self.raw, d&) };
+};
+
+Sampler.drop := proc(self: Self) {
+    impl.sampler_drop(self.raw);
+};
+
+// ------------------------------------------------------------ shaders, layouts, bind groups
+
+ShaderModule := struct { raw: impl.ShaderModule };
+
+// A module of WGSL source; its errors are reported as the device's.
+Device.shader := proc(self: Self, label: *str, wgsl: *str) -> ShaderModule {
+    return .{ .raw = impl.device_shader(self.raw, label, wgsl) };
+};
+
+ShaderModule.drop := proc(self: Self) {
+    impl.shader_drop(self.raw);
+};
+
+BufferLayout := struct {
+    kind: BufferBindingType = .uniform,
+    dynamic: bool = false,               // its offset is given with the group
+    min_size: u64 = 0,
+};
+
+TextureLayout := struct {
+    sample_type: TextureSampleType = .float,
+    dimension: TextureViewDimension = .d2,
+    multisampled: bool = false,
+};
+
+StorageTextureLayout := struct {
+    access: StorageTextureAccess = .write_only,
+    format: TextureFormat,
+    dimension: TextureViewDimension = .d2,
+};
+
+BindingLayout := union {
+    buffer: BufferLayout,
+    sampler: SamplerBindingType,
+    texture: TextureLayout,
+    storage_texture: StorageTextureLayout,
+};
+
+LayoutEntry := struct {
+    binding: u32,
+    visibility: ShaderStages,
+    resource: BindingLayout,
+};
+
+// A buffer binding seen by `stages`, of `kind`: the common case.
+LayoutEntry.buffer := proc(binding: u32, stages: ShaderStages, kind: BufferBindingType) -> Self {
+    return .{ .binding = binding, .visibility = stages, .resource = .{ .buffer = .{ .kind = kind } } };
+};
+
+BindGroupLayout := struct { raw: impl.BindGroupLayout };
+
+Device.bind_group_layout := proc(self: Self, label: *str, entries: *[]LayoutEntry) -> BindGroupLayout {
+    return .{ .raw = impl.device_bind_group_layout(self.raw, label, entries) };
+};
+
+BindGroupLayout.drop := proc(self: Self) {
+    impl.bind_group_layout_drop(self.raw);
+};
+
+PipelineLayout := struct { raw: impl.PipelineLayout };
+
+Device.pipeline_layout := proc(self: Self, label: *str, groups: *[]BindGroupLayout) -> PipelineLayout {
+    return .{ .raw = impl.device_pipeline_layout(self.raw, label, groups) };
+};
+
+PipelineLayout.drop := proc(self: Self) {
+    impl.pipeline_layout_drop(self.raw);
+};
+
+BufferRange := struct {
+    buffer: Buffer,
+    offset: u64 = 0,
+    size: ?u64 = null,                   // null: up to the end
+};
+
+Resource := union {
+    buffer: BufferRange,
+    sampler: Sampler,
+    view: TextureView,
+};
+
+BindGroupEntry := struct {
+    binding: u32,
+    resource: Resource,
+};
+
+// A whole buffer at `binding`.
+BindGroupEntry.buffer := proc(binding: u32, buffer: Buffer) -> Self {
+    return .{ .binding = binding, .resource = .{ .buffer = .{ .buffer = buffer } } };
+};
+
+BindGroupEntry.sampler := proc(binding: u32, sampler: Sampler) -> Self {
+    return .{ .binding = binding, .resource = .{ .sampler = sampler } };
+};
+
+BindGroupEntry.view := proc(binding: u32, view: TextureView) -> Self {
+    return .{ .binding = binding, .resource = .{ .view = view } };
+};
+
+BindGroup := struct { raw: impl.BindGroup };
+
+Device.bind_group := proc(self: Self, label: *str, layout: BindGroupLayout, entries: *[]BindGroupEntry) -> BindGroup {
+    return .{ .raw = impl.device_bind_group(self.raw, label, layout.raw, entries) };
+};
+
+BindGroup.drop := proc(self: Self) {
+    impl.bind_group_drop(self.raw);
+};
+
+// ------------------------------------------------------------ pipelines
+
+// A pipeline-overridable constant of the shader (`override` in WGSL).
+Constant := struct { key: *str, value: f64 };
+
+ComputePipelineDescriptor := struct {
+    label: *str = ""&,
+    layout: ?PipelineLayout = null,      // null: "auto", the layout the shader implies
+    module: ShaderModule,
+    entry: ?*str = null,                 // null: the module's only compute entry point
+    constants: *[]Constant = std.mem.empty(Constant),
+};
+
+ComputePipeline := struct { raw: impl.ComputePipeline };
+
+Device.compute_pipeline := proc(self: Self, d: ComputePipelineDescriptor) -> ComputePipeline {
+    return .{ .raw = impl.device_compute_pipeline(self.raw, d&) };
+};
+
+ComputePipeline.drop := proc(self: Self) {
+    impl.compute_pipeline_drop(self.raw);
+};
+
+// The layout of bind group `index`, as the pipeline was made with ("auto":
+// as the shader implies it).
+ComputePipeline.bind_group_layout := proc(self: Self, index: u32) -> BindGroupLayout {
+    return .{ .raw = impl.compute_pipeline_layout(self.raw, index) };
+};
+
+VertexAttribute := struct { format: VertexFormat, offset: u64, location: u32 };
+
+VertexBufferLayout := struct {
+    stride: u64,
+    step: VertexStepMode = .vertex,
+    attributes: *[]VertexAttribute,
+};
+
+VertexState := struct {
+    module: ShaderModule,
+    entry: ?*str = null,
+    constants: *[]Constant = std.mem.empty(Constant),
+    buffers: *[]VertexBufferLayout = std.mem.empty(VertexBufferLayout),
+};
+
+PrimitiveState := struct {
+    topology: PrimitiveTopology = .triangle_list,
+    strip_index: ?IndexFormat = null,
+    front: FrontFace = .ccw,
+    cull: CullMode = .none,
+    unclipped_depth: bool = false,
+};
+
+StencilFace := struct {
+    compare: CompareFunction = .always,
+    fail: StencilOperation = .keep,
+    depth_fail: StencilOperation = .keep,
+    pass: StencilOperation = .keep,
+};
+
+DepthStencilState := struct {
+    format: TextureFormat,
+    depth_write: bool = false,
+    depth_compare: CompareFunction = .always,
+    stencil_front: StencilFace = .{ },
+    stencil_back: StencilFace = .{ },
+    stencil_read_mask: u32 = 0xffff_ffff,
+    stencil_write_mask: u32 = 0xffff_ffff,
+    depth_bias: i32 = 0,
+    depth_bias_slope: f32 = 0.0,
+    depth_bias_clamp: f32 = 0.0,
+};
+
+MultisampleState := struct {
+    count: u32 = 1,
+    mask: u32 = 0xffff_ffff,
+    alpha_to_coverage: bool = false,
+};
+
+BlendComponent := struct {
+    operation: BlendOperation = .add,
+    src: BlendFactor = .one,
+    dst: BlendFactor = .zero,
+};
+
+BlendState := struct {
+    color: BlendComponent = .{ },
+    alpha: BlendComponent = .{ },
+};
+
+// Over what is there, by the source's alpha (premultiplied colours use
+// `.one` for `src`).
+BlendState.alpha_blending := proc() -> Self {
+    over := BlendComponent{ .src = .src_alpha, .dst = .one_minus_src_alpha };
+    return .{ .color = over, .alpha = .{ .src = .one, .dst = .one_minus_src_alpha } };
+};
+
+ColorTarget := struct {
+    format: TextureFormat,
+    blend: ?BlendState = null,
+    write: ColorWrites = .{ },
+};
+
+FragmentState := struct {
+    module: ShaderModule,
+    entry: ?*str = null,
+    constants: *[]Constant = std.mem.empty(Constant),
+    targets: *[]ColorTarget,
+};
+
+RenderPipelineDescriptor := struct {
+    label: *str = ""&,
+    layout: ?PipelineLayout = null,      // null: "auto"
+    vertex: VertexState,
+    primitive: PrimitiveState = .{ },
+    depth_stencil: ?DepthStencilState = null,
+    multisample: MultisampleState = .{ },
+    fragment: ?FragmentState = null,
+};
+
+RenderPipeline := struct { raw: impl.RenderPipeline };
+
+Device.render_pipeline := proc(self: Self, d: RenderPipelineDescriptor) -> RenderPipeline {
+    return .{ .raw = impl.device_render_pipeline(self.raw, d&) };
+};
+
+RenderPipeline.drop := proc(self: Self) {
+    impl.render_pipeline_drop(self.raw);
+};
+
+RenderPipeline.bind_group_layout := proc(self: Self, index: u32) -> BindGroupLayout {
+    return .{ .raw = impl.render_pipeline_layout(self.raw, index) };
+};
+
+// ------------------------------------------------------------ queries
+
+QuerySetDescriptor := struct {
+    label: *str = ""&,
+    kind: QueryType,
+    count: u32,
+};
+
+QuerySet := struct { raw: impl.QuerySet };
+
+Device.query_set := proc(self: Self, d: QuerySetDescriptor) -> QuerySet {
+    return .{ .raw = impl.device_query_set(self.raw, d&) };
+};
+
+QuerySet.drop := proc(self: Self) {
+    impl.query_set_drop(self.raw);
+};
+
+QuerySet.destroy := proc(self: Self) {
+    impl.query_set_destroy(self.raw);
+};
+
+// Which queries of a timestamp set a pass writes as it begins and ends
+// (the device needs `.timestamp_query`).
+PassTimestamps := struct {
+    set: QuerySet,
+    begin: ?u32 = null,
+    end: ?u32 = null,
+};
+
+// ------------------------------------------------------------ commands
+
+CommandEncoder := struct { raw: impl.CommandEncoder };
+CommandBuffer := struct { raw: impl.CommandBuffer };
+
+Device.encoder := proc(self: Self, label: *str = ""&) -> CommandEncoder {
+    return .{ .raw = impl.device_encoder(self.raw, label) };
+};
+
+// The commands recorded, for `queue.submit`; the encoder is done.
+CommandEncoder.finish := proc(self: Self) -> CommandBuffer {
+    return .{ .raw = impl.encoder_finish(self.raw) };
+};
+
+CommandEncoder.copy_buffer_to_buffer := proc(self: Self, source: Buffer, source_offset: u64, dest: Buffer, dest_offset: u64, size: u64) {
+    impl.encoder_copy_buffer(self.raw, source.raw, source_offset, dest.raw, dest_offset, size);
+};
+
+// Where texels sit in a buffer: `bytes_per_row` a multiple of 256 when
+// the encoder copies (null for a single row).
+TexelCopyBuffer := struct {
+    buffer: Buffer,
+    offset: u64 = 0,
+    bytes_per_row: ?u32 = null,
+    rows_per_image: ?u32 = null,
+};
+
+TexelCopyTexture := struct {
+    texture: Texture,
+    mip: u32 = 0,
+    origin: Origin3D = .{ },
+    aspect: TextureAspect = .all,
+};
+
+// Where texels sit in memory given to `queue.write_texture`.
+TexelLayout := struct {
+    offset: u64 = 0,
+    bytes_per_row: ?u32 = null,
+    rows_per_image: ?u32 = null,
+};
+
+CommandEncoder.copy_buffer_to_texture := proc(self: Self, source: TexelCopyBuffer, dest: TexelCopyTexture, size: Extent3D) {
+    impl.encoder_copy_buffer_to_texture(self.raw, source&, dest&, size);
+};
+
+CommandEncoder.copy_texture_to_buffer := proc(self: Self, source: TexelCopyTexture, dest: TexelCopyBuffer, size: Extent3D) {
+    impl.encoder_copy_texture_to_buffer(self.raw, source&, dest&, size);
+};
+
+CommandEncoder.copy_texture_to_texture := proc(self: Self, source: TexelCopyTexture, dest: TexelCopyTexture, size: Extent3D) {
+    impl.encoder_copy_texture_to_texture(self.raw, source&, dest&, size);
+};
+
+// Zeroes `size` bytes from `offset` (null: up to the end).
+CommandEncoder.clear_buffer := proc(self: Self, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
+    impl.encoder_clear_buffer(self.raw, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
+};
+
+// Writes queries' results (u64 each) into `dest` at `offset` (a multiple
+// of 256).
+CommandEncoder.resolve_query_set := proc(self: Self, set: QuerySet, first: u32, count: u32, dest: Buffer, offset: u64) {
+    impl.encoder_resolve_query_set(self.raw, set.raw, first, count, dest.raw, offset);
+};
+
+ComputePassDescriptor := struct {
+    label: *str = ""&,
+    timestamps: ?PassTimestamps = null,
+};
+
+ComputePass := struct { raw: impl.ComputePass };
+
+CommandEncoder.compute_pass := proc(self: Self, d: ComputePassDescriptor = .{ }) -> ComputePass {
+    return .{ .raw = impl.encoder_compute_pass(self.raw, d&) };
+};
+
+ComputePass.set_pipeline := proc(self: Self, pipeline: ComputePipeline) {
+    impl.compute_set_pipeline(self.raw, pipeline.raw);
+};
+
+ComputePass.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dynamic_offsets: *[]u32 = std.mem.empty(u32)) {
+    impl.compute_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
+};
+
+ComputePass.dispatch := proc(self: Self, x: u32, y: u32 = 1, z: u32 = 1) {
+    impl.compute_dispatch(self.raw, x, y, z);
+};
+
+// The counts are three u32s in `buffer` at `offset`.
+ComputePass.dispatch_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
+    impl.compute_dispatch_indirect(self.raw, buffer.raw, offset);
+};
+
+ComputePass.end := proc(self: Self) {
+    impl.compute_end(self.raw);
+};
+
+Color := struct { r: f64 = 0.0, g: f64 = 0.0, b: f64 = 0.0, a: f64 = 1.0 };
+
+ColorAttachment := struct {
+    view: TextureView,
+    resolve: ?TextureView = null,        // where a multisampled picture is resolved
+    load: LoadOp = .clear,
+    store: StoreOp = .store,
+    clear: Color = .{ },
+    depth_slice: ?u32 = null,            // of a 3D texture
+};
+
+DepthStencilAttachment := struct {
+    view: TextureView,
+    depth_load: ?LoadOp = .clear,        // null for a format without depth, or read-only
+    depth_store: ?StoreOp = .store,
+    depth_clear: f32 = 1.0,
+    depth_read_only: bool = false,
+    stencil_load: ?LoadOp = null,        // null for a format without stencil, or read-only
+    stencil_store: ?StoreOp = null,
+    stencil_clear: u32 = 0,
+    stencil_read_only: bool = false,
+};
+
+RenderPassDescriptor := struct {
+    label: *str = ""&,
+    colors: *[]ColorAttachment,
+    depth_stencil: ?DepthStencilAttachment = null,
+    occlusion: ?QuerySet = null,
+    timestamps: ?PassTimestamps = null,
+};
+
+RenderPass := struct { raw: impl.RenderPass };
+
+CommandEncoder.render_pass := proc(self: Self, d: RenderPassDescriptor) -> RenderPass {
+    return .{ .raw = impl.encoder_render_pass(self.raw, d&) };
+};
+
+RenderPass.set_pipeline := proc(self: Self, pipeline: RenderPipeline) {
+    impl.render_set_pipeline(self.raw, pipeline.raw);
+};
+
+RenderPass.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dynamic_offsets: *[]u32 = std.mem.empty(u32)) {
+    impl.render_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
+};
+
+RenderPass.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
+    impl.render_set_vertex_buffer(self.raw, slot, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
+};
+
+RenderPass.set_index_buffer := proc(self: Self, buffer: Buffer, format: IndexFormat, offset: u64 = 0, size: ?u64 = null) {
+    impl.render_set_index_buffer(self.raw, buffer.raw, format, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
+};
+
+RenderPass.set_viewport := proc(self: Self, x: f32, y: f32, width: f32, height: f32, min_depth: f32 = 0.0, max_depth: f32 = 1.0) {
+    impl.render_set_viewport(self.raw, x, y, width, height, min_depth, max_depth);
+};
+
+RenderPass.set_scissor := proc(self: Self, x: u32, y: u32, width: u32, height: u32) {
+    impl.render_set_scissor(self.raw, x, y, width, height);
+};
+
+RenderPass.set_blend_constant := proc(self: Self, color: Color) {
+    impl.render_set_blend_constant(self.raw, color);
+};
+
+RenderPass.set_stencil_reference := proc(self: Self, reference: u32) {
+    impl.render_set_stencil_reference(self.raw, reference);
+};
+
+RenderPass.draw := proc(self: Self, vertices: u32, instances: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0) {
+    impl.render_draw(self.raw, vertices, instances, first_vertex, first_instance);
+};
+
+RenderPass.draw_indexed := proc(self: Self, indices: u32, instances: u32 = 1, first_index: u32 = 0, base_vertex: i32 = 0, first_instance: u32 = 0) {
+    impl.render_draw_indexed(self.raw, indices, instances, first_index, base_vertex, first_instance);
+};
+
+RenderPass.draw_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
+    impl.render_draw_indirect(self.raw, buffer.raw, offset, false);
+};
+
+RenderPass.draw_indexed_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
+    impl.render_draw_indirect(self.raw, buffer.raw, offset, true);
+};
+
+RenderPass.begin_occlusion_query := proc(self: Self, index: u32) {
+    impl.render_occlusion(self.raw, index, true);
+};
+
+RenderPass.end_occlusion_query := proc(self: Self) {
+    impl.render_occlusion(self.raw, 0, false);
+};
+
+RenderPass.end := proc(self: Self) {
+    impl.render_end(self.raw);
+};
+
+// ------------------------------------------------------------ the queue
+
+Queue := struct { raw: impl.Queue };
+
+Queue.submit := proc(self: Self, commands: *[]CommandBuffer) {
+    impl.queue_submit(self.raw, commands);
+};
+
+// Copies `bytes` into `buffer` at `offset` (a multiple of 4) when the
+// queue next runs.
+Queue.write_buffer := proc(self: Self, buffer: Buffer, offset: u64, bytes: *[]u8) {
+    impl.queue_write_buffer(self.raw, buffer.raw, offset, bytes);
+};
+
+with T: type {
+    // The same with any items: `queue.write(buffer, 0, values[..])`.
+    Queue.write := proc(self: Self, buffer: Buffer, offset: u64, items: *[]T) {
+        impl.queue_write_buffer(self.raw, buffer.raw, offset, ([*]u8).from(items.ptr)[0..items.len * T.size]);
+    };
+}
+
+Queue.write_texture := proc(self: Self, dest: TexelCopyTexture, data: *[]u8, layout: TexelLayout, size: Extent3D) {
+    impl.queue_write_texture(self.raw, dest&, data, layout&, size);
+};
+
+// Waits until the GPU has done everything submitted so far.
+Queue.done := proc(self: Self, s: std.Stream) -> Result(Error) {
+    return self.done_start().await(s);
+};
+
+// `done` without waiting.
+Queue.done_start := proc(self: Self) -> Pending {
+    return .{ .slot = impl.queue_done_start(self.raw) };
+};
+
+// ------------------------------------------------------------ surfaces
+
+SurfaceConfiguration := struct {
+    format: TextureFormat,
+    usage: TextureUsage = .{ .render_attachment = true },
+    width: u32,
+    height: u32,
+    present: PresentMode = .fifo,        // (the desktop's; a page shows each frame as it ends)
+    alpha: AlphaMode = .opaque,
+    view_formats: *[]TextureFormat = std.mem.empty(TextureFormat),
+};
+
+SurfaceError := union {
+    timeout:,                            // no picture was free in time: skip the frame
+    outdated:,                           // the window changed: configure again
+    lost:,                               // configure again (or make a new surface)
+    failed:,
+};
+
+Surface := struct { raw: impl.Surface };
+
+Surface.drop := proc(self: Self) {
+    impl.surface_drop(self.raw);
+};
+
+// The format the window shows best (a plain 8-bit one where it can).
+Surface.preferred_format := proc(self: Self, adapter: Adapter) -> TextureFormat {
+    return impl.surface_format(self.raw, adapter.raw);
+};
+
+Surface.configure := proc(self: Self, device: Device, config: SurfaceConfiguration) {
+    impl.surface_configure(self.raw, device.raw, config&);
+};
+
+// The texture to draw this frame's picture in.
+Surface.current_texture := proc(self: Self) -> Result(SurfaceError, Texture) {
+    switch impl.surface_texture(self.raw) {
+        .ok => raw: do { return Texture{ .raw = raw } }
+        .err => e: do { return e }
+    }
+};
+
+// Shows the picture drawn in the current texture (a page shows it when
+// the frame ends, by itself).
+Surface.present := proc(self: Self) {
+    impl.surface_present(self.raw);
+};
+
+// ------------------------------------------------------------ GPU timers
+
+// How long passes take on the GPU, by timestamp queries (the device needs
+// `.timestamp_query`). Each frame, ask a pass's `timestamps` from
+// `timer.span(label)`, `resolve` before finishing the encoder, and
+// `collect()` after submitting it; the times of finished frames are read
+// back while later ones run (three frames in flight), and `collect` never
+// waits. `mean(label)` is a span's mean in milliseconds since `reset()`.
+//
+//   pass := encoder.compute_pass(.{ .timestamps = timer.span("trace"&) });
+//   ...
+//   timer.resolve(encoder);
+//   device.queue.submit([encoder.finish()]&);
+//   timer.collect();
+TIMER_FRAMES := 3;
+TIMER_SPANS := 32;
+
+Timer := struct {
+    device: Device,
+    set: QuerySet,
+    resolved: Buffer,
+    readback: [TIMER_FRAMES]Buffer,
+    mapping: [TIMER_FRAMES]?Pending = [null].repeat(TIMER_FRAMES),   // a read-back under way
+    labels: [TIMER_FRAMES][TIMER_SPANS]* str = undefined,
+    counts: [TIMER_FRAMES]u32 = [0].repeat(TIMER_FRAMES),
+    frame: usize = 0,
+    names: [TIMER_SPANS]*str = undefined,
+    sums: [TIMER_SPANS]f64 = [0.0].repeat(TIMER_SPANS),
+    samples: [TIMER_SPANS]u32 = [0].repeat(TIMER_SPANS),
+    known: u32 = 0,
+};
+
+// A timer, or null when the device can't time passes.
+Timer.new := proc(device: Device) -> ?Self {
+    if !device.has(.timestamp_query) {
+        return null;
+    }
+    bytes: u64 = u64.from(TIMER_SPANS) * 16;
+    readback: [TIMER_FRAMES]Buffer = undefined;
+    for b: in readback mut&[..] {
+        b* = device.buffer(.{ .label = "timer read back"&, .size = bytes, .usage = .{ .map_read = true, .copy_dst = true } });
+    }
+    return Self{
+        .device = device,
+        .set = device.query_set(.{ .label = "timer"&, .kind = .timestamp, .count = TIMER_SPANS * 2 * TIMER_FRAMES }),
+        .resolved = device.buffer(.{ .label = "timer resolved"&, .size = bytes * TIMER_FRAMES, .usage = .{ .query_resolve = true, .copy_src = true } }),
+        .readback = readback,
+    };
+};
+
+Timer.drop := proc(this: *mut Self) {
+    for m: in this*.mapping&[..] {
+        if m*? => pending: {
+            pending.abandon();
+        }
+    }
+    this*.set.drop();
+    this*.resolved.drop();
+    for b: in this*.readback&[..] {
+        b*.drop();
+    }
+};
+
+// The queries this frame's pass `label` writes, or null when the frame
+// has as many spans as it can hold.
+Timer.span := proc(this: *mut Self, label: *str) -> ?PassTimestamps {
+    f := this*.frame;
+    n := this*.counts[f];
+    if n >= TIMER_SPANS or this*.mapping[f] != null {
+        return null;
+    }
+    this*.labels[f][n] = label;
+    this*.counts[f] = n + 1;
+    first := u32.from(f * TIMER_SPANS + n) * 2;
+    return PassTimestamps{ .set = this*.set, .begin = first, .end = first + 1 };
+};
+
+// Records the copies of this frame's times (before `encoder.finish()`).
+Timer.resolve := proc(this: *mut Self, encoder: CommandEncoder) {
+    f := this*.frame;
+    n := this*.counts[f];
+    if n == 0 or this*.mapping[f] != null {
+        return;
+    }
+    bytes: u64 = u64.from(TIMER_SPANS) * 16;
+    encoder.resolve_query_set(this*.set, u32.from(f * TIMER_SPANS) * 2, n * 2, this*.resolved, bytes * f);
+    encoder.copy_buffer_to_buffer(this*.resolved, bytes * f, this*.readback[f], 0, u64.from(n) * 16);
+};
+
+// After this frame's commands are submitted: starts reading its times
+// back, adds the times of the frames read back by now, and moves on to
+// the next frame. It never waits: a frame whose read-back hasn't come yet
+// is taken at a later call (meanwhile the frames that would reuse its
+// buffer go untimed: `span` gives null).
+Timer.collect := proc(this: *mut Self) {
+    f := this*.frame;
+    if this*.counts[f] > 0 and this*.mapping[f] == null {
+        this*.mapping[f] = this*.readback[f].map_start(.read, 0, u64.from(this*.counts[f]) * 16);
+    }
+    for i: in 0..TIMER_FRAMES {
+        if this*.mapping[i]? => pending: {
+            if pending.poll()? => answer: {
+                this.take(i, answer == .ok);
+            }
+        }
+    }
+    this*.frame = (f + 1) % TIMER_FRAMES;
+};
+
+// Waits for every read-back under way and adds their times (for a tool
+// or a test that stops; a frame calls `collect`).
+Timer.flush := proc(this: *mut Self, s: std.Stream) -> Result(Error) {
+    for i: in 0..TIMER_FRAMES {
+        if this*.mapping[i]? => pending: {
+            answer := pending.await(s);
+            this.take(i, answer == .ok);
+            try answer;
+        }
+    }
+    return .ok;
+};
+
+// Adds frame `i`'s times, once its read-back has come (`mapped`: it
+// worked; else the frame's times are lost, as when the device is lost).
+Timer.take := proc(this: *mut Self, i: usize, mapped: bool) {
+    this*.mapping[i] = null;
+    n := this*.counts[i];
+    this*.counts[i] = 0;
+    if !mapped {
+        return;
+    }
+    stamps: [TIMER_SPANS * 2]u64 = undefined;
+    this*.readback[i].read(0, std.mem.bytes_of(stamps mut&[0..n * 2]));
+    this*.readback[i].unmap();
+    for k: in 0..n {
+        begin := stamps[k * 2];
+        end := stamps[k * 2 + 1];
+        if end >= begin and end - begin < 100_000_000_000 { // (a pair the GPU didn't write reads as nonsense)
+            this.add(this*.labels[i][k], f64.from(end - begin) / 1_000_000.0);
+        }
+    }
+};
+
+Timer.add := proc(this: *mut Self, label: *str, ms: f64) {
+    for k: in 0..this*.known {
+        if this*.names[k].eq(label) {
+            this*.sums[k] += ms;
+            this*.samples[k] += 1;
+            return;
+        }
+    }
+    if this*.known < TIMER_SPANS {
+        k := this*.known;
+        this*.names[k] = label;
+        this*.sums[k] = ms;
+        this*.samples[k] = 1;
+        this*.known = k + 1;
+    }
+};
+
+// A span's mean time in milliseconds since `reset()`, or null if it has
+// none yet.
+Timer.mean := proc(this: *Self, label: *str) -> ?f64 {
+    for k: in 0..this*.known {
+        if this*.names[k].eq(label) and this*.samples[k] > 0 {
+            return this*.sums[k] / f64.from(this*.samples[k]);
+        }
+    }
+    return null;
+};
+
+// The labels with times so far, in the order they first came.
+Timer.labels_seen := proc(this: *Self) -> *[]*str {
+    return this*.names[0..this*.known]&;
+};
+
+Timer.reset := proc(this: *mut Self) {
+    for k: in 0..this*.known {
+        this*.sums[k] = 0.0;
+        this*.samples[k] = 0;
+    }
+};

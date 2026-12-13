@@ -1,0 +1,44 @@
+// Draws three frames in a window's surface: on a page, its first canvas
+// (`std.WindowHandle.canvas` 1). Without one (a desktop, Deno) it is skipped.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+skip := proc() -> Result(gpu.Error) {
+    println("no canvas here: skipped");
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    surface := instance.surface(std.WindowHandle{ .canvas = 1 }).ok orelse return skip();
+    defer surface.drop();
+    adapter := try instance.adapter(s, .{ .surface = surface });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ });
+    defer device.drop();
+    format := surface.preferred_format(adapter);
+    surface.configure(device, .{ .format = format, .width = 64, .height = 48 });
+    for frame: u32 in 0..3 {
+        texture := surface.current_texture().ok orelse return .lost;
+        defer texture.drop();
+        if texture.width() != 64 or texture.height() != 48 {
+            println(f"the frame is {texture.width()}x{texture.height()}");
+            return .lost;
+        }
+        view := texture.view();
+        defer view.drop();
+        encoder := device.encoder();
+        pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view, .clear = .{ .g = f64.from(frame) / 2.0 } }]& });
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+        surface.present();
+    }
+    // (a pause for the page's error events, not `queue.done`: in headless
+    // Chrome on SwiftShader every GPU promise fails after a canvas frame)
+    _ = s.sleep(100_000_000);
+    println(f"3 frames in a 64x48 canvas, errors: {device.errors()}");
+    return .ok;
+};

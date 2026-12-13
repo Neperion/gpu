@@ -1,0 +1,1573 @@
+// nox-gpu in a page: the page's own WebGPU, through the functions of the
+// module "gpu" that js/gpu.js gives. gpu.nox is the API; this file hands
+// its descriptors to JavaScript as WebGPU's own dictionaries (the GPU...
+// structs below, with WebGPU's names), and its commands one call each.
+// The program is built with `--js app.js`: that glue makes each struct an
+// object, each `*str` a string and each `js.Object` the WebGPU object it
+// stands for, so gpu.js calls WebGPU with what it is given. Sizes and
+// offsets go as f64 (JavaScript's numbers hold them exactly; WebGPU
+// takes no BigInt). What waits (an adapter, a device, a mapped buffer)
+// suspends the program until the promise is kept: gpu.js writes the
+// answer and wakes it (`Stream.wait_while`).
+std := import("std.nox");
+using std.prelude;
+gpu := import("gpu.nox");
+js := std.js;
+Object := js.Object;
+Stream := std.Stream;
+Word := std.atomic.Value(u32);
+
+export {
+    Instance,
+    Adapter,
+    Device,
+    Queue,
+    Buffer,
+    Texture,
+    TextureView,
+    Sampler,
+    ShaderModule,
+    BindGroupLayout,
+    PipelineLayout,
+    BindGroup,
+    ComputePipeline,
+    RenderPipeline,
+    CommandEncoder,
+    CommandBuffer,
+    ComputePass,
+    RenderPass,
+    QuerySet,
+    Surface,
+    instance_new,
+    instance_drop,
+    instance_adapter,
+    instance_surface,
+    adapter_drop,
+    adapter_name,
+    adapter_limits,
+    adapter_has,
+    adapter_device,
+    device_queue,
+    device_drop,
+    device_limits,
+    device_has,
+    device_errors,
+    device_buffer,
+    buffer_drop,
+    buffer_destroy,
+    buffer_size,
+    buffer_map_start,
+    buffer_read,
+    buffer_write,
+    buffer_unmap,
+    map_ready,
+    finish_map,
+    take_answer,
+    abandon,
+    device_texture,
+    texture_drop,
+    texture_destroy,
+    texture_size,
+    texture_format,
+    texture_view,
+    view_drop,
+    device_sampler,
+    sampler_drop,
+    device_shader,
+    shader_drop,
+    device_bind_group_layout,
+    bind_group_layout_drop,
+    device_pipeline_layout,
+    pipeline_layout_drop,
+    device_bind_group,
+    bind_group_drop,
+    device_compute_pipeline,
+    compute_pipeline_drop,
+    compute_pipeline_layout,
+    device_render_pipeline,
+    render_pipeline_drop,
+    render_pipeline_layout,
+    device_query_set,
+    query_set_drop,
+    query_set_destroy,
+    device_encoder,
+    encoder_finish,
+    encoder_copy_buffer,
+    encoder_copy_buffer_to_texture,
+    encoder_copy_texture_to_buffer,
+    encoder_copy_texture_to_texture,
+    encoder_clear_buffer,
+    encoder_resolve_query_set,
+    encoder_compute_pass,
+    compute_set_pipeline,
+    compute_set_bind_group,
+    compute_dispatch,
+    compute_dispatch_indirect,
+    compute_end,
+    encoder_render_pass,
+    render_set_pipeline,
+    render_set_bind_group,
+    render_set_vertex_buffer,
+    render_set_index_buffer,
+    render_set_viewport,
+    render_set_scissor,
+    render_set_blend_constant,
+    render_set_stencil_reference,
+    render_draw,
+    render_draw_indexed,
+    render_draw_indirect,
+    render_occlusion,
+    render_end,
+    queue_drop,
+    queue_submit,
+    queue_write_buffer,
+    queue_write_texture,
+    queue_done_start,
+    surface_drop,
+    surface_format,
+    surface_configure,
+    surface_texture,
+    surface_present,
+}
+
+Instance := u32;                         // (the page's navigator.gpu: nothing to hold)
+Adapter := Object;
+Device := Object;
+Queue := Object;
+Buffer := Object;
+Texture := Object;
+TextureView := Object;
+Sampler := Object;
+ShaderModule := Object;
+BindGroupLayout := Object;
+PipelineLayout := Object;
+BindGroup := Object;
+ComputePipeline := Object;
+RenderPipeline := Object;
+CommandEncoder := Object;
+CommandBuffer := Object;
+ComputePass := Object;
+RenderPass := Object;
+QuerySet := Object;
+Surface := Object;                       // a canvas and its "webgpu" context
+
+// ------------------------------------------------------------ WebGPU's dictionaries
+
+// As WebGPU names them and their members: the glue gives gpu.js each as
+// an object, which goes to WebGPU as it is. A null optional member is
+// left out (WebGPU's default); an enum is WebGPU's string (the tables at
+// the end of this file).
+
+GPURequestAdapterOptions := struct {
+    powerPreference: ?*str = null,
+    forceFallbackAdapter: bool = false,
+};
+
+// `requiredLimits` goes as a list of names and values (gpu.Limits's
+// names): gpu.js makes it WebGPU's record, by WebGPU's names, of the
+// limits the adapter knows.
+Limit := struct { name: *str, value: f64 };
+
+GPUDeviceDescriptor := struct {
+    label: *str,
+    requiredFeatures: *[]*str,
+    requiredLimits: *[]Limit,
+};
+
+GPUBufferDescriptor := struct {
+    label: *str,
+    size: f64,
+    usage: u32,
+    mappedAtCreation: bool,
+};
+
+GPUExtent3D := struct { width: u32, height: u32, depthOrArrayLayers: u32 };
+
+GPUTextureDescriptor := struct {
+    label: *str,
+    size: GPUExtent3D,
+    format: *str,
+    usage: u32,
+    dimension: *str,
+    mipLevelCount: u32,
+    sampleCount: u32,
+    viewFormats: *[]*str,
+};
+
+GPUTextureViewDescriptor := struct {
+    label: *str,
+    format: ?*str = null,
+    dimension: ?*str = null,
+    aspect: *str,
+    baseMipLevel: u32,
+    mipLevelCount: ?u32 = null,
+    baseArrayLayer: u32,
+    arrayLayerCount: ?u32 = null,
+};
+
+GPUSamplerDescriptor := struct {
+    label: *str,
+    addressModeU: *str,
+    addressModeV: *str,
+    addressModeW: *str,
+    magFilter: *str,
+    minFilter: *str,
+    mipmapFilter: *str,
+    lodMinClamp: f32,
+    lodMaxClamp: f32,
+    compare: ?*str = null,
+    maxAnisotropy: u32,
+};
+
+GPUBufferBindingLayout := struct { @"type": *str, hasDynamicOffset: bool, minBindingSize: f64 };
+GPUSamplerBindingLayout := struct { @"type": *str };
+GPUTextureBindingLayout := struct { sampleType: *str, viewDimension: *str, multisampled: bool };
+GPUStorageTextureBindingLayout := struct { access: *str, format: *str, viewDimension: *str };
+
+// (one of buffer, sampler, texture and storageTexture)
+GPUBindGroupLayoutEntry := struct {
+    binding: u32,
+    visibility: u32,
+    buffer: ?GPUBufferBindingLayout = null,
+    sampler: ?GPUSamplerBindingLayout = null,
+    texture: ?GPUTextureBindingLayout = null,
+    storageTexture: ?GPUStorageTextureBindingLayout = null,
+};
+
+GPUBindGroupLayoutDescriptor := struct { label: *str, entries: *[]GPUBindGroupLayoutEntry };
+GPUPipelineLayoutDescriptor := struct { label: *str, bindGroupLayouts: *[]Object };
+
+GPUBufferBinding := struct { buffer: Object, offset: f64, size: ?f64 = null };
+// a GPUBindingResource: the buffer's range, the sampler or the view itself
+GPUBindingResource := union { buffer: GPUBufferBinding, sampler: Object, view: Object };
+GPUBindGroupEntry := struct { binding: u32, resource: GPUBindingResource };
+GPUBindGroupDescriptor := struct { label: *str, layout: Object, entries: *[]GPUBindGroupEntry };
+
+// A pipeline's layout, or "auto" (the one its shaders imply).
+GPULayout := union { layout: Object, auto: };
+
+// `constants` goes as a list of keys and values: gpu.js makes it
+// WebGPU's record.
+GPUProgrammableStage := struct { module: Object, entryPoint: ?*str = null, constants: *[]gpu.Constant };
+GPUComputePipelineDescriptor := struct { label: *str, layout: GPULayout, compute: GPUProgrammableStage };
+
+GPUVertexAttribute := struct { format: *str, offset: f64, shaderLocation: u32 };
+GPUVertexBufferLayout := struct { arrayStride: f64, stepMode: *str, attributes: *[]GPUVertexAttribute };
+
+GPUVertexState := struct {
+    module: Object,
+    entryPoint: ?*str = null,
+    constants: *[]gpu.Constant,
+    buffers: *[]GPUVertexBufferLayout,
+};
+
+GPUPrimitiveState := struct {
+    topology: *str,
+    stripIndexFormat: ?*str = null,
+    frontFace: *str,
+    cullMode: *str,
+    unclippedDepth: bool,
+};
+
+GPUStencilFaceState := struct { compare: *str, failOp: *str, depthFailOp: *str, passOp: *str };
+
+GPUDepthStencilState := struct {
+    format: *str,
+    depthWriteEnabled: bool,
+    depthCompare: *str,
+    stencilFront: GPUStencilFaceState,
+    stencilBack: GPUStencilFaceState,
+    stencilReadMask: u32,
+    stencilWriteMask: u32,
+    depthBias: i32,
+    depthBiasSlopeScale: f32,
+    depthBiasClamp: f32,
+};
+
+GPUMultisampleState := struct { count: u32, mask: u32, alphaToCoverageEnabled: bool };
+GPUBlendComponent := struct { operation: *str, srcFactor: *str, dstFactor: *str };
+GPUBlendState := struct { color: GPUBlendComponent, alpha: GPUBlendComponent };
+GPUColorTargetState := struct { format: *str, blend: ?GPUBlendState = null, writeMask: u32 };
+
+GPUFragmentState := struct {
+    module: Object,
+    entryPoint: ?*str = null,
+    constants: *[]gpu.Constant,
+    targets: *[]GPUColorTargetState,
+};
+
+GPURenderPipelineDescriptor := struct {
+    label: *str,
+    layout: GPULayout,
+    vertex: GPUVertexState,
+    primitive: GPUPrimitiveState,
+    depthStencil: ?GPUDepthStencilState = null,
+    multisample: GPUMultisampleState,
+    fragment: ?GPUFragmentState = null,
+};
+
+GPUQuerySetDescriptor := struct { label: *str, @"type": *str, count: u32 };
+
+GPUPassTimestampWrites := struct {
+    querySet: Object,
+    beginningOfPassWriteIndex: ?u32 = null,
+    endOfPassWriteIndex: ?u32 = null,
+};
+
+GPUComputePassDescriptor := struct { label: *str, timestampWrites: ?GPUPassTimestampWrites = null };
+
+GPURenderPassColorAttachment := struct {
+    view: Object,
+    depthSlice: ?u32 = null,
+    resolveTarget: ?Object = null,
+    clearValue: gpu.Color,               // (r, g, b, a: WebGPU's GPUColorDict)
+    loadOp: *str,
+    storeOp: *str,
+};
+
+GPURenderPassDepthStencilAttachment := struct {
+    view: Object,
+    depthClearValue: f32,
+    depthLoadOp: ?*str = null,
+    depthStoreOp: ?*str = null,
+    depthReadOnly: bool,
+    stencilClearValue: u32,
+    stencilLoadOp: ?*str = null,
+    stencilStoreOp: ?*str = null,
+    stencilReadOnly: bool,
+};
+
+GPURenderPassDescriptor := struct {
+    label: *str,
+    colorAttachments: *[]GPURenderPassColorAttachment,
+    depthStencilAttachment: ?GPURenderPassDepthStencilAttachment = null,
+    occlusionQuerySet: ?Object = null,
+    timestampWrites: ?GPUPassTimestampWrites = null,
+};
+
+GPUTexelCopyBufferLayout := struct { offset: f64, bytesPerRow: ?u32 = null, rowsPerImage: ?u32 = null };
+GPUTexelCopyBufferInfo := struct { buffer: Object, offset: f64, bytesPerRow: ?u32 = null, rowsPerImage: ?u32 = null };
+GPUTexelCopyTextureInfo := struct { texture: Object, mipLevel: u32, origin: gpu.Origin3D, aspect: *str };
+
+// (the canvas's size goes beside it: a canvas has its own)
+GPUCanvasConfiguration := struct {
+    device: Object,
+    format: *str,
+    usage: u32,
+    viewFormats: *[]*str,
+    alphaMode: *str,
+};
+
+// ------------------------------------------------------------ the functions (js/gpu.js)
+
+// `word`, `out`: addresses of a wait's word and of where its answer (an
+// object's number in the glue's table) goes. `name`: where gpu.js writes
+// a name, giving its whole length.
+extern "gpu" available: proc() -> bool;
+extern "gpu" request_adapter: proc(options: GPURequestAdapterOptions, word: usize, out: usize);
+extern "gpu" request_device: proc(adapter: Object, desc: GPUDeviceDescriptor, word: usize, out: usize);
+extern "gpu" adapter_info: proc(adapter: Object, name: js.Bytes) -> u32;
+extern "gpu" limit: proc(of: Object, name: *str) -> f64;          // -1: the browser knows none by that name
+extern "gpu" has_feature: proc(of: Object, name: *str) -> bool;
+extern "gpu" error_count: proc(device: Object) -> u32;
+extern "gpu" queue_of: proc(device: Object) -> Object;
+extern "gpu" destroy: proc(o: Object);
+extern "gpu" create_buffer: proc(device: Object, desc: GPUBufferDescriptor) -> Object;
+extern "gpu" create_texture: proc(device: Object, desc: GPUTextureDescriptor) -> Object;
+extern "gpu" create_view: proc(texture: Object, desc: GPUTextureViewDescriptor) -> Object;
+extern "gpu" create_sampler: proc(device: Object, desc: GPUSamplerDescriptor) -> Object;
+extern "gpu" create_shader_module: proc(device: Object, label: *str, code: *str) -> Object;
+extern "gpu" create_bind_group_layout: proc(device: Object, desc: GPUBindGroupLayoutDescriptor) -> Object;
+extern "gpu" create_pipeline_layout: proc(device: Object, desc: GPUPipelineLayoutDescriptor) -> Object;
+extern "gpu" create_bind_group: proc(device: Object, desc: GPUBindGroupDescriptor) -> Object;
+extern "gpu" create_compute_pipeline: proc(device: Object, desc: GPUComputePipelineDescriptor) -> Object;
+extern "gpu" create_render_pipeline: proc(device: Object, desc: GPURenderPipelineDescriptor) -> Object;
+extern "gpu" create_query_set: proc(device: Object, desc: GPUQuerySetDescriptor) -> Object;
+extern "gpu" create_command_encoder: proc(device: Object, label: *str) -> Object;
+extern "gpu" layout_of: proc(pipeline: Object, index: u32) -> Object;
+extern "gpu" size_of: proc(buffer: Object) -> f64;
+extern "gpu" map: proc(buffer: Object, write: bool, offset: f64, size: f64, word: usize);
+extern "gpu" read_mapped: proc(buffer: Object, offset: f64, into: js.Bytes);
+extern "gpu" write_mapped: proc(buffer: Object, offset: f64, data: js.Bytes);
+extern "gpu" unmap: proc(buffer: Object);
+extern "gpu" texture_extent: proc(texture: Object) -> GPUExtent3D;
+extern "gpu" texture_format_name: proc(texture: Object, name: js.Bytes) -> u32;
+extern "gpu" finish_commands: proc(encoder: Object) -> Object;
+extern "gpu" copy_buffer_to_buffer: proc(encoder: Object, source: Object, source_offset: f64, dest: Object, dest_offset: f64, size: f64);
+extern "gpu" copy_buffer_to_texture: proc(encoder: Object, source: GPUTexelCopyBufferInfo, dest: GPUTexelCopyTextureInfo, size: GPUExtent3D);
+extern "gpu" copy_texture_to_buffer: proc(encoder: Object, source: GPUTexelCopyTextureInfo, dest: GPUTexelCopyBufferInfo, size: GPUExtent3D);
+extern "gpu" copy_texture_to_texture: proc(encoder: Object, source: GPUTexelCopyTextureInfo, dest: GPUTexelCopyTextureInfo, size: GPUExtent3D);
+extern "gpu" clear_buffer: proc(encoder: Object, buffer: Object, offset: f64, size: f64);
+extern "gpu" resolve_query_set: proc(encoder: Object, set: Object, first: u32, count: u32, dest: Object, offset: f64);
+extern "gpu" begin_compute_pass: proc(encoder: Object, desc: GPUComputePassDescriptor) -> Object;
+extern "gpu" begin_render_pass: proc(encoder: Object, desc: GPURenderPassDescriptor) -> Object;
+extern "gpu" set_pipeline: proc(pass: Object, pipeline: Object);
+extern "gpu" set_bind_group: proc(pass: Object, index: u32, group: Object, offsets: *[]u32);
+extern "gpu" dispatch_workgroups: proc(pass: Object, x: u32, y: u32, z: u32);
+extern "gpu" dispatch_workgroups_indirect: proc(pass: Object, buffer: Object, offset: f64);
+extern "gpu" end: proc(pass: Object);
+extern "gpu" set_vertex_buffer: proc(pass: Object, slot: u32, buffer: Object, offset: f64, size: f64);
+extern "gpu" set_index_buffer: proc(pass: Object, buffer: Object, format: *str, offset: f64, size: f64);
+extern "gpu" set_viewport: proc(pass: Object, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32);
+extern "gpu" set_scissor_rect: proc(pass: Object, x: u32, y: u32, width: u32, height: u32);
+extern "gpu" set_blend_constant: proc(pass: Object, color: gpu.Color);
+extern "gpu" set_stencil_reference: proc(pass: Object, reference: u32);
+extern "gpu" draw: proc(pass: Object, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32);
+extern "gpu" draw_indexed: proc(pass: Object, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32);
+extern "gpu" draw_indirect: proc(pass: Object, buffer: Object, offset: f64);
+extern "gpu" draw_indexed_indirect: proc(pass: Object, buffer: Object, offset: f64);
+extern "gpu" begin_occlusion_query: proc(pass: Object, index: u32);
+extern "gpu" end_occlusion_query: proc(pass: Object);
+extern "gpu" submit: proc(queue: Object, commands: *[]Object);
+extern "gpu" write_buffer: proc(queue: Object, buffer: Object, offset: f64, data: js.Bytes);
+extern "gpu" write_texture: proc(queue: Object, dest: GPUTexelCopyTextureInfo, data: js.Bytes, layout: GPUTexelCopyBufferLayout, size: GPUExtent3D);
+extern "gpu" work_done: proc(queue: Object, word: usize);
+extern "gpu" canvas_context: proc(canvas: u32) -> ?Object;
+extern "gpu" preferred_format: proc(name: js.Bytes) -> u32;
+extern "gpu" configure: proc(surface: Object, config: GPUCanvasConfiguration, width: u32, height: u32);
+extern "gpu" current_texture: proc(surface: Object) -> ?Object;
+
+// ------------------------------------------------------------ lists and names
+
+// Room for a descriptor's list while it is handed over (the caller frees
+// it with `heap.free`).
+heap := proc() -> std.mem.Allocator {
+    return std.heap.wasm_allocator;
+};
+
+list_of := proc(T: type, n: usize) -> *mut []T {
+    return heap().alloc(T, n).ok orelse std.panic("nox-gpu: no memory for a descriptor's list");
+};
+
+format_name := proc(f: gpu.TextureFormat) -> *str {
+    return TEXTURE_FORMAT[gpu.TextureFormat.tag_of(f)];
+};
+
+formats := proc(list: *[]gpu.TextureFormat) -> *mut []*str {
+    out := list_of(*str, list.len);
+    for f: in list, name: in out {
+        name* = format_name(f*);
+    }
+    return out;
+};
+
+// The format a name gpu.js wrote stands for.
+format_named := proc(name: *[]u8) -> gpu.TextureFormat {
+    out: gpu.TextureFormat = .rgba8unorm;
+    for v: in gpu.TextureFormat.variants {
+        if TEXTURE_FORMAT[v.index].eq(name) {
+            v.set(out mut&, ());
+        }
+    }
+    return out;
+};
+
+extent := proc(e: gpu.Extent3D) -> GPUExtent3D {
+    return .{ .width = e.width, .height = e.height, .depthOrArrayLayers = e.depth };
+};
+
+// ------------------------------------------------------------ waiting
+
+// An answer gpu.js gives once a promise is kept: `word` 0 until then, then
+// DONE or FAILED; `value` the number of the object that came with it.
+Wait := struct {
+    word: Word = .{ .raw = 0 },
+    value: u32 = 0,
+    taken: bool = false,
+    abandoned: bool = false,             // given up: free once its answer has come
+};
+
+DONE: u32 = 1;
+FAILED: u32 = 2;
+WAITS := 256;
+
+static waits: [WAITS]Wait = [Wait{ }].repeat(WAITS);
+
+take_wait := proc() -> u32 {
+    for i: in 0..WAITS {
+        w := waits[i] mut&;
+        if !w*.taken or (w*.abandoned and w*.word&.load(.acquire) != 0) {
+            if w*.taken and w*.value != 0 {
+                (Object{ .id = w*.value }).drop();     // (an adapter or a device nobody took)
+            }
+            w* = .{ .taken = true };
+            return u32.from(i);
+        }
+    }
+    std.panic("nox-gpu: 256 GPU answers awaited at once");
+};
+
+abandon := proc(slot: u32) {
+    waits[slot].abandoned = true;
+};
+
+word_address := proc(slot: u32) -> usize {
+    return usize.from(waits[slot].word mut&);
+};
+
+value_address := proc(slot: u32) -> usize {
+    return usize.from(waits[slot].value mut&);
+};
+
+map_ready := proc(slot: u32) -> bool {
+    return waits[slot].word&.load(.acquire) != 0;
+};
+
+// Waits for the answer of `slot` (the program suspends; the page goes on),
+// then frees it: its value, or `.map_failed`.
+finish := proc(s: Stream, slot: u32) -> Result(gpu.Error, u32) {
+    t := waits[slot] mut&;
+    while t*.word&.load(.acquire) == 0 {
+        if s.wait_while(t*.word&, 0, null) == .err {
+            t*.abandoned = true;         // (its promise may still be kept)
+            return .canceled;
+        }
+    }
+    ok := t*.word&.load(.acquire) == DONE;
+    value := t*.value;
+    t*.taken = false;
+    if !ok {
+        return .map_failed;
+    }
+    return value;
+};
+
+// Frees `slot`, whose answer has come (`map_ready`): `.map_failed` if
+// it failed.
+take_answer := proc(slot: u32) -> Result(gpu.Error) {
+    t := waits[slot] mut&;
+    ok := t*.word&.load(.acquire) == DONE;
+    t*.taken = false;
+    if !ok {
+        return .map_failed;
+    }
+    return .ok;
+};
+
+finish_map := proc(s: Stream, slot: u32) -> Result(gpu.Error) {
+    switch finish(s, slot) {
+        .ok do { return .ok }
+        .err => e: do { return e }
+    }
+};
+
+// ------------------------------------------------------------ instance, adapter, device
+
+instance_new := proc() -> Instance {
+    return 1;
+};
+
+instance_drop := proc(i: Instance) { };
+
+instance_adapter := proc(i: Instance, s: Stream, options: *gpu.AdapterOptions) -> Result(gpu.Error, Adapter) {
+    if !available() {
+        return .no_gpu;
+    }
+    o := GPURequestAdapterOptions{ .forceFallbackAdapter = options*.fallback };
+    if options*.power? => p: {
+        o.powerPreference = POWER_PREFERENCE[gpu.PowerPreference.tag_of(p)];
+    }
+    slot := take_wait();
+    request_adapter(o, word_address(slot), value_address(slot));
+    switch finish(s, slot) {
+        .ok => found: do { return Object{ .id = found } }
+        .err => e: do { return .canceled if e == .canceled else .no_adapter }
+    }
+};
+
+instance_surface := proc(i: Instance, h: std.WindowHandle) -> ?Surface {
+    switch h {
+        .canvas => id: do { return canvas_context(id) }
+        else { return null }
+    }
+};
+
+adapter_drop := proc(a: Adapter) {
+    a.drop();
+};
+
+adapter_name := proc(a: Adapter, buffer: *mut []u8) -> *str {
+    n := adapter_info(a, .{ .data = buffer });
+    return buffer[0..std.math.min(usize.from(n), buffer.len)];
+};
+
+// Limits by WebGPU's names (gpu.js turns `max_bind_groups` into
+// `maxBindGroups`); one the browser doesn't know (-1) keeps its default.
+limits_of := proc(of: Object) -> gpu.Limits {
+    out: gpu.Limits = .{ };
+    for f: in gpu.Limits.fields {
+        value := limit(of, f.name&);
+        if value < 0.0 {
+            // (the default)
+        } else if f.value_type == u64 {
+            f.set(out mut&, u64.from(value));
+        } else {
+            f.set(out mut&, u32.from(value));
+        }
+    }
+    return out;
+};
+
+adapter_limits := proc(a: Adapter) -> gpu.Limits {
+    return limits_of(a);
+};
+
+adapter_has := proc(a: Adapter, feature: gpu.Feature) -> bool {
+    return has_feature(a, FEATURE[gpu.Feature.tag_of(feature)]);
+};
+
+LIMITS := gpu.Limits.fields.len;
+
+adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Result(gpu.Error, Device) {
+    features := list_of(*str, options*.features.len);
+    defer heap().free(features);
+    for f: in options*.features, name: in features {
+        name* = FEATURE[gpu.Feature.tag_of(f*)];
+    }
+    limits: [LIMITS]Limit = undefined;
+    n: usize = 0;
+    if options*.limits? => l: {
+        for f: in gpu.Limits.fields {
+            limits[n] = .{ .name = f.name&, .value = f64.from(f.get(l)) };
+            n += 1;
+        }
+    }
+    slot := take_wait();
+    request_device(a, .{ .label = options*.label, .requiredFeatures = features, .requiredLimits = limits&[0..n] }, word_address(slot), value_address(slot));
+    switch finish(s, slot) {
+        .ok => found: do { return Object{ .id = found } }
+        .err => e: do { return .canceled if e == .canceled else .no_device }
+    }
+};
+
+device_queue := proc(d: Device) -> Queue {
+    return queue_of(d);
+};
+
+device_drop := proc(d: Device) {
+    destroy(d);
+    d.drop();
+};
+
+device_limits := proc(d: Device) -> gpu.Limits {
+    return limits_of(d);
+};
+
+device_has := proc(d: Device, feature: gpu.Feature) -> bool {
+    return has_feature(d, FEATURE[gpu.Feature.tag_of(feature)]);
+};
+
+device_errors := proc(d: Device) -> u32 {
+    return error_count(d);
+};
+
+// ------------------------------------------------------------ buffers
+
+device_buffer := proc(d: Device, desc: *gpu.BufferDescriptor) -> Buffer {
+    return create_buffer(d, .{
+        .label = desc*.label,
+        .size = f64.from(desc*.size),
+        .usage = u32.from(desc*.usage.bits()),
+        .mappedAtCreation = desc*.mapped,
+    });
+};
+
+buffer_drop := proc(b: Buffer) {
+    b.drop();
+};
+
+buffer_destroy := proc(b: Buffer) {
+    destroy(b);
+};
+
+buffer_size := proc(b: Buffer) -> u64 {
+    return u64.from(size_of(b));
+};
+
+buffer_map_start := proc(b: Buffer, mode: gpu.MapMode, offset: u64, size: u64) -> u32 {
+    slot := take_wait();
+    map(b, mode == .write, f64.from(offset), f64.from(size), word_address(slot));
+    return slot;
+};
+
+buffer_read := proc(b: Buffer, offset: u64, out: *mut []u8) {
+    read_mapped(b, f64.from(offset), .{ .data = out });
+};
+
+buffer_write := proc(b: Buffer, offset: u64, bytes: *[]u8) {
+    write_mapped(b, f64.from(offset), .{ .data = bytes });
+};
+
+buffer_unmap := proc(b: Buffer) {
+    unmap(b);
+};
+
+// ------------------------------------------------------------ textures, samplers
+
+device_texture := proc(d: Device, desc: *gpu.TextureDescriptor) -> Texture {
+    views := formats(desc*.view_formats);
+    defer heap().free(views);
+    return create_texture(d, .{
+        .label = desc*.label,
+        .size = extent(desc*.size),
+        .format = format_name(desc*.format),
+        .usage = u32.from(desc*.usage.bits()),
+        .dimension = TEXTURE_DIMENSION[gpu.TextureDimension.tag_of(desc*.dimension)],
+        .mipLevelCount = desc*.mip_levels,
+        .sampleCount = desc*.samples,
+        .viewFormats = views,
+    });
+};
+
+texture_drop := proc(t: Texture) {
+    t.drop();
+};
+
+texture_destroy := proc(t: Texture) {
+    destroy(t);
+};
+
+texture_size := proc(t: Texture) -> gpu.Extent3D {
+    e := texture_extent(t);
+    return .{ .width = e.width, .height = e.height, .depth = e.depthOrArrayLayers };
+};
+
+texture_format := proc(t: Texture) -> gpu.TextureFormat {
+    name: [64]u8 = undefined;
+    n := texture_format_name(t, .{ .data = name mut&[..] });
+    return format_named(name&[0..std.math.min(usize.from(n), name.len)]);
+};
+
+texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureView {
+    v := GPUTextureViewDescriptor{
+        .label = desc*.label,
+        .aspect = TEXTURE_ASPECT[gpu.TextureAspect.tag_of(desc*.aspect)],
+        .baseMipLevel = desc*.base_mip,
+        .mipLevelCount = desc*.mip_count,
+        .baseArrayLayer = desc*.base_layer,
+        .arrayLayerCount = desc*.layer_count,
+    };
+    if desc*.format? => f: {
+        v.format = format_name(f);
+    }
+    if desc*.dimension? => dim: {
+        v.dimension = TEXTURE_VIEW_DIMENSION[gpu.TextureViewDimension.tag_of(dim)];
+    }
+    return create_view(t, v);
+};
+
+view_drop := proc(v: TextureView) {
+    v.drop();
+};
+
+device_sampler := proc(d: Device, desc: *gpu.SamplerDescriptor) -> Sampler {
+    s := GPUSamplerDescriptor{
+        .label = desc*.label,
+        .addressModeU = ADDRESS_MODE[gpu.AddressMode.tag_of(desc*.address_u)],
+        .addressModeV = ADDRESS_MODE[gpu.AddressMode.tag_of(desc*.address_v)],
+        .addressModeW = ADDRESS_MODE[gpu.AddressMode.tag_of(desc*.address_w)],
+        .magFilter = FILTER_MODE[gpu.FilterMode.tag_of(desc*.mag)],
+        .minFilter = FILTER_MODE[gpu.FilterMode.tag_of(desc*.min)],
+        .mipmapFilter = MIPMAP_FILTER_MODE[gpu.MipmapFilterMode.tag_of(desc*.mipmap)],
+        .lodMinClamp = desc*.lod_min,
+        .lodMaxClamp = desc*.lod_max,
+        .maxAnisotropy = u32.from(desc*.anisotropy),
+    };
+    if desc*.compare? => c: {
+        s.compare = COMPARE_FUNCTION[gpu.CompareFunction.tag_of(c)];
+    }
+    return create_sampler(d, s);
+};
+
+sampler_drop := proc(s: Sampler) {
+    s.drop();
+};
+
+// ------------------------------------------------------------ shaders, layouts, groups
+
+device_shader := proc(d: Device, label: *str, wgsl: *str) -> ShaderModule {
+    return create_shader_module(d, label, wgsl);
+};
+
+shader_drop := proc(m: ShaderModule) {
+    m.drop();
+};
+
+device_bind_group_layout := proc(d: Device, label: *str, entries: *[]gpu.LayoutEntry) -> BindGroupLayout {
+    list := list_of(GPUBindGroupLayoutEntry, entries.len);
+    defer heap().free(list);
+    for e: in entries, out: in list {
+        out* = .{ .binding = e*.binding, .visibility = u32.from(e*.visibility.bits()) };
+        switch e*.resource {
+            .buffer => b: do {
+                out*.buffer = GPUBufferBindingLayout{
+                    .@"type" = BUFFER_BINDING_TYPE[gpu.BufferBindingType.tag_of(b.kind)],
+                    .hasDynamicOffset = b.dynamic,
+                    .minBindingSize = f64.from(b.min_size),
+                };
+            }
+            .sampler => kind: do {
+                out*.sampler = GPUSamplerBindingLayout{ .@"type" = SAMPLER_BINDING_TYPE[gpu.SamplerBindingType.tag_of(kind)] };
+            }
+            .texture => t: do {
+                out*.texture = GPUTextureBindingLayout{
+                    .sampleType = TEXTURE_SAMPLE_TYPE[gpu.TextureSampleType.tag_of(t.sample_type)],
+                    .viewDimension = TEXTURE_VIEW_DIMENSION[gpu.TextureViewDimension.tag_of(t.dimension)],
+                    .multisampled = t.multisampled,
+                };
+            }
+            .storage_texture => t: do {
+                out*.storageTexture = GPUStorageTextureBindingLayout{
+                    .access = STORAGE_TEXTURE_ACCESS[gpu.StorageTextureAccess.tag_of(t.access)],
+                    .format = format_name(t.format),
+                    .viewDimension = TEXTURE_VIEW_DIMENSION[gpu.TextureViewDimension.tag_of(t.dimension)],
+                };
+            }
+        }
+    }
+    return create_bind_group_layout(d, .{ .label = label, .entries = list });
+};
+
+bind_group_layout_drop := proc(l: BindGroupLayout) {
+    l.drop();
+};
+
+device_pipeline_layout := proc(d: Device, label: *str, groups: *[]gpu.BindGroupLayout) -> PipelineLayout {
+    list := list_of(Object, groups.len);
+    defer heap().free(list);
+    for g: in groups, out: in list {
+        out* = g*.raw;
+    }
+    return create_pipeline_layout(d, .{ .label = label, .bindGroupLayouts = list });
+};
+
+pipeline_layout_drop := proc(l: PipelineLayout) {
+    l.drop();
+};
+
+device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entries: *[]gpu.BindGroupEntry) -> BindGroup {
+    list := list_of(GPUBindGroupEntry, entries.len);
+    defer heap().free(list);
+    for e: in entries, out: in list {
+        resource: GPUBindingResource = undefined;
+        switch e*.resource {
+            .buffer => r: do {
+                b := GPUBufferBinding{ .buffer = r.buffer.raw, .offset = f64.from(r.offset) };
+                if r.size? => n: {
+                    b.size = f64.from(n);
+                }
+                resource = .{ .buffer = b };
+            }
+            .sampler => s: do { resource = .{ .sampler = s.raw } }
+            .view => v: do { resource = .{ .view = v.raw } }
+        }
+        out* = .{ .binding = e*.binding, .resource = resource };
+    }
+    return create_bind_group(d, .{ .label = label, .layout = layout, .entries = list });
+};
+
+bind_group_drop := proc(g: BindGroup) {
+    g.drop();
+};
+
+// ------------------------------------------------------------ pipelines
+
+layout_or_auto := proc(layout: ?gpu.PipelineLayout) -> GPULayout {
+    if layout? => l: {
+        return .{ .layout = l.raw };
+    }
+    return .auto;
+};
+
+device_compute_pipeline := proc(d: Device, desc: *gpu.ComputePipelineDescriptor) -> ComputePipeline {
+    return create_compute_pipeline(d, .{
+        .label = desc*.label,
+        .layout = layout_or_auto(desc*.layout),
+        .compute = .{ .module = desc*.module.raw, .entryPoint = desc*.entry, .constants = desc*.constants },
+    });
+};
+
+compute_pipeline_drop := proc(p: ComputePipeline) {
+    p.drop();
+};
+
+compute_pipeline_layout := proc(p: ComputePipeline, index: u32) -> BindGroupLayout {
+    return layout_of(p, index);
+};
+
+stencil_face := proc(f: gpu.StencilFace) -> GPUStencilFaceState {
+    return .{
+        .compare = COMPARE_FUNCTION[gpu.CompareFunction.tag_of(f.compare)],
+        .failOp = STENCIL_OPERATION[gpu.StencilOperation.tag_of(f.fail)],
+        .depthFailOp = STENCIL_OPERATION[gpu.StencilOperation.tag_of(f.depth_fail)],
+        .passOp = STENCIL_OPERATION[gpu.StencilOperation.tag_of(f.pass)],
+    };
+};
+
+blend_component := proc(c: gpu.BlendComponent) -> GPUBlendComponent {
+    return .{
+        .operation = BLEND_OPERATION[gpu.BlendOperation.tag_of(c.operation)],
+        .srcFactor = BLEND_FACTOR[gpu.BlendFactor.tag_of(c.src)],
+        .dstFactor = BLEND_FACTOR[gpu.BlendFactor.tag_of(c.dst)],
+    };
+};
+
+device_render_pipeline := proc(d: Device, desc: *gpu.RenderPipelineDescriptor) -> RenderPipeline {
+    // vertex: the buffers, and all their attributes in one list
+    v := desc*.vertex&;
+    count: usize = 0;
+    for b: in v*.buffers {
+        count += b*.attributes.len;
+    }
+    attributes := list_of(GPUVertexAttribute, count);
+    defer heap().free(attributes);
+    buffers := list_of(GPUVertexBufferLayout, v*.buffers.len);
+    defer heap().free(buffers);
+    at: usize = 0;
+    for b: in v*.buffers, out: in buffers {
+        first := at;
+        for x: in b*.attributes {
+            attributes[at]* = .{
+                .format = VERTEX_FORMAT[gpu.VertexFormat.tag_of(x*.format)],
+                .offset = f64.from(x*.offset),
+                .shaderLocation = x*.location,
+            };
+            at += 1;
+        }
+        out* = .{
+            .arrayStride = f64.from(b*.stride),
+            .stepMode = VERTEX_STEP_MODE[gpu.VertexStepMode.tag_of(b*.step)],
+            .attributes = attributes[first..at],
+        };
+    }
+    p := desc*.primitive&;
+    r := GPURenderPipelineDescriptor{
+        .label = desc*.label,
+        .layout = layout_or_auto(desc*.layout),
+        .vertex = .{ .module = v*.module.raw, .entryPoint = v*.entry, .constants = v*.constants, .buffers = buffers },
+        .primitive = .{
+            .topology = PRIMITIVE_TOPOLOGY[gpu.PrimitiveTopology.tag_of(p*.topology)],
+            .frontFace = FRONT_FACE[gpu.FrontFace.tag_of(p*.front)],
+            .cullMode = CULL_MODE[gpu.CullMode.tag_of(p*.cull)],
+            .unclippedDepth = p*.unclipped_depth,
+        },
+        .multisample = .{
+            .count = desc*.multisample.count,
+            .mask = desc*.multisample.mask,
+            .alphaToCoverageEnabled = desc*.multisample.alpha_to_coverage,
+        },
+    };
+    if p*.strip_index? => f: {
+        r.primitive.stripIndexFormat = INDEX_FORMAT[gpu.IndexFormat.tag_of(f)];
+    }
+    if desc*.depth_stencil? => ds: {
+        r.depthStencil = GPUDepthStencilState{
+            .format = format_name(ds.format),
+            .depthWriteEnabled = ds.depth_write,
+            .depthCompare = COMPARE_FUNCTION[gpu.CompareFunction.tag_of(ds.depth_compare)],
+            .stencilFront = stencil_face(ds.stencil_front),
+            .stencilBack = stencil_face(ds.stencil_back),
+            .stencilReadMask = ds.stencil_read_mask,
+            .stencilWriteMask = ds.stencil_write_mask,
+            .depthBias = ds.depth_bias,
+            .depthBiasSlopeScale = ds.depth_bias_slope,
+            .depthBiasClamp = ds.depth_bias_clamp,
+        };
+    }
+    // fragment: its targets
+    target_count: usize = 0;
+    if desc*.fragment? => f: {
+        target_count = f.targets.len;
+    }
+    targets := list_of(GPUColorTargetState, target_count);
+    defer heap().free(targets);
+    if desc*.fragment? => f: {
+        for t: in f.targets, out: in targets {
+            out* = .{ .format = format_name(t*.format), .writeMask = u32.from(t*.write.bits()) };
+            if t*.blend? => b: {
+                out*.blend = GPUBlendState{ .color = blend_component(b.color), .alpha = blend_component(b.alpha) };
+            }
+        }
+        r.fragment = GPUFragmentState{ .module = f.module.raw, .entryPoint = f.entry, .constants = f.constants, .targets = targets };
+    }
+    return create_render_pipeline(d, r);
+};
+
+render_pipeline_drop := proc(p: RenderPipeline) {
+    p.drop();
+};
+
+render_pipeline_layout := proc(p: RenderPipeline, index: u32) -> BindGroupLayout {
+    return layout_of(p, index);
+};
+
+// ------------------------------------------------------------ queries
+
+device_query_set := proc(d: Device, desc: *gpu.QuerySetDescriptor) -> QuerySet {
+    return create_query_set(d, .{ .label = desc*.label, .@"type" = QUERY_TYPE[gpu.QueryType.tag_of(desc*.kind)], .count = desc*.count });
+};
+
+query_set_drop := proc(q: QuerySet) {
+    q.drop();
+};
+
+query_set_destroy := proc(q: QuerySet) {
+    destroy(q);
+};
+
+timestamp_writes := proc(stamps: ?gpu.PassTimestamps) -> ?GPUPassTimestampWrites {
+    t := stamps? orelse return null;
+    return GPUPassTimestampWrites{ .querySet = t.set.raw, .beginningOfPassWriteIndex = t.begin, .endOfPassWriteIndex = t.end };
+};
+
+// ------------------------------------------------------------ commands
+
+device_encoder := proc(d: Device, label: *str) -> CommandEncoder {
+    return create_command_encoder(d, label);
+};
+
+encoder_finish := proc(e: CommandEncoder) -> CommandBuffer {
+    commands := finish_commands(e);
+    e.drop();
+    return commands;
+};
+
+encoder_copy_buffer := proc(e: CommandEncoder, source: Buffer, source_offset: u64, dest: Buffer, dest_offset: u64, size: u64) {
+    copy_buffer_to_buffer(e, source, f64.from(source_offset), dest, f64.from(dest_offset), f64.from(size));
+};
+
+texel_buffer := proc(b: *gpu.TexelCopyBuffer) -> GPUTexelCopyBufferInfo {
+    return .{ .buffer = b*.buffer.raw, .offset = f64.from(b*.offset), .bytesPerRow = b*.bytes_per_row, .rowsPerImage = b*.rows_per_image };
+};
+
+texel_texture := proc(t: *gpu.TexelCopyTexture) -> GPUTexelCopyTextureInfo {
+    return .{ .texture = t*.texture.raw, .mipLevel = t*.mip, .origin = t*.origin, .aspect = TEXTURE_ASPECT[gpu.TextureAspect.tag_of(t*.aspect)] };
+};
+
+encoder_copy_buffer_to_texture := proc(e: CommandEncoder, source: *gpu.TexelCopyBuffer, dest: *gpu.TexelCopyTexture, size: gpu.Extent3D) {
+    copy_buffer_to_texture(e, texel_buffer(source), texel_texture(dest), extent(size));
+};
+
+encoder_copy_texture_to_buffer := proc(e: CommandEncoder, source: *gpu.TexelCopyTexture, dest: *gpu.TexelCopyBuffer, size: gpu.Extent3D) {
+    copy_texture_to_buffer(e, texel_texture(source), texel_buffer(dest), extent(size));
+};
+
+encoder_copy_texture_to_texture := proc(e: CommandEncoder, source: *gpu.TexelCopyTexture, dest: *gpu.TexelCopyTexture, size: gpu.Extent3D) {
+    copy_texture_to_texture(e, texel_texture(source), texel_texture(dest), extent(size));
+};
+
+encoder_clear_buffer := proc(e: CommandEncoder, b: Buffer, offset: u64, size: u64) {
+    clear_buffer(e, b, f64.from(offset), f64.from(size));
+};
+
+encoder_resolve_query_set := proc(e: CommandEncoder, set: QuerySet, first: u32, count: u32, dest: Buffer, offset: u64) {
+    resolve_query_set(e, set, first, count, dest, f64.from(offset));
+};
+
+encoder_compute_pass := proc(e: CommandEncoder, desc: *gpu.ComputePassDescriptor) -> ComputePass {
+    return begin_compute_pass(e, .{ .label = desc*.label, .timestampWrites = timestamp_writes(desc*.timestamps) });
+};
+
+compute_set_pipeline := proc(p: ComputePass, pipeline: ComputePipeline) {
+    set_pipeline(p, pipeline);
+};
+
+compute_set_bind_group := proc(p: ComputePass, index: u32, group: BindGroup, offsets: *[]u32) {
+    set_bind_group(p, index, group, offsets);
+};
+
+compute_dispatch := proc(p: ComputePass, x: u32, y: u32, z: u32) {
+    dispatch_workgroups(p, x, y, z);
+};
+
+compute_dispatch_indirect := proc(p: ComputePass, b: Buffer, offset: u64) {
+    dispatch_workgroups_indirect(p, b, f64.from(offset));
+};
+
+compute_end := proc(p: ComputePass) {
+    end(p);
+    p.drop();
+};
+
+encoder_render_pass := proc(e: CommandEncoder, desc: *gpu.RenderPassDescriptor) -> RenderPass {
+    colors := list_of(GPURenderPassColorAttachment, desc*.colors.len);
+    defer heap().free(colors);
+    for c: in desc*.colors, out: in colors {
+        out* = .{
+            .view = c*.view.raw,
+            .depthSlice = c*.depth_slice,
+            .clearValue = c*.clear,
+            .loadOp = LOAD_OP[gpu.LoadOp.tag_of(c*.load)],
+            .storeOp = STORE_OP[gpu.StoreOp.tag_of(c*.store)],
+        };
+        if c*.resolve? => r: {
+            out*.resolveTarget = r.raw;
+        }
+    }
+    r := GPURenderPassDescriptor{ .label = desc*.label, .colorAttachments = colors, .timestampWrites = timestamp_writes(desc*.timestamps) };
+    if desc*.depth_stencil? => ds: {
+        a := GPURenderPassDepthStencilAttachment{
+            .view = ds.view.raw,
+            .depthClearValue = ds.depth_clear,
+            .depthReadOnly = ds.depth_read_only,
+            .stencilClearValue = ds.stencil_clear,
+            .stencilReadOnly = ds.stencil_read_only,
+        };
+        if ds.depth_load? => op: {
+            a.depthLoadOp = LOAD_OP[gpu.LoadOp.tag_of(op)];
+        }
+        if ds.depth_store? => op: {
+            a.depthStoreOp = STORE_OP[gpu.StoreOp.tag_of(op)];
+        }
+        if ds.stencil_load? => op: {
+            a.stencilLoadOp = LOAD_OP[gpu.LoadOp.tag_of(op)];
+        }
+        if ds.stencil_store? => op: {
+            a.stencilStoreOp = STORE_OP[gpu.StoreOp.tag_of(op)];
+        }
+        r.depthStencilAttachment = a;
+    }
+    if desc*.occlusion? => q: {
+        r.occlusionQuerySet = q.raw;
+    }
+    return begin_render_pass(e, r);
+};
+
+render_set_pipeline := proc(p: RenderPass, pipeline: RenderPipeline) {
+    set_pipeline(p, pipeline);
+};
+
+render_set_bind_group := proc(p: RenderPass, index: u32, group: BindGroup, offsets: *[]u32) {
+    set_bind_group(p, index, group, offsets);
+};
+
+render_set_vertex_buffer := proc(p: RenderPass, slot: u32, b: Buffer, offset: u64, size: u64) {
+    set_vertex_buffer(p, slot, b, f64.from(offset), f64.from(size));
+};
+
+render_set_index_buffer := proc(p: RenderPass, b: Buffer, format: gpu.IndexFormat, offset: u64, size: u64) {
+    set_index_buffer(p, b, INDEX_FORMAT[gpu.IndexFormat.tag_of(format)], f64.from(offset), f64.from(size));
+};
+
+render_set_viewport := proc(p: RenderPass, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
+    set_viewport(p, x, y, width, height, min_depth, max_depth);
+};
+
+render_set_scissor := proc(p: RenderPass, x: u32, y: u32, width: u32, height: u32) {
+    set_scissor_rect(p, x, y, width, height);
+};
+
+render_set_blend_constant := proc(p: RenderPass, c: gpu.Color) {
+    set_blend_constant(p, c);
+};
+
+render_set_stencil_reference := proc(p: RenderPass, reference: u32) {
+    set_stencil_reference(p, reference);
+};
+
+render_draw := proc(p: RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    draw(p, vertices, instances, first_vertex, first_instance);
+};
+
+render_draw_indexed := proc(p: RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    draw_indexed(p, indices, instances, first_index, base_vertex, first_instance);
+};
+
+render_draw_indirect := proc(p: RenderPass, b: Buffer, offset: u64, indexed: bool) {
+    if indexed {
+        draw_indexed_indirect(p, b, f64.from(offset));
+    } else {
+        draw_indirect(p, b, f64.from(offset));
+    }
+};
+
+render_occlusion := proc(p: RenderPass, index: u32, begin: bool) {
+    if begin {
+        begin_occlusion_query(p, index);
+    } else {
+        end_occlusion_query(p);
+    }
+};
+
+render_end := proc(p: RenderPass) {
+    end(p);
+    p.drop();
+};
+
+// ------------------------------------------------------------ the queue
+
+queue_drop := proc(q: Queue) {
+    q.drop();
+};
+
+// (a command buffer is used up once submitted)
+queue_submit := proc(q: Queue, commands: *[]gpu.CommandBuffer) {
+    list := list_of(Object, commands.len);
+    defer heap().free(list);
+    for c: in commands, out: in list {
+        out* = c*.raw;
+    }
+    submit(q, list);
+    for c: in list {
+        c*.drop();
+    }
+};
+
+queue_write_buffer := proc(q: Queue, b: Buffer, offset: u64, bytes: *[]u8) {
+    write_buffer(q, b, f64.from(offset), .{ .data = bytes });
+};
+
+queue_write_texture := proc(q: Queue, dest: *gpu.TexelCopyTexture, data: *[]u8, layout: *gpu.TexelLayout, size: gpu.Extent3D) {
+    l := GPUTexelCopyBufferLayout{ .offset = f64.from(layout*.offset), .bytesPerRow = layout*.bytes_per_row, .rowsPerImage = layout*.rows_per_image };
+    write_texture(q, texel_texture(dest), .{ .data = data }, l, extent(size));
+};
+
+queue_done_start := proc(q: Queue) -> u32 {
+    slot := take_wait();
+    work_done(q, word_address(slot));
+    return slot;
+};
+
+// ------------------------------------------------------------ surfaces (a canvas's context)
+
+surface_drop := proc(s: Surface) {
+    s.drop();
+};
+
+surface_format := proc(s: Surface, a: Adapter) -> gpu.TextureFormat {
+    name: [64]u8 = undefined;
+    n := preferred_format(.{ .data = name mut&[..] });
+    return format_named(name&[0..std.math.min(usize.from(n), name.len)]);
+};
+
+surface_configure := proc(s: Surface, d: Device, config: *gpu.SurfaceConfiguration) {
+    views := formats(config*.view_formats);
+    defer heap().free(views);
+    configure(s, .{
+        .device = d,
+        .format = format_name(config*.format),
+        .usage = u32.from(config*.usage.bits()),
+        .viewFormats = views,
+        .alphaMode = ALPHA_MODE[gpu.AlphaMode.tag_of(config*.alpha)],
+    }, config*.width, config*.height);
+};
+
+surface_texture := proc(s: Surface) -> Result(gpu.SurfaceError, Texture) {
+    t := current_texture(s)? orelse return .failed;
+    return t;
+};
+
+// (the page shows the canvas when the frame ends)
+surface_present := proc(s: Surface) { };
+
+// ------------------------------------------------------------ gpu.nox's enums by WebGPU's names (in their order)
+
+POWER_PREFERENCE := [
+    "low-power"&,
+    "high-performance"&,
+];
+TEXTURE_DIMENSION := [
+    "1d"&,
+    "2d"&,
+    "3d"&,
+];
+TEXTURE_VIEW_DIMENSION := [
+    "1d"&,
+    "2d"&,
+    "2d-array"&,
+    "cube"&,
+    "cube-array"&,
+    "3d"&,
+];
+TEXTURE_ASPECT := [
+    "all"&,
+    "stencil-only"&,
+    "depth-only"&,
+];
+TEXTURE_FORMAT := [
+    "r8unorm"&,
+    "r8snorm"&,
+    "r8uint"&,
+    "r8sint"&,
+    "r16unorm"&,
+    "r16snorm"&,
+    "r16uint"&,
+    "r16sint"&,
+    "r16float"&,
+    "rg8unorm"&,
+    "rg8snorm"&,
+    "rg8uint"&,
+    "rg8sint"&,
+    "r32uint"&,
+    "r32sint"&,
+    "r32float"&,
+    "rg16unorm"&,
+    "rg16snorm"&,
+    "rg16uint"&,
+    "rg16sint"&,
+    "rg16float"&,
+    "rgba8unorm"&,
+    "rgba8unorm-srgb"&,
+    "rgba8snorm"&,
+    "rgba8uint"&,
+    "rgba8sint"&,
+    "bgra8unorm"&,
+    "bgra8unorm-srgb"&,
+    "rgb9e5ufloat"&,
+    "rgb10a2uint"&,
+    "rgb10a2unorm"&,
+    "rg11b10ufloat"&,
+    "rg32uint"&,
+    "rg32sint"&,
+    "rg32float"&,
+    "rgba16unorm"&,
+    "rgba16snorm"&,
+    "rgba16uint"&,
+    "rgba16sint"&,
+    "rgba16float"&,
+    "rgba32uint"&,
+    "rgba32sint"&,
+    "rgba32float"&,
+    "stencil8"&,
+    "depth16unorm"&,
+    "depth24plus"&,
+    "depth24plus-stencil8"&,
+    "depth32float"&,
+    "depth32float-stencil8"&,
+    "bc1-rgba-unorm"&,
+    "bc1-rgba-unorm-srgb"&,
+    "bc2-rgba-unorm"&,
+    "bc2-rgba-unorm-srgb"&,
+    "bc3-rgba-unorm"&,
+    "bc3-rgba-unorm-srgb"&,
+    "bc4-r-unorm"&,
+    "bc4-r-snorm"&,
+    "bc5-rg-unorm"&,
+    "bc5-rg-snorm"&,
+    "bc6h-rgb-ufloat"&,
+    "bc6h-rgb-float"&,
+    "bc7-rgba-unorm"&,
+    "bc7-rgba-unorm-srgb"&,
+    "etc2-rgb8unorm"&,
+    "etc2-rgb8unorm-srgb"&,
+    "etc2-rgb8a1unorm"&,
+    "etc2-rgb8a1unorm-srgb"&,
+    "etc2-rgba8unorm"&,
+    "etc2-rgba8unorm-srgb"&,
+    "eac-r11unorm"&,
+    "eac-r11snorm"&,
+    "eac-rg11unorm"&,
+    "eac-rg11snorm"&,
+    "astc-4x4-unorm"&,
+    "astc-4x4-unorm-srgb"&,
+    "astc-5x4-unorm"&,
+    "astc-5x4-unorm-srgb"&,
+    "astc-5x5-unorm"&,
+    "astc-5x5-unorm-srgb"&,
+    "astc-6x5-unorm"&,
+    "astc-6x5-unorm-srgb"&,
+    "astc-6x6-unorm"&,
+    "astc-6x6-unorm-srgb"&,
+    "astc-8x5-unorm"&,
+    "astc-8x5-unorm-srgb"&,
+    "astc-8x6-unorm"&,
+    "astc-8x6-unorm-srgb"&,
+    "astc-8x8-unorm"&,
+    "astc-8x8-unorm-srgb"&,
+    "astc-10x5-unorm"&,
+    "astc-10x5-unorm-srgb"&,
+    "astc-10x6-unorm"&,
+    "astc-10x6-unorm-srgb"&,
+    "astc-10x8-unorm"&,
+    "astc-10x8-unorm-srgb"&,
+    "astc-10x10-unorm"&,
+    "astc-10x10-unorm-srgb"&,
+    "astc-12x10-unorm"&,
+    "astc-12x10-unorm-srgb"&,
+    "astc-12x12-unorm"&,
+    "astc-12x12-unorm-srgb"&,
+];
+ADDRESS_MODE := [
+    "clamp-to-edge"&,
+    "repeat"&,
+    "mirror-repeat"&,
+];
+FILTER_MODE := [
+    "nearest"&,
+    "linear"&,
+];
+MIPMAP_FILTER_MODE := [
+    "nearest"&,
+    "linear"&,
+];
+COMPARE_FUNCTION := [
+    "never"&,
+    "less"&,
+    "equal"&,
+    "less-equal"&,
+    "greater"&,
+    "not-equal"&,
+    "greater-equal"&,
+    "always"&,
+];
+BUFFER_BINDING_TYPE := [
+    "uniform"&,
+    "storage"&,
+    "read-only-storage"&,
+];
+SAMPLER_BINDING_TYPE := [
+    "filtering"&,
+    "non-filtering"&,
+    "comparison"&,
+];
+TEXTURE_SAMPLE_TYPE := [
+    "float"&,
+    "unfilterable-float"&,
+    "depth"&,
+    "sint"&,
+    "uint"&,
+];
+STORAGE_TEXTURE_ACCESS := [
+    "write-only"&,
+    "read-only"&,
+    "read-write"&,
+];
+PRIMITIVE_TOPOLOGY := [
+    "point-list"&,
+    "line-list"&,
+    "line-strip"&,
+    "triangle-list"&,
+    "triangle-strip"&,
+];
+FRONT_FACE := [
+    "ccw"&,
+    "cw"&,
+];
+CULL_MODE := [
+    "none"&,
+    "front"&,
+    "back"&,
+];
+BLEND_FACTOR := [
+    "zero"&,
+    "one"&,
+    "src"&,
+    "one-minus-src"&,
+    "src-alpha"&,
+    "one-minus-src-alpha"&,
+    "dst"&,
+    "one-minus-dst"&,
+    "dst-alpha"&,
+    "one-minus-dst-alpha"&,
+    "src-alpha-saturated"&,
+    "constant"&,
+    "one-minus-constant"&,
+    "src1"&,
+    "one-minus-src1"&,
+    "src1-alpha"&,
+    "one-minus-src1-alpha"&,
+];
+BLEND_OPERATION := [
+    "add"&,
+    "subtract"&,
+    "reverse-subtract"&,
+    "min"&,
+    "max"&,
+];
+STENCIL_OPERATION := [
+    "keep"&,
+    "zero"&,
+    "replace"&,
+    "invert"&,
+    "increment-clamp"&,
+    "decrement-clamp"&,
+    "increment-wrap"&,
+    "decrement-wrap"&,
+];
+INDEX_FORMAT := [
+    "uint16"&,
+    "uint32"&,
+];
+VERTEX_FORMAT := [
+    "uint8"&,
+    "uint8x2"&,
+    "uint8x4"&,
+    "sint8"&,
+    "sint8x2"&,
+    "sint8x4"&,
+    "unorm8"&,
+    "unorm8x2"&,
+    "unorm8x4"&,
+    "snorm8"&,
+    "snorm8x2"&,
+    "snorm8x4"&,
+    "uint16"&,
+    "uint16x2"&,
+    "uint16x4"&,
+    "sint16"&,
+    "sint16x2"&,
+    "sint16x4"&,
+    "unorm16"&,
+    "unorm16x2"&,
+    "unorm16x4"&,
+    "snorm16"&,
+    "snorm16x2"&,
+    "snorm16x4"&,
+    "float16"&,
+    "float16x2"&,
+    "float16x4"&,
+    "float32"&,
+    "float32x2"&,
+    "float32x3"&,
+    "float32x4"&,
+    "uint32"&,
+    "uint32x2"&,
+    "uint32x3"&,
+    "uint32x4"&,
+    "sint32"&,
+    "sint32x2"&,
+    "sint32x3"&,
+    "sint32x4"&,
+    "unorm10-10-10-2"&,
+    "unorm8x4-bgra"&,
+];
+VERTEX_STEP_MODE := [
+    "vertex"&,
+    "instance"&,
+];
+LOAD_OP := [
+    "load"&,
+    "clear"&,
+];
+STORE_OP := [
+    "store"&,
+    "discard"&,
+];
+QUERY_TYPE := [
+    "occlusion"&,
+    "timestamp"&,
+];
+ALPHA_MODE := [
+    "opaque"&,
+    "premultiplied"&,
+];
+FEATURE := [
+    "depth-clip-control"&,
+    "depth32float-stencil8"&,
+    "texture-compression-bc"&,
+    "texture-compression-bc-sliced-3d"&,
+    "texture-compression-etc2"&,
+    "texture-compression-astc"&,
+    "texture-compression-astc-sliced-3d"&,
+    "timestamp-query"&,
+    "indirect-first-instance"&,
+    "shader-f16"&,
+    "rg11b10ufloat-renderable"&,
+    "bgra8unorm-storage"&,
+    "float32-filterable"&,
+    "float32-blendable"&,
+    "clip-distances"&,
+    "dual-source-blending"&,
+    "subgroups"&,
+    "primitive-index"&,
+];

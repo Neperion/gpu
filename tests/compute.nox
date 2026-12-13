@@ -1,0 +1,56 @@
+// A compute shader doubles numbers; the result is read back and checked.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+builtin := import("builtin");
+SHADER := builtin.read_file("compute.wgsl");
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])}");
+    device := try adapter.device(s, .{ .label = "test"& });
+    defer device.drop();
+
+    n: usize = 1000;
+    values: [1000]u32 = undefined;
+    for v: in values mut&[..], i: u32 in 0.. {
+        v* = i;
+    }
+    data := device.buffer(.{ .label = "data"&, .size = n * 4, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+    defer data.drop();
+    out := device.buffer(.{ .label = "out"&, .size = n * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer out.drop();
+    device.queue.write(data, 0, values[..]&);
+
+    module := device.shader("double"&, SHADER&);
+    pipeline := device.compute_pipeline(.{ .label = "double"&, .module = module });
+    group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group);
+    pass.dispatch(u32.from((n + 63) / 64));
+    pass.end();
+    encoder.copy_buffer_to_buffer(data, 0, out, 0, n * 4);
+    device.queue.submit([encoder.finish()]&);
+
+    try out.map(s, .read);
+    got: [1000]u32 = undefined;
+    out.read(0, std.mem.bytes_of(got mut&[..]));
+    out.unmap();
+    for g: in got&[..], i: u32 in 0.. {
+        if g* != i * 2 + 1 {
+            println(f"wrong at {i}: {g*}");
+            return .map_failed;
+        }
+    }
+    println(f"1000 values doubled, errors: {device.errors()}");
+    return .ok;
+};

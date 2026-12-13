@@ -1,0 +1,6 @@
+# built programs
+*.wasm
+*.exe
+# their glue (`--js`)
+tests/*.js
+examples/web/*.js

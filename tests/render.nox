@@ -1,0 +1,116 @@
+// Draws a textured quad (a 2 by 2 checker, sampled) and a half-transparent
+// red triangle in front of it, with a depth buffer, into a texture; reads
+// the picture back and checks some pixels.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+
+SHADER := builtin.read_file("render.wgsl");
+SIZE: u32 = 64;
+
+Vertex := struct.ordered { x: f32, y: f32, u: f32, v: f32 };
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ });
+    defer device.drop();
+    q := device.queue;
+
+    // the checker: red green / blue white
+    checker := device.texture(.{ .label = "checker"&, .size = .{ .width = 2, .height = 2 }, .format = .rgba8unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    texels: [16]u8 = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    q.write_texture(.{ .texture = checker }, texels[..]&, .{ .bytes_per_row = 8 }, .{ .width = 2, .height = 2 });
+    sampler := device.sampler(.{ });
+
+    target := device.texture(.{ .label = "target"&, .size = .{ .width = SIZE, .height = SIZE }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    depth := device.texture(.{ .label = "depth"&, .size = .{ .width = SIZE, .height = SIZE }, .format = .depth24plus, .usage = .{ .render_attachment = true } });
+
+    quad: [6]Vertex = [
+        .{ .x = -1.0, .y = -1.0, .u = 0.0, .v = 1.0 },
+        .{ .x = 1.0, .y = -1.0, .u = 1.0, .v = 1.0 },
+        .{ .x = 1.0, .y = 1.0, .u = 1.0, .v = 0.0 },
+        .{ .x = -1.0, .y = -1.0, .u = 0.0, .v = 1.0 },
+        .{ .x = 1.0, .y = 1.0, .u = 1.0, .v = 0.0 },
+        .{ .x = -1.0, .y = 1.0, .u = 0.0, .v = 0.0 },
+    ];
+    vertices := device.buffer(.{ .label = "quad"&, .size = Vertex.size * 6, .usage = .{ .vertex = true, .copy_dst = true } });
+    q.write(vertices, 0, quad[..]&);
+
+    module := device.shader("render"&, SHADER&);
+    attributes := [
+        gpu.VertexAttribute{ .format = .float32x2, .offset = 0, .location = 0 },
+        gpu.VertexAttribute{ .format = .float32x2, .offset = 8, .location = 1 },
+    ];
+    depth_test := gpu.DepthStencilState{ .format = .depth24plus, .depth_write = true, .depth_compare = .less };
+    textured := device.render_pipeline(.{
+        .label = "textured"&,
+        .vertex = .{ .module = module, .entry = "quad"&, .buffers = [gpu.VertexBufferLayout{ .stride = Vertex.size, .attributes = attributes[..]& }]& },
+        .depth_stencil = depth_test,
+        .fragment = .{ .module = module, .entry = "textured"&, .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& },
+    });
+    red := device.render_pipeline(.{
+        .label = "red"&,
+        .vertex = .{ .module = module, .entry = "triangle"& },
+        .depth_stencil = depth_test,
+        .fragment = .{ .module = module, .entry = "red"&, .targets = [gpu.ColorTarget{ .format = .rgba8unorm, .blend = gpu.BlendState.alpha_blending() }]& },
+    });
+    group := device.bind_group("checker"&, textured.bind_group_layout(0), [
+        gpu.BindGroupEntry.view(0, checker.view()),
+        gpu.BindGroupEntry.sampler(1, sampler),
+    ]&);
+
+    readback := device.buffer(.{ .label = "picture"&, .size = u64.from(SIZE) * 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    encoder := device.encoder("frame"&);
+    pass := encoder.render_pass(.{
+        .colors = [gpu.ColorAttachment{ .view = target.view(), .clear = .{ .b = 1.0 } }]&,
+        .depth_stencil = gpu.DepthStencilAttachment{ .view = depth.view() },
+    });
+    pass.set_pipeline(red);           // in front first: the quad behind it fails the depth test there
+    pass.draw(3);
+    pass.set_pipeline(textured);
+    pass.set_bind_group(0, group);
+    pass.set_vertex_buffer(0, vertices);
+    pass.draw(6);
+    pass.end();
+    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = readback, .bytes_per_row = 256 }, .{ .width = SIZE, .height = SIZE });
+    q.submit([encoder.finish()]&);
+
+    try readback.map(s, .read);
+    pixels: [64 * 256]u8 = undefined;
+    readback.read(0, pixels mut&[..]);
+    readback.unmap();
+    at := proc(p: *[64 * 256]u8, x: u32, y: u32) -> [4]u8 {
+        i := usize.from(y) * 256 + usize.from(x) * 4;
+        return [p*[i], p*[i + 1], p*[i + 2], p*[i + 3]];
+    };
+    checks := [
+        (u32.from(4), u32.from(4), [u8.from(255), 0, 0, 255]),      // top left: red
+        (u32.from(60), u32.from(4), [u8.from(0), 255, 0, 255]),     // top right: green
+        (u32.from(4), u32.from(60), [u8.from(0), 0, 255, 255]),     // bottom left: blue
+        (u32.from(60), u32.from(60), [u8.from(255), 255, 255, 255]), // bottom right: white
+    ];
+    bad := 0;
+    for c: in checks&[..] {
+        got := at(pixels&, c*.0, c*.1);
+        if got != c*.2 {
+            println(f"pixel {c*.0},{c*.1}: {got}, wanted {c*.2}");
+            bad += 1;
+        }
+    }
+    // the triangle: half red over the clear colour (the quad is behind it)
+    middle := at(pixels&, 32, 34);
+    if middle[0] < 120 or middle[0] > 136 or middle[2] < 120 or middle[2] > 136 {
+        println(f"middle pixel {middle}, wanted half red over blue");
+        bad += 1;
+    }
+    println(f"picture checked: {bad} wrong, errors: {device.errors()}");
+    if bad > 0 or device.errors() > 0 {
+        return .map_failed;
+    }
+    return .ok;
+};
