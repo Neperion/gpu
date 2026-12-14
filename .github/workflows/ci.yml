@@ -1,0 +1,50 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # Mesa's lavapipe: Vulkan on the processor
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: gpu
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/media
+          path: media
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev gcc-mingw-w64-x86-64 clang lld libclang-rt-18-dev-wasm32
+      - name: Tests (lavapipe)
+        working-directory: gpu
+        run: |
+          nox run tests/compute.nox
+          nox run tests/render.nox
+          nox run tests/timer.nox
+      - name: Build for Windows and a page
+        working-directory: gpu
+        run: |
+          nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
+          nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
+          for f in tests/compute.nox tests/render.nox tests/timer.nox tests/surface.nox examples/window.nox; do
+            nox build --target wasm32-freestanding "$f" -o /tmp/out.wasm --js /tmp/out.js
+          done

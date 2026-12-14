@@ -11,6 +11,23 @@ WGSL.
 | macOS | wgpu-native (Metal) | written, not yet run there |
 | Page (`--target wasm32-freestanding`) | the browser's WebGPU (`js/gpu.js`) | works (Chrome, Deno) |
 
+## Getting started
+
+You need [Nox](https://github.com/Neperion/nox) (its README says how to
+install it or build it from source with a C compiler) and a C compiler.
+The libraries import each other by path, so clone them side by side in
+one folder:
+
+```sh
+git clone https://github.com/Neperion/nox      # or install a release
+git clone https://github.com/Neperion/gpu
+git clone https://github.com/Neperion/media      # only for examples/window.nox
+```
+
+gpu downloads [wgpu-native](https://github.com/gfx-rs/wgpu-native) by
+itself on the first desktop build (see Building). The windowed example
+opens its window with [media](https://github.com/Neperion/media).
+
 ## Use
 
 gpu is a package (the compiler's tooling.md, "Packages"): the
