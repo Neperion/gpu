@@ -155,9 +155,9 @@ WHOLE_SIZE: u64 = u64.max;
 STRLEN: usize = usize.max;
 UNDEFINED_U32: u32 = u32.max;
 
-// WebGPU's strings: bytes and their length.
+// WebGPU's strings: UTF-8 bytes and their length.
 text := proc(v: w.WGPUStringView) -> *str {
-    return (v.data? orelse return ""&)[0..v.length];
+    return (*str).from((v.data? orelse return ""&)[0..v.length]);
 };
 
 view := proc(s: *str) -> w.WGPUStringView {
@@ -390,8 +390,9 @@ adapter_name := proc(a: Adapter, buffer: *mut []u8) -> *str {
     defer w.wgpuAdapterInfoFreeMembers(info);
     name := text(info.device);
     n := std.math.min(name.len, buffer.len);
+    while !name.is_boundary(n) { n -= 1 }      // (whole characters)
     std.mem.copy(buffer[0..n], name[0..n]);
-    return buffer[0..n];
+    return (*str).from(buffer[0..n]);
 };
 
 adapter_limits := proc(a: Adapter) -> gpu.Limits {

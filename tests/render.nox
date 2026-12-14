@@ -98,14 +98,14 @@ main := proc() -> Result(gpu.Error) {
     for c: in checks&[..] {
         got := at(pixels&, c*.0, c*.1);
         if got != c*.2 {
-            println(f"pixel {c*.0},{c*.1}: {got}, wanted {c*.2}");
+            println(f"pixel {c*.0},{c*.1}: {got#d}, wanted {c*.2#d}");
             bad += 1;
         }
     }
     // the triangle: half red over the clear colour (the quad is behind it)
     middle := at(pixels&, 32, 34);
     if middle[0] < 120 or middle[0] > 136 or middle[2] < 120 or middle[2] > 136 {
-        println(f"middle pixel {middle}, wanted half red over blue");
+        println(f"middle pixel {middle#d}, wanted half red over blue");
         bad += 1;
     }
     println(f"picture checked: {bad} wrong, errors: {device.errors()}");

@@ -588,7 +588,8 @@ adapter_drop := proc(a: Adapter) {
 
 adapter_name := proc(a: Adapter, buffer: *mut []u8) -> *str {
     n := adapter_info(a, .{ .data = buffer });
-    return buffer[0..std.math.min(usize.from(n), buffer.len)];
+    got := buffer[0..std.math.min(usize.from(n), buffer.len)];
+    return (*str).from(got[0..std.unicode.utf8_valid_up_to(got)]);     // (whole characters)
 };
 
 // Limits by WebGPU's names (gpu.js turns `max_bind_groups` into
