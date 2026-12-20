@@ -53,6 +53,7 @@ export {
     adapter_limits,
     adapter_has,
     instance_has_wgsl,
+    texture_mip_levels,
     adapter_device,
     device_queue,
     device_drop,
@@ -442,6 +443,7 @@ extern "gpu" write_mapped: proc(buffer: Object, offset: f64, data: js.Bytes);
 extern "gpu" unmap: proc(buffer: Object);
 extern "gpu" texture_extent: proc(texture: Object) -> GPUExtent3D;
 extern "gpu" texture_format_name: proc(texture: Object, name: js.Bytes) -> u32;
+extern "gpu" mip_level_count: proc(texture: Object) -> u32;
 extern "gpu" finish_commands: proc(encoder: Object) -> Object;
 extern "gpu" copy_buffer_to_buffer: proc(encoder: Object, source: Object, source_offset: f64, dest: Object, dest_offset: f64, size: f64);
 extern "gpu" copy_buffer_to_texture: proc(encoder: Object, source: GPUTexelCopyBufferInfo, dest: GPUTexelCopyTextureInfo, size: GPUExtent3D);
@@ -790,6 +792,10 @@ texture_destroy := proc(t: Texture) {
 texture_size := proc(t: Texture) -> gpu.Extent3D {
     e := texture_extent(t);
     return .{ .width = e.width, .height = e.height, .depth = e.depthOrArrayLayers };
+};
+
+texture_mip_levels := proc(t: Texture) -> u32 {
+    return mip_level_count(t);
 };
 
 texture_format := proc(t: Texture) -> gpu.TextureFormat {

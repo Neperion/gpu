@@ -1,0 +1,263 @@
+// Getting data onto the GPU in one call: buffers made with their bytes,
+// textures with their texels, and mipmaps made by the GPU itself.
+// gpu.nox's methods (`Device.buffer_with`, `Device.texture_with`,
+// `gpu.Mipmaps`) are these.
+std := import("std.nox");
+using std.prelude;
+gpu := import("gpu.nox");
+
+export {
+    Block,
+    block_of,
+    mip_levels,
+    buffer_with,
+    texture_with,
+    Mipmaps,
+}
+
+// A texture format's texel block: `bytes` for `width` x `height` texels
+// (1 x 1 except compressed formats). Depth and stencil formats have none
+// that a copy can name for the whole texel: `bytes` is 0.
+Block := struct { bytes: u32, width: u32, height: u32 };
+
+block_of := proc(format: gpu.TextureFormat) -> Block {
+    return BLOCKS[gpu.TextureFormat.tag_of(format)];
+};
+
+// How many mip levels a full chain of a `width` x `height` texture has
+// (1 for 1 x 1): what `TextureDescriptor.mip_levels` takes for mipmaps.
+mip_levels := proc(width: u32, height: u32) -> u32 {
+    side := std.math.max(width, height);
+    levels: u32 = 1;
+    while side > 1 {
+        side >>= 1;
+        levels += 1;
+    }
+    return levels;
+};
+
+buffer_with := proc(device: gpu.Device, label: *str, usage: gpu.BufferUsage, bytes: *[]u8) -> gpu.Buffer {
+    // (a mapped buffer's size is a multiple of 4; the rest stays 0)
+    size := (u64.from(bytes.len) + 3) & ~u64.from(3);
+    buffer := device.buffer(.{ .label = label, .size = std.math.max(size, 4), .usage = usage, .mapped = true });
+    buffer.write(0, bytes);
+    buffer.unmap();
+    return buffer;
+};
+
+texture_with := proc(device: gpu.Device, d: gpu.TextureDescriptor, texels: *[]u8) -> gpu.Texture {
+    block := block_of(d.format);
+    assert(block.bytes > 0);    // (a depth or stencil texture is drawn, not written)
+    across := (d.size.width + block.width - 1) / block.width;
+    down := (d.size.height + block.height - 1) / block.height;
+    layers := d.size.depth;
+    assert(u64.from(texels.len) >= u64.from(across) * u64.from(block.bytes) * u64.from(down) * u64.from(layers));
+    desc := d;
+    desc.usage.copy_dst = true;
+    texture := device.texture(desc);
+    device.queue.write_texture(.{ .texture = texture }, texels, .{ .bytes_per_row = across * block.bytes, .rows_per_image = down }, d.size);
+    return texture;
+};
+
+// Draws each mip level of a texture from the one above it, filtered
+// (a box filter, bilinear), for every layer: one pipeline per format,
+// kept for the next texture of that format.
+//
+//   mipmaps := gpu.Mipmaps.new(device);
+//   defer mipmaps mut&.drop();
+//   picture := device.texture_with(.{ ..., .mip_levels = gpu.mip_levels(w, h),
+//       .usage = .{ .texture_binding = true, .render_attachment = true } }, texels);
+//   mipmaps mut&.make(picture);       // submits its own commands
+//
+// The texture needs `.render_attachment` and `.texture_binding`, a 2D
+// dimension and a format that can be drawn into and filtered (rgba8unorm,
+// its sRGB twin, bgra8unorm, rgba16float, r8unorm, ...).
+Mipmaps := struct {
+    device: gpu.Device,
+    module: gpu.ShaderModule,
+    sampler: gpu.Sampler,
+    formats: [8]gpu.TextureFormat = undefined,
+    pipelines: [8]gpu.RenderPipeline = undefined,
+    count: usize = 0,
+};
+
+MIPMAP_SHADER := "@group(0) @binding(0) var above: texture_2d<f32>;\n@group(0) @binding(1) var blend: sampler;\nstruct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f }\n@vertex fn corner(@builtin(vertex_index) i: u32) -> Corner {\n    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return Corner(vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);\n}\n@fragment fn texel(c: Corner) -> @location(0) vec4f {\n    return textureSampleLevel(above, blend, c.uv, 0.0);\n}\n";
+
+Mipmaps.new := proc(device: gpu.Device) -> Self {
+    return .{
+        .device = device,
+        .module = device.shader("gpu mipmaps"&, MIPMAP_SHADER&),
+        .sampler = device.sampler(.{ .label = "gpu mipmaps"&, .mag = .linear, .min = .linear }),
+    };
+};
+
+Mipmaps.drop := proc(self: *mut Self) {
+    for p: in self*.pipelines&[0..self*.count] {
+        p*.drop();
+    }
+    self*.count = 0;
+    self*.sampler.drop();
+    self*.module.drop();
+};
+
+Mipmaps.pipeline := proc(self: *mut Self, format: gpu.TextureFormat) -> gpu.RenderPipeline {
+    for f: in self*.formats&[0..self*.count], i: usize in 0.. {
+        if f* == format {
+            return self*.pipelines[i];
+        }
+    }
+    pipeline := self*.device.render_pipeline(.{
+        .label = "gpu mipmaps"&,
+        .vertex = .{ .module = self*.module, .entry = "corner"& },
+        .fragment = .{ .module = self*.module, .entry = "texel"&, .targets = [gpu.ColorTarget{ .format = format }]& },
+    });
+    if self*.count == self*.pipelines.len {
+        // (more formats than places: the oldest goes)
+        self*.pipelines[0].drop();
+        for i: usize in 1..self*.count {
+            self*.pipelines[i - 1] = self*.pipelines[i];
+            self*.formats[i - 1] = self*.formats[i];
+        }
+        self*.count -= 1;
+    }
+    self*.formats[self*.count] = format;
+    self*.pipelines[self*.count] = pipeline;
+    self*.count += 1;
+    return pipeline;
+};
+
+// Fills levels 1 and on of `texture` from level 0, and submits.
+Mipmaps.make := proc(self: *mut Self, texture: gpu.Texture) {
+    encoder := self*.device.encoder("gpu mipmaps"&);
+    self.record(encoder, texture);
+    self*.device.queue.submit([encoder.finish()]&);
+};
+
+// As `make`, into commands of the program's own.
+Mipmaps.record := proc(self: *mut Self, encoder: gpu.CommandEncoder, texture: gpu.Texture) {
+    format := texture.format();
+    pipeline := self.pipeline(format);
+    layout := pipeline.bind_group_layout(0);
+    defer layout.drop();
+    levels := texture.mip_levels();
+    layers := texture.layers();
+    for layer: u32 in 0..layers {
+        for level: u32 in 1..levels {
+            above := texture.view(.{ .dimension = .d2, .base_mip = level - 1, .mip_count = 1, .base_layer = layer, .layer_count = 1 });
+            defer above.drop();
+            target := texture.view(.{ .dimension = .d2, .base_mip = level, .mip_count = 1, .base_layer = layer, .layer_count = 1 });
+            defer target.drop();
+            group := self*.device.bind_group("gpu mipmaps"&, layout, [gpu.BindGroupEntry.view(0, above), gpu.BindGroupEntry.sampler(1, self*.sampler)]&);
+            defer group.drop();
+            pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = target, .load = .clear }]& });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group);
+            pass.draw(3);
+            pass.end();
+        }
+    }
+};
+
+BLOCKS := [
+    Block{ .bytes = 1, .width = 1, .height = 1 }, // r8unorm
+    Block{ .bytes = 1, .width = 1, .height = 1 }, // r8snorm
+    Block{ .bytes = 1, .width = 1, .height = 1 }, // r8uint
+    Block{ .bytes = 1, .width = 1, .height = 1 }, // r8sint
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // r16unorm
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // r16snorm
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // r16uint
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // r16sint
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // r16float
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // rg8unorm
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // rg8snorm
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // rg8uint
+    Block{ .bytes = 2, .width = 1, .height = 1 }, // rg8sint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // r32uint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // r32sint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // r32float
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rg16unorm
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rg16snorm
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rg16uint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rg16sint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rg16float
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgba8unorm
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgba8unorm_srgb
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgba8snorm
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgba8uint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgba8sint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // bgra8unorm
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // bgra8unorm_srgb
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgb9e5ufloat
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgb10a2uint
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rgb10a2unorm
+    Block{ .bytes = 4, .width = 1, .height = 1 }, // rg11b10ufloat
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rg32uint
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rg32sint
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rg32float
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rgba16unorm
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rgba16snorm
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rgba16uint
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rgba16sint
+    Block{ .bytes = 8, .width = 1, .height = 1 }, // rgba16float
+    Block{ .bytes = 16, .width = 1, .height = 1 }, // rgba32uint
+    Block{ .bytes = 16, .width = 1, .height = 1 }, // rgba32sint
+    Block{ .bytes = 16, .width = 1, .height = 1 }, // rgba32float
+    Block{ .bytes = 0, .width = 1, .height = 1 }, // stencil8
+    Block{ .bytes = 0, .width = 1, .height = 1 }, // depth16unorm
+    Block{ .bytes = 0, .width = 1, .height = 1 }, // depth24plus
+    Block{ .bytes = 0, .width = 1, .height = 1 }, // depth24plus_stencil8
+    Block{ .bytes = 0, .width = 1, .height = 1 }, // depth32float
+    Block{ .bytes = 0, .width = 1, .height = 1 }, // depth32float_stencil8
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // bc1_rgba_unorm
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // bc1_rgba_unorm_srgb
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc2_rgba_unorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc2_rgba_unorm_srgb
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc3_rgba_unorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc3_rgba_unorm_srgb
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // bc4_r_unorm
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // bc4_r_snorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc5_rg_unorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc5_rg_snorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc6h_rgb_ufloat
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc6h_rgb_float
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc7_rgba_unorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // bc7_rgba_unorm_srgb
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // etc2_rgb8unorm
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // etc2_rgb8unorm_srgb
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // etc2_rgb8a1unorm
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // etc2_rgb8a1unorm_srgb
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // etc2_rgba8unorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // etc2_rgba8unorm_srgb
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // eac_r11unorm
+    Block{ .bytes = 8, .width = 4, .height = 4 }, // eac_r11snorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // eac_rg11unorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // eac_rg11snorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // astc_4x4_unorm
+    Block{ .bytes = 16, .width = 4, .height = 4 }, // astc_4x4_unorm_srgb
+    Block{ .bytes = 16, .width = 5, .height = 4 }, // astc_5x4_unorm
+    Block{ .bytes = 16, .width = 5, .height = 4 }, // astc_5x4_unorm_srgb
+    Block{ .bytes = 16, .width = 5, .height = 5 }, // astc_5x5_unorm
+    Block{ .bytes = 16, .width = 5, .height = 5 }, // astc_5x5_unorm_srgb
+    Block{ .bytes = 16, .width = 6, .height = 5 }, // astc_6x5_unorm
+    Block{ .bytes = 16, .width = 6, .height = 5 }, // astc_6x5_unorm_srgb
+    Block{ .bytes = 16, .width = 6, .height = 6 }, // astc_6x6_unorm
+    Block{ .bytes = 16, .width = 6, .height = 6 }, // astc_6x6_unorm_srgb
+    Block{ .bytes = 16, .width = 8, .height = 5 }, // astc_8x5_unorm
+    Block{ .bytes = 16, .width = 8, .height = 5 }, // astc_8x5_unorm_srgb
+    Block{ .bytes = 16, .width = 8, .height = 6 }, // astc_8x6_unorm
+    Block{ .bytes = 16, .width = 8, .height = 6 }, // astc_8x6_unorm_srgb
+    Block{ .bytes = 16, .width = 8, .height = 8 }, // astc_8x8_unorm
+    Block{ .bytes = 16, .width = 8, .height = 8 }, // astc_8x8_unorm_srgb
+    Block{ .bytes = 16, .width = 10, .height = 5 }, // astc_10x5_unorm
+    Block{ .bytes = 16, .width = 10, .height = 5 }, // astc_10x5_unorm_srgb
+    Block{ .bytes = 16, .width = 10, .height = 6 }, // astc_10x6_unorm
+    Block{ .bytes = 16, .width = 10, .height = 6 }, // astc_10x6_unorm_srgb
+    Block{ .bytes = 16, .width = 10, .height = 8 }, // astc_10x8_unorm
+    Block{ .bytes = 16, .width = 10, .height = 8 }, // astc_10x8_unorm_srgb
+    Block{ .bytes = 16, .width = 10, .height = 10 }, // astc_10x10_unorm
+    Block{ .bytes = 16, .width = 10, .height = 10 }, // astc_10x10_unorm_srgb
+    Block{ .bytes = 16, .width = 12, .height = 10 }, // astc_12x10_unorm
+    Block{ .bytes = 16, .width = 12, .height = 10 }, // astc_12x10_unorm_srgb
+    Block{ .bytes = 16, .width = 12, .height = 12 }, // astc_12x12_unorm
+    Block{ .bytes = 16, .width = 12, .height = 12 }, // astc_12x12_unorm_srgb
+];

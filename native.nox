@@ -39,6 +39,7 @@ export {
     Surface,
     instance_new,
     instance_has_wgsl,
+    texture_mip_levels,
     compute_set_immediates,
     render_set_immediates,
     adapter_backend,
@@ -878,14 +879,26 @@ buffer_map_start := proc(b: Buffer, mode: gpu.MapMode, offset: u64, size: u64) -
     return slot;
 };
 
+// (wgpu-native maps from multiples of 8, in multiples of 4: the range
+// around the bytes asked for, which the buffer's own map covers)
+Around := struct { start: u64, size: usize, skip: usize };
+
+around := proc(offset: u64, n: usize) -> Around {
+    start := offset & ~u64.from(7);
+    end := (offset + u64.from(n) + 3) & ~u64.from(3);
+    return .{ .start = start, .size = usize.from(end - start), .skip = usize.from(offset - start) };
+};
+
 buffer_read := proc(b: Buffer, offset: u64, out: *mut []u8) {
-    mapped := ([*]u8).from(w.wgpuBufferGetConstMappedRange(b, offset, out.len)? orelse std.panic("gpu: Buffer.read: those bytes aren't mapped"));
-    std.mem.copy(out, mapped[0..out.len]);
+    r := around(offset, out.len);
+    mapped := ([*]u8).from(w.wgpuBufferGetConstMappedRange(b, r.start, r.size)? orelse std.panic("gpu: Buffer.read: those bytes aren't mapped"));
+    std.mem.copy(out, mapped[r.skip..r.skip + out.len]);
 };
 
 buffer_write := proc(b: Buffer, offset: u64, bytes: *[]u8) {
-    mapped := ([*mut]u8).from(w.wgpuBufferGetMappedRange(b, offset, bytes.len)? orelse std.panic("gpu: Buffer.write: those bytes aren't mapped for writing"));
-    std.mem.copy(mapped[0..bytes.len], bytes);
+    r := around(offset, bytes.len);
+    mapped := ([*mut]u8).from(w.wgpuBufferGetMappedRange(b, r.start, r.size)? orelse std.panic("gpu: Buffer.write: those bytes aren't mapped for writing"));
+    std.mem.copy(mapped[r.skip..r.skip + bytes.len], bytes);
 };
 
 buffer_unmap := proc(b: Buffer) {
@@ -942,6 +955,10 @@ format_from := proc(f: w.WGPUTextureFormat) -> gpu.TextureFormat {
         }
     }
     return out;
+};
+
+texture_mip_levels := proc(t: Texture) -> u32 {
+    return w.wgpuTextureGetMipLevelCount(t);
 };
 
 texture_format := proc(t: Texture) -> gpu.TextureFormat {

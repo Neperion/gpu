@@ -316,6 +316,29 @@ works in both without `requires`. wgpu-native has no swizzles, no
 subgroup size control, and makes transient textures ordinary ones;
 `has_wgsl` there answers from the list naga takes.
 
+### Uploads
+
+```nox
+corners := device.buffer_with("corners"&, .{ .vertex = true }, std.mem.as_bytes(CORNERS&));
+
+// a picture from media.image (rows packed; any format but depth/stencil)
+picture := device.texture_with(.{
+    .size = .{ .width = image.width, .height = image.height },
+    .format = .rgba8unorm_srgb,
+    .mip_levels = gpu.mip_levels(image.width, image.height),
+    .usage = .{ .texture_binding = true, .render_attachment = true },
+}, std.mem.bytes_of(image.pixels));
+
+mipmaps := gpu.Mipmaps.new(device);     // keeps a pipeline per format
+defer mipmaps mut&.drop();
+mipmaps mut&.make(picture);             // or .record(encoder, picture)
+```
+
+`texture_with` writes every layer of level 0 and adds `copy_dst`;
+`TextureFormat.block()` gives the bytes per texel (per block when
+compressed). gpu has no staging ring of its own: `queue.write` and
+`queue.write_texture` already copy through wgpu's and the browser's.
+
 ### GPU timers
 
 ```nox
@@ -403,6 +426,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a transient depth attachment (each where the engine has it) |
+| `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
@@ -427,6 +451,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   commands one function each.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
 - `build.nox`: wgpu-native, a release for each desktop system.
+- `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 
 ## Not yet
