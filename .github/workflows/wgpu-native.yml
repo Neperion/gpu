@@ -1,0 +1,62 @@
+# gpu's wgpu-native: the v29.0.0.0 release with wgpu-native/*.patch,
+# built for every desktop target and published as a release of this
+# repository. Push a tag `wgpu-native-v29.0.0.0-N` (or run it by hand with
+# that tag name) and build.nox can name the release's zips.
+name: wgpu-native
+on:
+  push:
+    tags: ["wgpu-native-*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (wgpu-native-v29.0.0.0-N)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, zip: wgpu-linux-x86_64-release.zip }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, zip: wgpu-linux-aarch64-release.zip }
+          - { os: ubuntu-22.04, target: x86_64-pc-windows-gnu, zip: wgpu-windows-x86_64-gnu-release.zip }
+          - { os: macos-14, target: aarch64-apple-darwin, zip: wgpu-macos-aarch64-release.zip }
+          - { os: macos-14, target: x86_64-apple-darwin, zip: wgpu-macos-x86_64-release.zip }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          rustup target add ${{ matrix.target }}
+          if [ "${{ matrix.target }}" = x86_64-pc-windows-gnu ]; then
+            sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          fi
+      - name: Build
+        run: sh wgpu-native/build.sh ${{ matrix.target }} ${{ matrix.zip }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.zip }}
+          path: ${{ matrix.zip }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: zips
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd zips
+          sha256sum *.zip > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "wgpu-native v29.0.0.0 with gpu's patches (wgpu-native/ in this repository): pipeline caches on Vulkan and Direct3D 12." \
+            *.zip SHA256SUMS
