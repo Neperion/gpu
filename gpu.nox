@@ -68,6 +68,18 @@ export {
     Surface,
     SurfaceError,
     Timer,
+    // errors, shader messages, the device lost
+    ErrorKind,
+    DeviceError,
+    LostReason,
+    DeviceLost,
+    ShaderPart,
+    ShaderMessage,
+    ShaderMessages,
+    MessageKind,
+    AdapterInfo,
+    AdapterKind,
+    Report,
     // descriptors and the values in them
     InstanceOptions,
     Backend,
@@ -147,6 +159,9 @@ export {
     QueryType,
     AlphaMode,
     Feature,
+    DebugCall,
+    ShaderSource,
+    WholeMessage,
     // the backend itself: `gpu.backend.w` is webgpu.h on the desktop
     backend,
     is_web,
@@ -463,6 +478,9 @@ ColorWrites.bits := proc(self: Self) -> u64 {
 
 MapMode := union { read:, write: };
 
+// (for the backends: which debug call)
+DebugCall := union { push:, pop:, marker: };
+
 // ------------------------------------------------------------ instance, adapter, device
 
 Instance := struct { raw: impl.Instance };
@@ -473,6 +491,12 @@ InstanceOptions := struct {
     // `.dx12` makes shaders with DXC when dxcompiler.dll is beside the
     // program or on the PATH, else with the older, slower FXC.
     backend: ?Backend = null,
+    // The system API's own checks too (Vulkan's validation layers,
+    // Direct3D 12's debug layer): slow, for finding a bug. They must be
+    // installed (Vulkan's come with its SDK). wgpu checks every call
+    // against WebGPU's rules either way. The variables WGPU_DEBUG and
+    // WGPU_VALIDATION (1 or 0) override it.
+    debug: bool = false,
 };
 
 // Where adapters and windows' surfaces come from.
@@ -521,6 +545,30 @@ Adapter.backend := proc(self: Self) -> Backend {
 // The adapter's name ("NVIDIA GeForce RTX 4070", "llvmpipe"), in `buffer`.
 Adapter.name := proc(self: Self, buffer: *mut []u8) -> *str {
     return impl.adapter_name(self.raw, buffer);
+};
+
+// What kind of processor an adapter is.
+AdapterKind := union { discrete:, integrated:, cpu:, unknown: };
+
+// What the adapter says about itself, its names in the buffer given to
+// `info` (any may be empty: a page shows only what the browser lets it).
+AdapterInfo := struct {
+    vendor: *str,                        // "nvidia", "amd", "intel", ...
+    architecture: *str,                  // "ada-lovelace", "rdna-3", ... (often empty on the desktop)
+    device: *str,                        // the GPU's name
+    description: *str,                   // the driver's name and version, on the desktop
+    vendor_id: u32 = 0,                  // PCI ids (0 where unknown, as in a page)
+    device_id: u32 = 0,
+    kind: AdapterKind = .unknown,
+    backend: Backend,
+    subgroup_min_size: u32 = 0,          // 0 where unknown
+    subgroup_max_size: u32 = 0,
+};
+
+// The adapter's names and kind, the names in `buffer` (256 bytes is
+// plenty; a name that doesn't fit is cut at a character).
+Adapter.info := proc(self: Self, buffer: *mut []u8) -> AdapterInfo {
+    return impl.adapter_info(self.raw, buffer);
 };
 
 // The most the adapter allows (ask for them in `DeviceOptions.limits`).
@@ -608,6 +656,101 @@ Device.has := proc(self: Self, feature: Feature) -> bool {
 // (each is printed as it comes: on stderr, or the page's console).
 Device.errors := proc(self: Self) -> u32 {
     return impl.device_errors(self.raw);
+};
+
+// ------------------------------------------------------------ errors the program catches
+
+// What an error scope catches (WebGPU's GPUErrorFilter), and the kind of
+// error it caught.
+ErrorKind := union { validation:, out_of_memory:, internal: };
+
+// An error a scope caught: its kind, and wgpu's or the browser's text (in
+// the buffer given to `pop_error_scope`, cut at a character).
+DeviceError := struct { kind: ErrorKind, message: *str };
+
+// Until the matching `pop_error_scope`, the errors of `kind` that calls on
+// the device make are caught, instead of printed and counted: a program
+// tries something that may fail (a large buffer, a pipeline) and finds
+// out. Scopes nest; an error goes to the innermost one of its kind.
+//
+//   device.push_error_scope(.out_of_memory);
+//   big := device.buffer(.{ .size = 1 << 32, .usage = .{ .storage = true } });
+//   message: [512]u8 = undefined;
+//   if try device.pop_error_scope(s, message mut&[..]) => e: { ...smaller... }
+//
+// On the desktop the scopes belong to the device, not to the thread: a
+// pipeline made in the background meanwhile (`compute_pipeline_start`)
+// reports into them too. wgpu-native makes no `.internal` errors, so such
+// a scope catches nothing there.
+Device.push_error_scope := proc(self: Self, kind: ErrorKind) {
+    impl.device_push_scope(self.raw, kind);
+};
+
+// Ends the innermost scope: the first error it caught, or null. The
+// desktop answers at once; a page waits for the browser.
+Device.pop_error_scope := proc(self: Self, s: std.Stream, message: *mut []u8) -> Result(Error, ?DeviceError) {
+    return impl.device_pop_scope(self.raw, s, message);
+};
+
+// Why a device was lost: `destroy()` was called, or anything else (the
+// driver reset the GPU, it was unplugged, the system slept, ...).
+LostReason := union { destroyed:, unknown: };
+
+DeviceLost := struct { reason: LostReason, message: *str };
+
+// Null while the device works. Once it is lost, why (its text in
+// `message`): nothing made from it works any more, and calls on it do
+// nothing. To go on, ask the instance for an adapter again, then a new
+// device, and make everything again.
+// (wgpu-native finds out at the first call that fails because of it.)
+//
+//   if device.lost(message mut&[..])? => why: { ...start the GPU again... }
+Device.lost := proc(self: Self, message: *mut []u8) -> ?DeviceLost {
+    return impl.device_lost(self.raw, message);
+};
+
+// Loses the device on purpose, at once: its memory is freed, and `lost`
+// says `.destroyed` (`drop` still lets go of the handle).
+Device.destroy := proc(self: Self) {
+    impl.device_destroy(self.raw);
+};
+
+// Starts recording what the device does for a graphics debugger the
+// program runs under (RenderDoc, PIX, Xcode): true if one took it. A page
+// has none (false); the browser's own tools record pages.
+Device.start_capture := proc(self: Self) -> bool {
+    return impl.device_start_capture(self.raw);
+};
+
+Device.stop_capture := proc(self: Self) {
+    impl.device_stop_capture(self.raw);
+};
+
+// How many objects of each kind wgpu holds now, for finding leaks: a count
+// that grows from frame to frame is something not dropped (the desktop
+// only; null in a page).
+Report := struct {
+    adapters: u64 = 0,
+    devices: u64 = 0,
+    queues: u64 = 0,
+    buffers: u64 = 0,
+    textures: u64 = 0,
+    texture_views: u64 = 0,
+    samplers: u64 = 0,
+    shader_modules: u64 = 0,
+    bind_group_layouts: u64 = 0,
+    bind_groups: u64 = 0,
+    pipeline_layouts: u64 = 0,
+    compute_pipelines: u64 = 0,
+    render_pipelines: u64 = 0,
+    render_bundles: u64 = 0,
+    command_buffers: u64 = 0,
+    query_sets: u64 = 0,
+    surfaces: u64 = 0,
+};
+
+Instance.report := proc(self: Self) -> ?Report {
+    return impl.instance_report(self.raw);
 };
 
 // ------------------------------------------------------------ buffers
@@ -785,15 +928,313 @@ Sampler.drop := proc(self: Self) {
 
 // ------------------------------------------------------------ shaders, layouts, bind groups
 
-ShaderModule := struct { raw: impl.ShaderModule };
+ShaderModule := struct {
+    raw: impl.ShaderModule,
+    source: ?*mut ShaderSource = null,   // its parts' names and places, for its messages
+};
 
-// A module of WGSL source; its errors are reported as the device's.
+// A module of WGSL source. An error in it is printed as a compiler's
+// (`label:line:column: error: ...`, with the line) and counted in
+// `device.errors()`; `messages` gives them to the program.
 Device.shader := proc(self: Self, label: *str, wgsl: *str) -> ShaderModule {
-    return .{ .raw = impl.device_shader(self.raw, label, wgsl) };
+    return self.shader_parts(label, [ShaderPart{ .name = label, .wgsl = wgsl }]&);
+};
+
+// A named piece of a module's WGSL, as a file of it: WGSL has no imports,
+// so a program glues files together, and `shader_parts` keeps track of
+// where each one went.
+ShaderPart := struct { name: *str, wgsl: *str };
+
+// A module of several parts, glued in order (a line break between two
+// where the first has none at its end). Its messages name the part and
+// the line in it: `shaders/lighting.wgsl:120:18`, not line 2,204 of the
+// glued text.
+//
+//   module := device.shader_parts("world"&, [
+//       gpu.ShaderPart{ .name = "shaders/common.wgsl"&, .wgsl = COMMON& },
+//       gpu.ShaderPart{ .name = "shaders/lighting.wgsl"&, .wgsl = LIGHTING& },
+//   ]&);
+Device.shader_parts := proc(self: Self, label: *str, parts: *[]ShaderPart) -> ShaderModule {
+    source := ShaderSource.new(label, parts);
+    a := std.heap.allocator;
+    text: std.List(u8) = .{ };
+    defer text mut&.drop(a);
+    for p: in parts, i: usize in 0.. {
+        ok := text mut&.extend(a, p*.wgsl);
+        if ok == .ok and p*.wgsl.len > 0 and p*.wgsl[p*.wgsl.len - 1]* != '\n' and i + 1 < parts.len {
+            ok = text mut&.append(a, '\n');
+        }
+        if ok != .ok {
+            std.panic("gpu: no memory for a shader's text");
+        }
+    }
+    wgsl := (*str).from(text.elems) if parts.len != 1 else parts[0]*.wgsl;
+    return .{ .raw = impl.device_shader(self.raw, label, wgsl, source), .source = source };
 };
 
 ShaderModule.drop := proc(self: Self) {
     impl.shader_drop(self.raw);
+    if self.source? => source: {
+        source.free();
+    }
+};
+
+MessageKind := union { error:, warning:, info: };
+
+// One message of the WGSL compiler about a module.
+ShaderMessage := struct {
+    kind: MessageKind,
+    text: *str,
+    file: *str,                          // the part's name (`shader_parts`), or the module's label
+    line: u32 = 0,                       // from 1, in the part; 0: the message names no place
+    column: u32 = 0,                     // from 1, in characters
+    offset: u64 = 0,                     // in bytes from the part's start
+    length: u64 = 0,                     // bytes of the text it is about
+};
+
+// A module's messages, with the memory that holds them (`drop` frees it).
+ShaderMessages := struct {
+    items: *[]ShaderMessage = std.mem.empty(ShaderMessage),
+    memory: *mut []u8 = std.mem.empty(u8),
+};
+
+// What the compiler said about the module: its errors (a module with one
+// can't make pipelines), and in a page warnings and notes too. The
+// desktop answers at once and has at most one error (wgpu stops at the
+// first); a page waits for the browser.
+//
+//   messages := try module.messages(s, a);
+//   defer messages mut&.drop(a);
+//   for m: in messages.items {
+//       println(f"{m*.file}:{m*.line}:{m*.column}: {m*.text}");
+//   }
+ShaderModule.messages := proc(self: Self, s: std.Stream, a: std.mem.Allocator) -> Result(Error, ShaderMessages) {
+    source := self.source? orelse return ShaderMessages{ };
+    lines := try impl.shader_messages(self.raw, source, s, a);    // whole-text places, a message a line
+    return source.messages(lines, a);
+};
+
+ShaderMessages.drop := proc(this: *mut Self, a: std.mem.Allocator) {
+    if this*.memory.len > 0 {
+        a.free(this*.memory);
+    }
+    this* = .{ };
+};
+
+// Where each part of a module begins in the glued text: messages come
+// with places in it.
+ShaderSource := struct {
+    label: *str,
+    count: usize,
+    names: [*]*str,                      // (copies, in the same block as the record)
+    lines: [*]u32,                       // the line each part begins on, from 1
+    offsets: [*]u64,                     // and its first byte
+    block: *mut []u8,
+    error: *mut []u8 = std.mem.empty(u8),  // the desktop's: its message line, once there is one
+};
+
+// A shader's error as the desktop's backend reads it from wgpu's text,
+// with places in the glued text (for `ShaderSource.keep_error`).
+WholeMessage := struct {
+    text: *str,
+    notes: *str = ""&,
+    line: u32 = 0,
+    column: u32 = 0,
+    carets: u32 = 0,                     // characters marked
+};
+
+ShaderSource.new := proc(label: *str, parts: *[]ShaderPart) -> *mut Self {
+    n := parts.len;
+    bytes: usize = Self.size + n * (8 + 16 + 4) + label.len;
+    for p: in parts {
+        bytes += p*.name.len;
+    }
+    block := std.heap.allocator.alloc(u8, bytes + 16).ok orelse std.panic("gpu: no memory for a shader's names");
+    base := usize.from(block.ptr);
+    at := (base + Self.size + 7) / 8 * 8;
+    names := ([*mut]*str).from(at);
+    at += n * 16;
+    offsets := ([*mut]u64).from(at);
+    at += n * 8;
+    lines := ([*mut]u32).from(at);
+    at += n * 4;
+    copy := proc(text: *str, at: *mut usize) -> *str {
+        out := ([*mut]u8).from(at*)[0..text.len];
+        std.mem.copy(out, text);
+        at* += text.len;
+        return (*str).from(out);
+    };
+    line: u32 = 1;
+    offset: u64 = 0;
+    for p: in parts, i: usize in 0.. {
+        names[i]* = copy(p*.name, at mut&);
+        lines[i]* = line;
+        offsets[i]* = offset;
+        for c: in p*.wgsl {
+            if c* == '\n' {
+                line += 1;
+            }
+        }
+        offset += p*.wgsl.len;
+        if p*.wgsl.len > 0 and p*.wgsl[p*.wgsl.len - 1]* != '\n' and i + 1 < n {
+            line += 1;               // (the line break put between)
+            offset += 1;
+        }
+    }
+    source := (*mut Self).from(base);
+    source* = .{ .label = copy(label, at mut&), .count = n, .names = names, .lines = lines, .offsets = offsets, .block = block };
+    return source;
+};
+
+ShaderSource.free := proc(this: *mut Self) {
+    if this*.error.len > 0 {
+        std.heap.allocator.free(this*.error);
+    }
+    std.heap.allocator.free(this*.block);
+};
+
+// The byte where character `column` (from 1) of line `line` (from 1) of
+// `text` is, or text.len past its end.
+byte_at := proc(text: *str, line: u32, column: u32) -> usize {
+    at: usize = 0;
+    l: u32 = 1;
+    while l < line and at < text.len {
+        if text[at]* == '\n' {
+            l += 1;
+        }
+        at += 1;
+    }
+    return chars_on(text, at, column - std.math.min(column, 1));
+};
+
+// `n` characters on from byte `at` (not past the line's end).
+chars_on := proc(text: *str, at: usize, n: u32) -> usize {
+    i := at;
+    k: u32 = 0;
+    while k < n and i < text.len and text[i]* != '\n' {
+        i += 1;
+        while i < text.len and !text.is_boundary(i) { i += 1 }
+        k += 1;
+    }
+    return i;
+};
+
+// Keeps a module's error (the desktop's, from wgpu's text) for
+// `messages`, and prints it as a compiler would: its part, line and
+// column, the line, and marks under what it is about.
+ShaderSource.keep_error := proc(this: *mut Self, wgsl: *str, m: WholeMessage) {
+    a := std.heap.allocator;
+    offset: usize = 0;
+    length: usize = 0;
+    if m.line > 0 {
+        offset = byte_at(wgsl, m.line, m.column);
+        length = chars_on(wgsl, offset, std.math.max(m.carets, 1)) - offset;
+    }
+    text: std.String = .{ };
+    _ = text mut&.append(a, m.text);
+    if m.notes.len > 0 {
+        _ = text mut&.print(a, f" ({m.notes})");
+    }
+    line: std.String = .{ };
+    _ = line mut&.print(a, f"error\t{m.line}\t{m.column}\t{offset}\t{length}\t");
+    with cs := text.text.chars() while cs mut&.next()? => c: {
+        _ = line mut&.append_char(a, ' ' if c == '\t' or c == '\n' else c);
+    }
+    _ = line mut&.append(a, "\n"&);
+    if this*.error.len > 0 {
+        a.free(this*.error);
+    }
+    this*.error = line.text.bytes_unchecked();
+    // printed: `gpu: shaders/a.wgsl:12:5: error: ...`, the line, the marks
+    if m.line == 0 {
+        eprintln(f"gpu: {this*.label}: error: {text.text}");
+    } else {
+        i := this.part_of(m.line);
+        eprintln(f"gpu: {this*.names[i]*}:{m.line - this*.lines[i]* + 1}:{m.column}: error: {text.text}");
+        start := byte_at(wgsl, m.line, 1);
+        end := chars_on(wgsl, start, u32.max);
+        marks: std.String = .{ };
+        defer marks mut&.drop(a);
+        with before := wgsl.part(start, offset).chars() while before mut&.next()? => c: {
+            _ = marks mut&.append_char(a, '\t' if c == '\t' else ' ');
+        }
+        with marked := wgsl.part(offset, offset + length).chars() while marked mut&.next() != null {
+            _ = marks mut&.append(a, "^"&);
+        }
+        eprintln(f"    {wgsl.part(start, end)}");
+        eprintln(f"    {marks.text}");
+    }
+    text mut&.drop(a);
+};
+
+// The part holding whole-text line `line` (from 1): its index.
+ShaderSource.part_of := proc(this: *Self, line: u32) -> usize {
+    i: usize = 0;
+    while i + 1 < this*.count and this*.lines[i + 1]* <= line {
+        i += 1;
+    }
+    return i;
+};
+
+// The messages of `lines` (the backend's: `kind\tline\tcolumn\toffset\tlength\ttext`,
+// whole-text places, one message a line), placed in their parts. Takes
+// `lines` (in `a`) as the memory the messages' texts stay in.
+ShaderSource.messages := proc(this: *Self, lines: *mut []u8, a: std.mem.Allocator) -> Result(Error, ShaderMessages) {
+    count: usize = 0;
+    for c: in lines {
+        if c* == '\n' {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        if lines.len > 0 {
+            a.free(lines);
+        }
+        return ShaderMessages{ };
+    }
+    items := a.alloc(ShaderMessage, count).ok orelse std.panic("gpu: no memory for a shader's messages");
+    n: usize = 0;
+    rest := (*str).from(lines);
+    while rest.len > 0 and n < count {
+        end := rest.index_of("\n"&)? orelse rest.len;
+        line := rest.part(0, end);
+        rest = rest.part(std.math.min(end + 1, rest.len), rest.len);
+        fields: [6]*str = [""&].repeat(6);
+        k: usize = 0;
+        start: usize = 0;
+        for c: in line, j: usize in 0.. {
+            if c* == '\t' and k < 5 {
+                fields[k] = line.part(start, j);
+                k += 1;
+                start = j + 1;
+            }
+        }
+        fields[k] = line.part(start, line.len);
+        kind: MessageKind = .error;
+        if fields[0].eq("warning"&) {
+            kind = .warning;
+        } else if fields[0].eq("info"&) {
+            kind = .info;
+        }
+        whole_line := u32.parse(fields[1]).ok orelse 0;
+        offset := u64.parse(fields[3]).ok orelse 0;
+        m := ShaderMessage{
+            .kind = kind,
+            .text = fields[5],
+            .file = this*.label,
+            .column = u32.parse(fields[2]).ok orelse 0,
+            .length = u64.parse(fields[4]).ok orelse 0,
+        };
+        if whole_line > 0 {
+            i := this.part_of(whole_line);
+            m.file = this*.names[i]*;
+            m.line = whole_line - this*.lines[i]* + 1;
+            m.offset = offset - std.math.min(offset, this*.offsets[i]*);
+        }
+        items[n]* = m;
+        n += 1;
+    }
+    return ShaderMessages{ .items = items[0..n], .memory = lines };
 };
 
 BufferLayout := struct {
@@ -1144,6 +1585,23 @@ CommandEncoder.finish := proc(self: Self) -> CommandBuffer {
     return .{ .raw = impl.encoder_finish(self.raw) };
 };
 
+// Named sections of the commands, for graphics debuggers (RenderDoc,
+// PIX, Xcode, a browser's tools): `push_debug_group` and
+// `pop_debug_group` around commands, nested; `insert_debug_marker` one
+// point. Passes have the same three. Groups must close where they open
+// (in the same encoder or pass).
+CommandEncoder.push_debug_group := proc(self: Self, label: *str) {
+    impl.encoder_debug(self.raw, .push, label);
+};
+
+CommandEncoder.pop_debug_group := proc(self: Self) {
+    impl.encoder_debug(self.raw, .pop, ""&);
+};
+
+CommandEncoder.insert_debug_marker := proc(self: Self, label: *str) {
+    impl.encoder_debug(self.raw, .marker, label);
+};
+
 CommandEncoder.copy_buffer_to_buffer := proc(self: Self, source: Buffer, source_offset: u64, dest: Buffer, dest_offset: u64, size: u64) {
     impl.encoder_copy_buffer(self.raw, source.raw, source_offset, dest.raw, dest_offset, size);
 };
@@ -1224,6 +1682,18 @@ ComputePass.dispatch_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
 
 ComputePass.end := proc(self: Self) {
     impl.compute_end(self.raw);
+};
+
+ComputePass.push_debug_group := proc(self: Self, label: *str) {
+    impl.compute_debug(self.raw, .push, label);
+};
+
+ComputePass.pop_debug_group := proc(self: Self) {
+    impl.compute_debug(self.raw, .pop, ""&);
+};
+
+ComputePass.insert_debug_marker := proc(self: Self, label: *str) {
+    impl.compute_debug(self.raw, .marker, label);
 };
 
 Color := struct { r: f64 = 0.0, g: f64 = 0.0, b: f64 = 0.0, a: f64 = 1.0 };
@@ -1321,6 +1791,18 @@ RenderPass.end_occlusion_query := proc(self: Self) {
 
 RenderPass.end := proc(self: Self) {
     impl.render_end(self.raw);
+};
+
+RenderPass.push_debug_group := proc(self: Self, label: *str) {
+    impl.render_debug(self.raw, .push, label);
+};
+
+RenderPass.pop_debug_group := proc(self: Self) {
+    impl.render_debug(self.raw, .pop, ""&);
+};
+
+RenderPass.insert_debug_marker := proc(self: Self, label: *str) {
+    impl.render_debug(self.raw, .marker, label);
 };
 
 // ------------------------------------------------------------ the queue
