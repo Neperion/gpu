@@ -39,6 +39,18 @@ export {
     Surface,
     instance_new,
     adapter_backend,
+    adapter_info,
+    device_push_scope,
+    device_pop_scope,
+    device_lost,
+    device_destroy,
+    device_start_capture,
+    device_stop_capture,
+    instance_report,
+    shader_messages,
+    encoder_debug,
+    compute_debug,
+    render_debug,
     device_compute_pipeline_start,
     device_render_pipeline_start,
     finish_pipeline,
@@ -336,6 +348,8 @@ instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
     if options*.backend? => b: {
         extras.backends = BACKENDS[gpu.Backend.tag_of(b)];
     }
+    // (WGPU_DEBUG and WGPU_VALIDATION still have the last word)
+    extras.flags = (w.WGPUInstanceFlag_Debugging if options*.debug else w.WGPUInstanceFlag_Default) | w.WGPUInstanceFlag_WithEnv;
     // (Direct3D 12's shader compiler: wgpu's choice, DXC if dxcompiler.dll
     // is beside the program or on the PATH, else FXC)
     desc := std.mem.zeroes(w.WGPUInstanceDescriptor);
@@ -423,13 +437,54 @@ adapter_backend := proc(a: Adapter) -> gpu.Backend {
     info := std.mem.zeroes(w.WGPUAdapterInfo);
     _ = w.wgpuAdapterGetInfo(a, info mut&);
     defer w.wgpuAdapterInfoFreeMembers(info);
-    switch info.backendType {
+    return backend_of(info.backendType);
+};
+
+backend_of := proc(t: w.WGPUBackendType) -> gpu.Backend {
+    switch t {
         w.WGPUBackendType_Vulkan do { return .vulkan }
         w.WGPUBackendType_Metal do { return .metal }
         w.WGPUBackendType_D3D12 do { return .dx12 }
         w.WGPUBackendType_WebGPU do { return .webgpu }
         else { return .gl }
     }
+};
+
+// `text` copied into `buffer` from `at` (whole characters): the copy.
+put := proc(buffer: *mut []u8, at: *mut usize, text: *str) -> *str {
+    room := buffer.len - at*;
+    n := std.math.min(text.len, room);
+    while !text.is_boundary(n) { n -= 1 }
+    std.mem.copy(buffer[at*..at* + n], text[0..n]);
+    out := (*str).from(buffer[at*..at* + n]);
+    at* += n;
+    return out;
+};
+
+adapter_info := proc(a: Adapter, buffer: *mut []u8) -> gpu.AdapterInfo {
+    info := std.mem.zeroes(w.WGPUAdapterInfo);
+    _ = w.wgpuAdapterGetInfo(a, info mut&);
+    defer w.wgpuAdapterInfoFreeMembers(info);
+    at: usize = 0;
+    kind: gpu.AdapterKind = .unknown;
+    switch info.adapterType {
+        w.WGPUAdapterType_DiscreteGPU do { kind = .discrete }
+        w.WGPUAdapterType_IntegratedGPU do { kind = .integrated }
+        w.WGPUAdapterType_CPU do { kind = .cpu }
+        else { }
+    }
+    return .{
+        .vendor = put(buffer, at mut&, text(info.vendor)),
+        .architecture = put(buffer, at mut&, text(info.architecture)),
+        .device = put(buffer, at mut&, text(info.device)),
+        .description = put(buffer, at mut&, text(info.description)),
+        .vendor_id = info.vendorID,
+        .device_id = info.deviceID,
+        .kind = kind,
+        .backend = backend_of(info.backendType),
+        .subgroup_min_size = info.subgroupMinSize,
+        .subgroup_max_size = info.subgroupMaxSize,
+    };
 };
 
 adapter_name := proc(a: Adapter, buffer: *mut []u8) -> *str {
@@ -468,9 +523,30 @@ on_error := proc.callconv(.C)(device: ?[*]w.WGPUDevice, kind: w.WGPUErrorType, m
     }
 };
 
+// Why each device was lost (`devices`' places): NOT_LOST, or 1 + its
+// LostReason, and the message.
+NOT_LOST: u32 = 0;
+LOST_TEXT := 512;
+static lost_states: [32]Word = [Word{ .raw = 0 }].repeat(32);
+static lost_texts: [32][LOST_TEXT]u8 = undefined;
+static lost_lengths: [32]usize = [0].repeat(32);
+
 on_lost := proc.callconv(.C)(device: ?[*]w.WGPUDevice, reason: w.WGPUDeviceLostReason, message: w.WGPUStringView, user1: ?[*mut]u8, user2: ?[*mut]u8) {
-    if reason != w.WGPUDeviceLostReason_Destroyed and reason != w.WGPUDeviceLostReason_CallbackCancelled {
-        eprintln(f"gpu: device lost: {text(message)}");
+    if reason == w.WGPUDeviceLostReason_CallbackCancelled or reason == w.WGPUDeviceLostReason_FailedCreation {
+        return;                          // (dropped, or never made)
+    }
+    // (wgpu-native says Destroyed for every loss, when a call fails with
+    // it: only a device the program destroyed was)
+    i := usize.from(user1) - 1;
+    if i >= 32 or lost_states[i]&.load(.acquire) != NOT_LOST {
+        return;
+    }
+    destroyed := false;
+    eprintln(f"gpu: device lost: {text(message)}");
+    {
+        at: usize = 0;
+        lost_lengths[i] = put(lost_texts[i] mut&[..], at mut&, text(message)).len;
+        lost_states[i] mut&.store(u32.from(1) if destroyed else 2, .release);
     }
 };
 
@@ -490,6 +566,9 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     }
     index := place? orelse std.panic("gpu: more than 32 devices");
     device_error_counts[index] mut&.store(0, .relaxed);
+    lost_states[index] mut&.store(NOT_LOST, .relaxed);
+    scope_fake[index] = 0;
+    scope_depth[index] = 0;
     desc := std.mem.zeroes(w.WGPUDeviceDescriptor);
     desc.label = view(options*.label);
     desc.requiredFeatureCount = options*.features.len;
@@ -503,6 +582,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     desc.uncapturedErrorCallbackInfo.userdata1 = ([*mut]u8).from(device_error_counts[index] mut&);
     desc.deviceLostCallbackInfo.mode = w.WGPUCallbackMode_AllowSpontaneous;
     desc.deviceLostCallbackInfo.callback = on_lost&;
+    desc.deviceLostCallbackInfo.userdata1 = ([*mut]u8).from(index + 1);
     slot := take_wait();
     _ = w.wgpuAdapterRequestDevice(a, desc&, .{ .nextInChain = null, .mode = w.WGPUCallbackMode_AllowSpontaneous, .callback = on_device&, .userdata1 = user_of(slot), .userdata2 = null });
     switch finish(s, slot) {
@@ -535,6 +615,116 @@ device_index := proc(d: Device) -> ?usize {
         }
     }
     return null;
+};
+
+device_lost := proc(d: Device, message: *mut []u8) -> ?gpu.DeviceLost {
+    pump(false);                         // (a loss may wait for its callback)
+    i := device_index(d)? orelse return null;
+    state := lost_states[i]&.load(.acquire);
+    if state == NOT_LOST {
+        return null;
+    }
+    at: usize = 0;
+    out := put(message, at mut&, (*str).from(lost_texts[i]&[0..lost_lengths[i]]));
+    return gpu.DeviceLost{ .reason = .destroyed if state == 1 else .unknown, .message = out };
+};
+
+device_destroy := proc(d: Device) {
+    if device_index(d)? => i: {
+        if lost_states[i]&.load(.acquire) == NOT_LOST {
+            at: usize = 0;
+            lost_lengths[i] = put(lost_texts[i] mut&[..], at mut&, "the device was destroyed"&).len;
+            lost_states[i] mut&.store(1, .release);
+        }
+    }
+    w.wgpuDeviceDestroy(d);
+};
+
+// ---- error scopes: wgpu-native's, and a scope of `.internal` (which it
+// lacks, and never makes) kept here as one that catches nothing: bit k of
+// `scope_fake` is the scope at depth k
+static scope_fake: [32]u64 = [0].repeat(32);
+static scope_depth: [32]u32 = [0].repeat(32);
+
+device_push_scope := proc(d: Device, kind: gpu.ErrorKind) {
+    i := device_index(d)? orelse return;
+    depth := scope_depth[i];
+    if depth >= 64 {
+        std.panic("gpu: 64 error scopes open at once");
+    }
+    scope_depth[i] = depth + 1;
+    if kind == .internal {
+        scope_fake[i] |= u64.from(1) << depth;
+        return;
+    }
+    scope_fake[i] &= ~(u64.from(1) << depth);
+    w.wgpuDevicePushErrorScope(d, w.WGPUErrorFilter_Validation if kind == .validation else w.WGPUErrorFilter_OutOfMemory);
+};
+
+// What a popped scope caught, copied out of the callback.
+Popped := struct { kind: w.WGPUErrorType = 0, text: *mut []u8, length: usize = 0 };
+
+on_popped := proc.callconv(.C)(status: w.WGPUPopErrorScopeStatus, kind: w.WGPUErrorType, message: w.WGPUStringView, user1: ?[*mut]u8, user2: ?[*mut]u8) {
+    p := (*mut Popped).from(user1?);
+    if status != w.WGPUPopErrorScopeStatus_Success {
+        return;
+    }
+    p*.kind = kind;
+    at: usize = 0;
+    p*.length = put(p*.text, at mut&, text(message)).len;
+};
+
+device_pop_scope := proc(d: Device, s: Stream, message: *mut []u8) -> Result(gpu.Error, ?gpu.DeviceError) {
+    i := device_index(d)? orelse return .lost;
+    if scope_depth[i] == 0 {
+        std.panic("gpu: pop_error_scope without a scope");
+    }
+    depth := scope_depth[i] - 1;
+    scope_depth[i] = depth;
+    if scope_fake[i] & (u64.from(1) << depth) != 0 {
+        return null;
+    }
+    popped := Popped{ .text = message };
+    _ = w.wgpuDevicePopErrorScope(d, .{ .nextInChain = null, .mode = w.WGPUCallbackMode_AllowSpontaneous, .callback = on_popped&, .userdata1 = ([*mut]u8).from(popped mut&), .userdata2 = null });
+    switch popped.kind {
+        w.WGPUErrorType_Validation do { return gpu.DeviceError{ .kind = .validation, .message = (*str).from(message[0..popped.length]) } }
+        w.WGPUErrorType_OutOfMemory do { return gpu.DeviceError{ .kind = .out_of_memory, .message = (*str).from(message[0..popped.length]) } }
+        w.WGPUErrorType_Internal, w.WGPUErrorType_Unknown do { return gpu.DeviceError{ .kind = .internal, .message = (*str).from(message[0..popped.length]) } }
+        else { return null }
+    }
+};
+
+device_start_capture := proc(d: Device) -> bool {
+    return w.wgpuDeviceStartGraphicsDebuggerCapture(d) != 0;
+};
+
+device_stop_capture := proc(d: Device) {
+    w.wgpuDeviceStopGraphicsDebuggerCapture(d);
+};
+
+instance_report := proc(inst: Instance) -> ?gpu.Report {
+    r := std.mem.zeroes(w.WGPUGlobalReport);
+    w.wgpuGenerateReport(inst, r mut&);
+    h := r.hub&;
+    return gpu.Report{
+        .adapters = h*.adapters.numAllocated,
+        .devices = h*.devices.numAllocated,
+        .queues = h*.queues.numAllocated,
+        .buffers = h*.buffers.numAllocated,
+        .textures = h*.textures.numAllocated,
+        .texture_views = h*.textureViews.numAllocated,
+        .samplers = h*.samplers.numAllocated,
+        .shader_modules = h*.shaderModules.numAllocated,
+        .bind_group_layouts = h*.bindGroupLayouts.numAllocated,
+        .bind_groups = h*.bindGroups.numAllocated,
+        .pipeline_layouts = h*.pipelineLayouts.numAllocated,
+        .compute_pipelines = h*.computePipelines.numAllocated,
+        .render_pipelines = h*.renderPipelines.numAllocated,
+        .render_bundles = h*.renderBundles.numAllocated,
+        .command_buffers = h*.commandBuffers.numAllocated,
+        .query_sets = h*.querySets.numAllocated,
+        .surfaces = r.surfaces.numAllocated,
+    };
 };
 
 device_limits := proc(d: Device) -> gpu.Limits {
@@ -765,9 +955,71 @@ sampler_drop := proc(s: Sampler) {
 
 // ------------------------------------------------------------ shaders, layouts, groups
 
-device_shader := proc(d: Device, label: *str, wgsl: *str) -> ShaderModule {
-    source := w.WGPUShaderSourceWGSL{ .chain = .{ .next = null, .sType = w.WGPUSType_ShaderSourceWGSL }, .code = view(wgsl) };
-    return w.wgpuDeviceCreateShaderModule(d, w.WGPUShaderModuleDescriptor{ .nextInChain = source.chain mut&, .label = view(label) }&);
+// A module of `wgsl`. Its error (wgpu's text, with a place in the glued
+// text) is caught by a scope of its own, kept in `source` for `messages`,
+// and printed with its part's name and line, then counted as the device's.
+device_shader := proc(d: Device, label: *str, wgsl: *str, source: *mut gpu.ShaderSource) -> ShaderModule {
+    code := w.WGPUShaderSourceWGSL{ .chain = .{ .next = null, .sType = w.WGPUSType_ShaderSourceWGSL }, .code = view(wgsl) };
+    w.wgpuDevicePushErrorScope(d, w.WGPUErrorFilter_Validation);
+    module := w.wgpuDeviceCreateShaderModule(d, w.WGPUShaderModuleDescriptor{ .nextInChain = code.chain mut&, .label = view(label) }&);
+    message: [8192]u8 = undefined;
+    popped := Popped{ .text = message mut&[..] };
+    _ = w.wgpuDevicePopErrorScope(d, .{ .nextInChain = null, .mode = w.WGPUCallbackMode_AllowSpontaneous, .callback = on_popped&, .userdata1 = ([*mut]u8).from(popped mut&), .userdata2 = null });
+    if popped.kind == w.WGPUErrorType_NoError or popped.kind == 0 {
+        return module;
+    }
+    whole := (*str).from(message&[0..popped.length]);
+    if device_index(d)? => i: {
+        _ = device_error_counts[i] mut&.fetch_add(1, .relaxed);
+    }
+    if whole.index_of("CreateShaderModule"&) == null {
+        eprintln(f"gpu error: {whole}");          // (another thread's, caught by this scope)
+        return module;
+    }
+    source.keep_error(wgsl, naga_message(whole));
+    return module;
+};
+
+// wgpu's text of a shader's error, as gpu's: its first line's message
+// (after "error: "), with the notes ("= ...") after it; the place
+// ("┌─ name:line:column") and how many characters the carets under the
+// line mark.
+naga_message := proc(whole: *str) -> gpu.WholeMessage {
+    m := gpu.WholeMessage{ .text = whole };
+    found := false;
+    with lines := whole.split("\n"&) while lines mut&.next()? => line: {
+        if !found and line.starts_with("Shader "&) {
+            at := line.index_of("error: "&)? orelse 0;
+            m.text = line.part(at + 7, line.len) if at > 0 else line;
+            found = true;
+        } else if line.index_of("┌─ "&)? => at: {
+            place := line.part(at + "┌─ ".len, line.len);
+            column_at := place.last_index_of(":"&)? orelse continue;
+            line_at := place.part(0, column_at).last_index_of(":"&)? orelse continue;
+            m.line = u32.parse(place.part(line_at + 1, column_at)).ok orelse 0;
+            m.column = u32.parse(place.part(column_at + 1, place.len)).ok orelse 0;
+        } else if m.carets == 0 and line.index_of("^"&) != null and line.index_of("│"&) != null {
+            for c: in line {
+                if c* == '^' {
+                    m.carets += 1;
+                }
+            }
+        } else if line.starts_with("  = "&) and m.notes.len == 0 {
+            m.notes = line.part(4, line.len);
+        }
+    }
+    return m;
+};
+
+// The module's error as a message line (`gpu.ShaderSource.messages`).
+shader_messages := proc(m: ShaderModule, source: *mut gpu.ShaderSource, s: Stream, a: std.mem.Allocator) -> Result(gpu.Error, *mut []u8) {
+    kept := source*.error;
+    if kept.len == 0 {
+        return std.mem.empty(u8);
+    }
+    out := a.alloc(u8, kept.len).ok orelse std.panic("gpu: no memory for a shader's messages");
+    std.mem.copy(out, kept);
+    return out;
 };
 
 shader_drop := proc(m: ShaderModule) {
@@ -1092,6 +1344,30 @@ encoder_finish := proc(e: CommandEncoder) -> CommandBuffer {
     commands := w.wgpuCommandEncoderFinish(e, null);
     w.wgpuCommandEncoderRelease(e);
     return commands;
+};
+
+encoder_debug := proc(e: CommandEncoder, call: gpu.DebugCall, label: *str) {
+    switch call {
+        .push do { w.wgpuCommandEncoderPushDebugGroup(e, view(label)) }
+        .pop do { w.wgpuCommandEncoderPopDebugGroup(e) }
+        .marker do { w.wgpuCommandEncoderInsertDebugMarker(e, view(label)) }
+    }
+};
+
+compute_debug := proc(p: ComputePass, call: gpu.DebugCall, label: *str) {
+    switch call {
+        .push do { w.wgpuComputePassEncoderPushDebugGroup(p, view(label)) }
+        .pop do { w.wgpuComputePassEncoderPopDebugGroup(p) }
+        .marker do { w.wgpuComputePassEncoderInsertDebugMarker(p, view(label)) }
+    }
+};
+
+render_debug := proc(p: RenderPass, call: gpu.DebugCall, label: *str) {
+    switch call {
+        .push do { w.wgpuRenderPassEncoderPushDebugGroup(p, view(label)) }
+        .pop do { w.wgpuRenderPassEncoderPopDebugGroup(p) }
+        .marker do { w.wgpuRenderPassEncoderInsertDebugMarker(p, view(label)) }
+    }
 };
 
 encoder_copy_buffer := proc(e: CommandEncoder, source: Buffer, source_offset: u64, dest: Buffer, dest_offset: u64, size: u64) {

@@ -58,6 +58,18 @@ export {
     device_limits,
     device_has,
     device_errors,
+    adapter_info,
+    device_push_scope,
+    device_pop_scope,
+    device_lost,
+    device_destroy,
+    device_start_capture,
+    device_stop_capture,
+    instance_report,
+    shader_messages,
+    encoder_debug,
+    compute_debug,
+    render_debug,
     device_buffer,
     buffer_drop,
     buffer_destroy,
@@ -173,6 +185,10 @@ GPURequestAdapterOptions := struct {
 // names): gpu.js makes it WebGPU's record, by WebGPU's names, of the
 // limits the adapter knows.
 Limit := struct { name: *str, value: f64 };
+
+// Where a part of a module's text begins (gpu.js names the part in the
+// errors it prints).
+GPUShaderPart := struct { name: *str, line: u32 };
 
 GPUDeviceDescriptor := struct {
     label: *str,
@@ -372,7 +388,7 @@ GPUCanvasConfiguration := struct {
 extern "gpu" available: proc() -> bool;
 extern "gpu" request_adapter: proc(options: GPURequestAdapterOptions, word: usize, out: usize);
 extern "gpu" request_device: proc(adapter: Object, desc: GPUDeviceDescriptor, word: usize, out: usize);
-extern "gpu" adapter_info: proc(adapter: Object, name: js.Bytes) -> u32;
+extern "gpu" adapter_title: proc(adapter: Object, name: js.Bytes) -> u32;
 extern "gpu" limit: proc(of: Object, name: *str) -> f64;          // -1: the browser knows none by that name
 extern "gpu" has_feature: proc(of: Object, name: *str) -> bool;
 extern "gpu" error_count: proc(device: Object) -> u32;
@@ -382,7 +398,26 @@ extern "gpu" create_buffer: proc(device: Object, desc: GPUBufferDescriptor) -> O
 extern "gpu" create_texture: proc(device: Object, desc: GPUTextureDescriptor) -> Object;
 extern "gpu" create_view: proc(texture: Object, desc: GPUTextureViewDescriptor) -> Object;
 extern "gpu" create_sampler: proc(device: Object, desc: GPUSamplerDescriptor) -> Object;
-extern "gpu" create_shader_module: proc(device: Object, label: *str, code: *str) -> Object;
+extern "gpu" create_shader_module: proc(device: Object, label: *str, code: *str, parts: *[]GPUShaderPart) -> Object;
+// A module's messages, a line each (`kind\tline\tcolumn\toffset\tlength\ttext`):
+// their length in bytes goes to `out`, then DONE to `word`; `take_text`
+// copies them out.
+extern "gpu" compilation_info: proc(module: Object, word: usize, out: usize);
+// The text an answer left (by its word), into `into`; gpu.js forgets it.
+extern "gpu" take_text: proc(word: usize, into: js.Bytes) -> u32;
+// `vendor\0architecture\0device\0description\0kind\0subgroupMin\0subgroupMax`
+extern "gpu" adapter_details: proc(adapter: Object, into: js.Bytes) -> u32;
+extern "gpu" push_error_scope: proc(device: Object, filter: *str);
+// The error's kind (0 none, 1 validation, 2 out of memory, 3 internal)
+// goes to `out`, its text is kept for `take_text`, then DONE to `word`.
+extern "gpu" pop_error_scope: proc(device: Object, word: usize, out: usize);
+// -1 while it works, 0 destroyed, 1 lost otherwise.
+extern "gpu" destroy_device: proc(device: Object);
+extern "gpu" lost_state: proc(device: Object) -> i32;
+// Why it was lost, into `into`: the length in bytes.
+extern "gpu" lost_message: proc(device: Object, into: js.Bytes) -> u32;
+// 0 push, 1 pop, 2 marker, on an encoder or a pass
+extern "gpu" debug: proc(on: Object, call: u32, label: *str);
 extern "gpu" create_bind_group_layout: proc(device: Object, desc: GPUBindGroupLayoutDescriptor) -> Object;
 extern "gpu" create_pipeline_layout: proc(device: Object, desc: GPUPipelineLayoutDescriptor) -> Object;
 extern "gpu" create_bind_group: proc(device: Object, desc: GPUBindGroupDescriptor) -> Object;
@@ -601,7 +636,7 @@ adapter_drop := proc(a: Adapter) {
 };
 
 adapter_name := proc(a: Adapter, buffer: *mut []u8) -> *str {
-    n := adapter_info(a, .{ .data = buffer });
+    n := adapter_title(a, .{ .data = buffer });
     got := buffer[0..std.math.min(usize.from(n), buffer.len)];
     return (*str).from(got[0..std.unicode.utf8_valid_up_to(got)]);     // (whole characters)
 };
@@ -800,8 +835,123 @@ sampler_drop := proc(s: Sampler) {
 
 // ------------------------------------------------------------ shaders, layouts, groups
 
-device_shader := proc(d: Device, label: *str, wgsl: *str) -> ShaderModule {
-    return create_shader_module(d, label, wgsl);
+device_shader := proc(d: Device, label: *str, wgsl: *str, source: *mut gpu.ShaderSource) -> ShaderModule {
+    parts := list_of(GPUShaderPart, source*.count);
+    defer heap().free(parts);
+    for p: in parts, i: usize in 0.. {
+        p* = .{ .name = source*.names[i]*, .line = source*.lines[i]* };
+    }
+    return create_shader_module(d, label, wgsl, parts);
+};
+
+// The text an answer left, in new memory of `a`.
+text_of := proc(slot_word: usize, length: u32, a: std.mem.Allocator) -> *mut []u8 {
+    if length == 0 {
+        _ = take_text(slot_word, .{ .data = std.mem.empty(u8) });
+        return std.mem.empty(u8);
+    }
+    out := a.alloc(u8, usize.from(length)).ok orelse std.panic("gpu: no memory for a shader's messages");
+    _ = take_text(slot_word, .{ .data = out });
+    return out;
+};
+
+shader_messages := proc(m: ShaderModule, source: *mut gpu.ShaderSource, s: Stream, a: std.mem.Allocator) -> Result(gpu.Error, *mut []u8) {
+    slot := take_wait();
+    compilation_info(m, word_address(slot), value_address(slot));
+    length := try finish(s, slot);
+    return text_of(word_address(slot), length, a);
+};
+
+adapter_info := proc(a: Adapter, buffer: *mut []u8) -> gpu.AdapterInfo {
+    n := usize.from(adapter_details(a, .{ .data = buffer }));
+    got := buffer[0..std.math.min(n, buffer.len)];
+    fields: [7]*str = [""&].repeat(7);
+    k: usize = 0;
+    start: usize = 0;
+    for c: in got, i: usize in 0.. {
+        if c* == 0 and k < 7 {
+            fields[k] = (*str).from(got[start..i]);
+            k += 1;
+            start = i + 1;
+        }
+    }
+    kind: gpu.AdapterKind = .unknown;
+    if fields[4].eq("cpu"&) {
+        kind = .cpu;
+    }
+    return .{
+        .vendor = fields[0],
+        .architecture = fields[1],
+        .device = fields[2],
+        .description = fields[3],
+        .kind = kind,
+        .backend = .webgpu,
+        .subgroup_min_size = u32.parse(fields[5]).ok orelse 0,
+        .subgroup_max_size = u32.parse(fields[6]).ok orelse 0,
+    };
+};
+
+ERROR_FILTER := ["validation"&, "out-of-memory"&, "internal"&];
+
+device_push_scope := proc(d: Device, kind: gpu.ErrorKind) {
+    push_error_scope(d, ERROR_FILTER[gpu.ErrorKind.tag_of(kind)]);
+};
+
+device_pop_scope := proc(d: Device, s: Stream, message: *mut []u8) -> Result(gpu.Error, ?gpu.DeviceError) {
+    slot := take_wait();
+    word := word_address(slot);
+    pop_error_scope(d, word, value_address(slot));
+    kind := try finish(s, slot);
+    n := usize.from(take_text(word, .{ .data = message }));
+    got := message[0..std.math.min(n, message.len)];
+    text := (*str).from(got[0..std.unicode.utf8_valid_up_to(got)]);
+    switch kind {
+        1 do { return gpu.DeviceError{ .kind = .validation, .message = text } }
+        2 do { return gpu.DeviceError{ .kind = .out_of_memory, .message = text } }
+        3 do { return gpu.DeviceError{ .kind = .internal, .message = text } }
+        else { return null }
+    }
+};
+
+device_lost := proc(d: Device, message: *mut []u8) -> ?gpu.DeviceLost {
+    state := lost_state(d);
+    if state < 0 {
+        return null;
+    }
+    n := usize.from(lost_message(d, .{ .data = message }));
+    got := message[0..std.math.min(n, message.len)];
+    text := (*str).from(got[0..std.unicode.utf8_valid_up_to(got)]);
+    return gpu.DeviceLost{ .reason = .destroyed if state == 0 else .unknown, .message = text };
+};
+
+device_destroy := proc(d: Device) {
+    destroy_device(d);
+};
+
+device_start_capture := proc(d: Device) -> bool {
+    return false;
+};
+
+device_stop_capture := proc(d: Device) { };
+
+instance_report := proc(i: Instance) -> ?gpu.Report {
+    return null;
+};
+
+DEBUG_CALL := proc(call: gpu.DebugCall) -> u32 {
+    return u32.from(gpu.DebugCall.tag_of(call));
+};
+
+encoder_debug := proc(e: CommandEncoder, call: gpu.DebugCall, label: *str) {
+    debug(e, DEBUG_CALL(call), label);
+};
+
+compute_debug := proc(p: ComputePass, call: gpu.DebugCall, label: *str) {
+    debug(p, DEBUG_CALL(call), label);
+};
+
+render_debug := proc(p: RenderPass, call: gpu.DebugCall, label: *str) {
+    debug(p, DEBUG_CALL(call), label);
 };
 
 shader_drop := proc(m: ShaderModule) {

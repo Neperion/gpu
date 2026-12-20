@@ -1,0 +1,145 @@
+// Errors a program acts on: a shader of two parts whose error names the
+// second part and its line; error scopes catching a bad buffer, nesting,
+// and finding nothing; debug groups and markers; what the adapter says
+// of itself; and a device destroyed on purpose, which `lost` reports.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+COMMON := "struct Light { color: vec3f, power: f32 }\nfn brightness(l: Light) -> f32 {\n    return l.power;\n}\n";
+// (line 3 of this part: `power` is an f32, not a u32)
+BROKEN := "@compute @workgroup_size(1)\nfn main() {\n    let n: u32 = brightness(Light(vec3f(1.0), 2.0));\n}\n";
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    a := std.heap.allocator;
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    names: [512]u8 = undefined;
+    info := adapter.info(names mut&[..]);
+    println(f"adapter: {info.device} ({info.kind.tag_name()}, {info.backend.tag_name()}), vendor {info.vendor}, driver {info.description}");
+    device := try adapter.device(s, .{ .label = "errors"& });
+    defer device.drop();
+
+    // a shader of two parts: the error is in the second, on its line 3
+    module := device.shader_parts("lights"&, [
+        gpu.ShaderPart{ .name = "common.wgsl"&, .wgsl = COMMON& },
+        gpu.ShaderPart{ .name = "broken.wgsl"&, .wgsl = BROKEN& },
+    ]&);
+    defer module.drop();
+    messages := try module.messages(s, a);
+    defer messages mut&.drop(a);
+    errors: usize = 0;
+    for m: in messages.items {
+        println(f"message: {m*.file}:{m*.line}:{m*.column}: {m*.kind.tag_name()}: {m*.text}");
+        if m*.kind == .error {
+            errors += 1;
+            if !m*.file.eq("broken.wgsl"&) or m*.line != 3 {
+                return fail("the error's place"&);
+            }
+            if m*.length == 0 or m*.offset + m*.length > BROKEN.len {
+                return fail("the error's bytes"&);
+            }
+        }
+    }
+    if errors == 0 {
+        return fail("no error for the broken shader"&);
+    }
+    good := device.shader("good"&, COMMON&);
+    defer good.drop();
+    fine := try good.messages(s, a);
+    defer fine mut&.drop(a);
+    for m: in fine.items {
+        if m*.kind == .error {
+            return fail("an error in a good shader"&);
+        }
+    }
+
+    // error scopes: a buffer that can't be mapped for reading and be storage
+    text: [1024]u8 = undefined;
+    device.push_error_scope(.validation);
+    bad := device.buffer(.{ .label = "bad"&, .size = 64, .usage = .{ .map_read = true, .storage = true } });
+    bad.drop();
+    caught := try device.pop_error_scope(s, text mut&[..]);
+    if caught? => e: {
+        println(f"caught: {e.kind.tag_name()}: {e.message.len} bytes of text");
+        if e.kind != .validation {
+            return fail("the error's kind"&);
+        }
+    } else {
+        return fail("the scope caught nothing"&);
+    }
+    // nested: the inner out-of-memory scope lets the validation error through to the outer one
+    device.push_error_scope(.validation);
+    device.push_error_scope(.out_of_memory);
+    bad2 := device.buffer(.{ .size = 64, .usage = .{ .map_write = true, .storage = true } });
+    bad2.drop();
+    inner := try device.pop_error_scope(s, text mut&[..]);
+    outer := try device.pop_error_scope(s, text mut&[..]);
+    if inner != null or outer == null {
+        return fail("nested scopes"&);
+    }
+    // nothing wrong: nothing caught; an internal scope catches nothing either
+    device.push_error_scope(.validation);
+    device.push_error_scope(.internal);
+    ok := device.buffer(.{ .size = 64, .usage = .{ .storage = true } });
+    ok.drop();
+    if try device.pop_error_scope(s, text mut&[..]) != null or try device.pop_error_scope(s, text mut&[..]) != null {
+        return fail("a scope caught an error where there was none"&);
+    }
+
+    // debug groups and markers
+    out := device.buffer(.{ .label = "out"&, .size = 256, .usage = .{ .storage = true, .copy_dst = true, .copy_src = true } });
+    defer out.drop();
+    back := device.buffer(.{ .label = "back"&, .size = 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer back.drop();
+    encoder := device.encoder();
+    encoder.push_debug_group("frame"&);
+    encoder.insert_debug_marker("clear"&);
+    encoder.clear_buffer(out);
+    pass := encoder.compute_pass(.{ .label = "nothing"& });
+    pass.push_debug_group("inside"&);
+    pass.insert_debug_marker("here"&);
+    pass.pop_debug_group();
+    pass.end();
+    encoder.copy_buffer_to_buffer(out, 0, back, 0, 256);
+    encoder.pop_debug_group();
+    device.queue.submit([encoder.finish()]&);
+    try back.map(s, .read);                 // (waits for the commands; Deno's queue.done never comes)
+    back.unmap();
+    // (only the broken shader's error is counted: the caught ones aren't)
+    if device.errors() != 1 {
+        return fail("one error counted"&);
+    }
+
+    if instance.report()? => r: {
+        println(f"report: {r.devices} devices, {r.buffers} buffers, {r.shader_modules} shader modules");
+        if r.buffers == 0 or r.devices == 0 {
+            return fail("the report"&);
+        }
+    }
+    capturing := device.start_capture();
+    if capturing {
+        device.stop_capture();
+    }
+
+    // lost: not yet, then destroyed on purpose
+    if device.lost(text mut&[..]) != null {
+        return fail("lost too early"&);
+    }
+    device.destroy();
+    why := device.lost(text mut&[..])? orelse return fail("not lost after destroy"&);
+    if why.reason != .destroyed {
+        return fail("the reason"&);
+    }
+    println(f"lost: {why.reason.tag_name()} ({why.message})");
+    println(f"errors test passed, errors: {device.errors()}");
+    return .ok;
+};

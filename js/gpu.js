@@ -47,6 +47,68 @@ function give(text, into) {
     return all.length;
 }
 
+// A module's compilation messages, with places in its whole text:
+// `kind\tline\tcolumn\toffset\tlength\ttext` a line each, the column in
+// characters, the offset and length in UTF-8 bytes (WebGPU's are UTF-16
+// units).
+function message_lines(code, messages) {
+    const bytes = (s) => new TextEncoder().encode(s).length;
+    return messages.map((m) => {
+        const before = code.slice(0, m.offset);
+        const lineStart = before.lastIndexOf("\n") + 1;
+        const column = m.lineNum > 0 ? [...code.slice(lineStart, m.offset)].length + 1 : 0;
+        const text = m.message.replace(/[\t\n]/g, " ");
+        return `${m.type}\t${m.lineNum}\t${column}\t${bytes(before)}\t${bytes(code.substr(m.offset, m.length))}\t${text}\n`;
+    }).join("");
+}
+
+// Where WebGPU has no getCompilationInfo (Deno), the message from the
+// error's text, which is naga's: "Shader 'x' parsing error: ...", then
+// "┌─ wgsl:LINE:COLUMN" and carets under the line.
+function naga_message(code, text) {
+    let message = null, lineNum = 0, column = 0, carets = 0, notes = "";
+    for (const l of text.split("\n")) {
+        const place = /┌─ .*:(\d+):(\d+)\s*$/.exec(l);
+        if (message === null && l.startsWith("Shader ")) {
+            const at = l.indexOf("error: ");
+            message = at >= 0 ? l.slice(at + 7) : l;
+        } else if (place) {
+            lineNum = +place[1];
+            column = +place[2];
+        } else if (!carets && l.includes("│") && l.includes("^")) {
+            carets = (l.match(/\^/g) ?? []).length;
+        } else if (!notes && l.startsWith("  = ")) {
+            notes = l.slice(4);
+        }
+    }
+    message = (message ?? text.trim()) + (notes ? ` (${notes})` : "");
+    let offset = 0, length = 0;
+    if (lineNum > 0) {
+        for (let n = 1; n < lineNum && offset >= 0; n++) offset = code.indexOf("\n", offset) + 1;
+        const chars = [...code.slice(offset)];
+        const before = chars.slice(0, column - 1).join("").length;
+        length = chars.slice(column - 1, column - 1 + Math.max(carets, 1)).join("").length;
+        offset += before;
+    }
+    return { type: "error", message, lineNum, linePos: column, offset, length };
+}
+
+// A message as a compiler prints it: the part's name, line and column,
+// then the line, marked.
+function described(source, m) {
+    if (m.lineNum === 0) return `gpu: ${source.label}: ${m.type}: ${m.message}`;
+    let part = 0;
+    while (part + 1 < source.parts.length && source.parts[part + 1].line <= m.lineNum) part++;
+    const { name, line } = source.parts[part];
+    const lineStart = source.code.lastIndexOf("\n", m.offset - 1) + 1;
+    let lineEnd = source.code.indexOf("\n", lineStart);
+    if (lineEnd < 0) lineEnd = source.code.length;
+    const text = source.code.slice(lineStart, lineEnd);
+    const column = [...source.code.slice(lineStart, m.offset)].length;
+    const marks = " ".repeat(column) + "^".repeat(Math.max(1, [...source.code.substr(m.offset, m.length)].length));
+    return `gpu: ${name}:${m.lineNum - line + 1}:${column + 1}: ${m.type}: ${m.message}\n    ${text}\n    ${marks}`;
+}
+
 export class Gpu {
     // `options.canvas(id)`: the canvas of a `WindowHandle.canvas` (by
     // default the page's id-th canvas, from 1). `options.log(text)`: where
@@ -57,6 +119,9 @@ export class Gpu {
         this.errors = new WeakMap();    // device -> its errors so far
         this.mapped = new WeakMap();    // buffer -> { base, bytes } while mapped
         this.adapters = new WeakMap();  // device -> its adapter (see request_device)
+        this.lost = new WeakMap();      // device -> its GPUDeviceLostInfo, once lost
+        this.sources = new WeakMap();   // shader module -> { code, label, parts }
+        this.texts = new Map();         // a wait's word -> the text its answer left
         this.program = null;
     }
 
@@ -88,8 +153,17 @@ export class Gpu {
             device.onuncapturederror = counted;
         }
         device.lost?.then((info) => {
+            this.lost.set(device, info);
             if (info.reason !== "destroyed") this.log(`gpu: the device was lost: ${info.message}`);
         });
+    }
+
+    // A module's messages: WebGPU's, or the error's own text where the
+    // engine lacks getCompilationInfo.
+    async messages_of(module, source) {
+        if (typeof module.getCompilationInfo === "function") return [...(await module.getCompilationInfo()).messages];
+        const error = await source?.error;
+        return error ? [naga_message(source.code, error.message ?? String(error))] : [];
     }
 
     imports() {
@@ -125,7 +199,7 @@ export class Gpu {
                             self.answer(word, FAILED);
                         });
                 },
-                adapter_info(adapter, name) {
+                adapter_title(adapter, name) {
                     const i = adapter.info ?? {};
                     return give(i.description || [i.vendor, i.architecture, i.device].filter(Boolean).join(" ") || "WebGPU", name);
                 },
@@ -145,7 +219,77 @@ export class Gpu {
                 create_texture: (device, desc) => device.createTexture(desc),
                 create_view: (texture, desc) => texture.createView(desc),
                 create_sampler: (device, desc) => device.createSampler(desc),
-                create_shader_module: (device, label, code) => device.createShaderModule({ label, code }),
+                create_shader_module(device, label, code, parts) {
+                    // (in a scope of its own: its errors are printed by
+                    // part and line, and counted, instead of the browser's
+                    // text with places in the glued text)
+                    device.pushErrorScope("validation");
+                    const module = device.createShaderModule({ label, code });
+                    const source = { code, label, parts };
+                    self.sources.set(module, source);
+                    source.error = device.popErrorScope().catch(() => null);
+                    source.error.then(async (error) => {
+                        const messages = await self.messages_of(module, source);
+                        for (const m of messages) {
+                            if (m.type === "error" || error) self.log(described(source, m));
+                        }
+                        if (error) {
+                            self.errors.set(device, (self.errors.get(device) ?? 0) + 1);
+                            if (messages.length === 0) self.log(`gpu: ${label}: ${error.message}`);
+                        }
+                    }, () => {});
+                    return module;
+                },
+                compilation_info(module, word, out) {
+                    const source = self.sources.get(module);
+                    self.messages_of(module, source).then(
+                        (messages) => {
+                            const text = message_lines(source?.code ?? "", messages);
+                            self.texts.set(word, text);
+                            new Uint32Array(self.program.memory.buffer, out, 1)[0] = new TextEncoder().encode(text).length;
+                            self.answer(word, DONE);
+                        },
+                        () => self.answer(word, FAILED));
+                },
+                take_text(word, into) {
+                    const text = self.texts.get(word) ?? "";
+                    self.texts.delete(word);
+                    return give(text, into);
+                },
+                adapter_details(adapter, into) {
+                    const i = adapter.info ?? {};
+                    const kind = (i.isFallbackAdapter ?? adapter.isFallbackAdapter) ? "cpu" : "";
+                    return give([i.vendor ?? "", i.architecture ?? "", i.device ?? "", i.description ?? "", kind, i.subgroupMinSize ?? 0, i.subgroupMaxSize ?? 0, ""].join("\0"), into);
+                },
+                push_error_scope: (device, filter) => device.pushErrorScope(filter),
+                pop_error_scope(device, word, out) {
+                    const kinds = { GPUValidationError: 1, GPUOutOfMemoryError: 2, GPUInternalError: 3 };
+                    device.popErrorScope().then(
+                        (error) => {
+                            if (error) {
+                                self.texts.set(word, error.message ?? "");
+                                new Uint32Array(self.program.memory.buffer, out, 1)[0] = kinds[error.constructor?.name] ?? 1;
+                            } else {
+                                new Uint32Array(self.program.memory.buffer, out, 1)[0] = 0;
+                            }
+                            self.answer(word, DONE);
+                        },
+                        () => self.answer(word, FAILED));
+                },
+                destroy_device(device) {
+                    if (!self.lost.has(device)) self.lost.set(device, { reason: "destroyed", message: "the device was destroyed" });
+                    device.destroy();
+                },
+                lost_state(device) {
+                    const info = self.lost.get(device);
+                    return info === undefined ? -1 : info.reason === "destroyed" ? 0 : 1;
+                },
+                lost_message: (device, into) => give(self.lost.get(device)?.message ?? "", into),
+                debug(on, call, label) {
+                    if (call === 0) on.pushDebugGroup(label);
+                    else if (call === 1) on.popDebugGroup();
+                    else on.insertDebugMarker(label);
+                },
                 create_bind_group_layout: (device, desc) => device.createBindGroupLayout(desc),
                 create_pipeline_layout: (device, desc) => device.createPipelineLayout(desc),
                 create_bind_group: (device, desc) => device.createBindGroup(desc),

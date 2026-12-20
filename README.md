@@ -81,8 +81,8 @@ device.queue.submit([encoder.finish()]&);
   written: `device.texture(.{ .size = .{ .width = 64, .height = 64 }, .format = .rgba8unorm, .usage = .{ .render_attachment = true } })`.
 - Objects are handles: copying one copies the handle. `drop()` lets go of
   one; `destroy()` frees a buffer's, texture's or query set's memory at once.
-- `device.errors()` counts the GPU's validation errors so far (each is
-  printed as it comes).
+- `device.errors()` counts the GPU's errors that no error scope caught
+  (each is printed as it comes; see Errors).
 
 ### Waiting for the GPU
 
@@ -187,6 +187,63 @@ triangle), and `examples/web/` the same program in a page.
 
 ![A frame of examples/window.nox: an X11 window with a triangle, red, green and blue at its corners](examples/window.png)
 
+### Errors
+
+A shader's error is printed as a compiler's, with the line and marks
+under what it is about, and counted in `device.errors()`:
+
+```
+gpu: shaders/lighting.wgsl:120:18: error: expected `;`, found "u"
+        let y = 1 + 2.0u;
+                     ^
+```
+
+WGSL has no imports, so programs glue files together. `device.shader_parts`
+takes the files with their names, and its messages name the file and the
+line in it instead of a line of the glued text:
+
+```nox
+module := device.shader_parts("world"&, [
+    gpu.ShaderPart{ .name = "shaders/common.wgsl"&, .wgsl = COMMON& },
+    gpu.ShaderPart{ .name = "shaders/lighting.wgsl"&, .wgsl = LIGHTING& },
+]&);
+messages := try module.messages(s, a);       // WebGPU's getCompilationInfo
+defer messages mut&.drop(a);
+for m: in messages.items {
+    println(f"{m*.file}:{m*.line}:{m*.column}: {m*.kind.tag_name()}: {m*.text}");
+}
+```
+
+(On the desktop wgpu stops at a module's first error and has no warnings;
+a page has all the browser's messages.)
+
+Error scopes catch the errors of the calls between `push_error_scope` and
+`pop_error_scope`, so a program can try something and react:
+
+```nox
+device.push_error_scope(.out_of_memory);
+big := device.buffer(.{ .size = 1 << 32, .usage = .{ .storage = true } });
+text: [512]u8 = undefined;
+if try device.pop_error_scope(s, text mut&[..]) => e: {
+    ... e.kind, e.message: try a smaller one ...
+}
+```
+
+`device.lost(message)` is null while the device works, and says why once
+it is lost (`.unknown`: the driver reset the GPU, the system slept, ...;
+`.destroyed`: the program called `device.destroy()`). A lost device does
+nothing: ask for an adapter and a device again, and make everything again.
+
+For graphics debuggers (RenderDoc, PIX, Xcode, a browser's tools),
+encoders and passes have `push_debug_group(label)`, `pop_debug_group()`
+and `insert_debug_marker(label)`, and `device.start_capture()` /
+`stop_capture()` record a frame when the program runs under one.
+`gpu.Instance.new(.{ .debug = true })` turns on the system API's own
+checks (Vulkan's validation layers, Direct3D 12's debug layer), slow and
+off by default. `instance.report()` counts the objects wgpu holds, to find
+leaks, and `adapter.info(buffer)` gives the adapter's vendor, architecture,
+name, driver, PCI ids, kind and subgroup sizes.
+
 ### GPU timers
 
 ```nox
@@ -271,6 +328,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, a render pipeline, one that fails; `-- --backend NAME` |
+| `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
 (`VK_ICD_FILENAMES=.../lvp_icd.json`) runs them on the processor.
@@ -298,7 +356,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 
 ## Not yet
 
-- Render bundles, error scopes, external (video) textures, a device-lost
-  callback. A cache of compiled pipelines kept between runs (wgpu-native's
-  C API has none yet).
+- Render bundles, external (video) textures. A cache of compiled
+  pipelines kept between runs (wgpu-native's C API has none yet; for now
+  the driver's own cache keeps them).
 - GPU code written in Nox instead of WGSL.
