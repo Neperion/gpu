@@ -53,6 +53,8 @@ jobs:
           nox run tests/newer.nox
           nox run tests/upload.nox
           nox run tests/bundles.nox
+          nox run tests/cache.nox
+          nox build tools/shader_time.nox -o /tmp/st && rm -f /tmp/c.bin && /tmp/st --cache /tmp/c.bin tests/compute.wgsl && /tmp/st --cache /tmp/c.bin tests/compute.wgsl
           nox build tools/shader_time.nox -o /tmp/shader_time
           /tmp/shader_time tests/compute.wgsl tests/timer.wgsl
           /tmp/shader_time --parallel tests/compute.wgsl tests/timer.wgsl
@@ -62,6 +64,7 @@ jobs:
         working-directory: gpu
         run: |
           nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
+          nox build tests/cache.nox --target x86_64-windows -o /tmp/cache.exe
           nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
           nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
           for f in tests/compute.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox examples/window.nox; do
