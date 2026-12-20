@@ -113,6 +113,10 @@ export {
     view_drop,
     device_sampler,
     sampler_drop,
+    ExternalTexture,
+    device_external_texture,
+    external_texture_drop,
+    queue_copy_external_image,
     device_shader,
     shader_drop,
     device_bind_group_layout,
@@ -178,6 +182,7 @@ Buffer := w.WGPUBuffer;
 Texture := w.WGPUTexture;
 TextureView := w.WGPUTextureView;
 Sampler := w.WGPUSampler;
+ExternalTexture := w.WGPUExternalTexture;
 ShaderModule := w.WGPUShaderModule;
 BindGroupLayout := w.WGPUBindGroupLayout;
 PipelineLayout := w.WGPUPipelineLayout;
@@ -1236,6 +1241,7 @@ device_bind_group_layout := proc(d: Device, label: *str, entries: *[]gpu.LayoutE
                 o*.storageTexture.format = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(t.format)];
                 o*.storageTexture.viewDimension = TEXTURE_VIEW_DIMENSION[gpu.TextureViewDimension.tag_of(t.dimension)];
             }
+            .external_texture do { std.panic("gpu: external textures are a page's") }
         }
     }
     return w.wgpuDeviceCreateBindGroupLayout(d, w.WGPUBindGroupLayoutDescriptor{ .nextInChain = null, .label = view(label), .entryCount = entries.len, .entries = out[&] }&);
@@ -1299,6 +1305,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
             }
             .sampler => s: do { o*.sampler = s.raw }
             .view => v: do { o*.textureView = v.raw }
+            .external do { std.panic("gpu: external textures are a page's") }
             .buffers => list: do {
                 for b: in list, i: usize in 0.. { handles[at + i]* = usize.from(b*.raw) }
                 x*.buffers = ([*]w.WGPUBuffer).from(handles[at..].ptr);
@@ -1929,6 +1936,19 @@ queue_submit := proc(q: Queue, commands: *[]gpu.CommandBuffer) {
 
 queue_write_buffer := proc(q: Queue, b: Buffer, offset: u64, bytes: *[]u8) {
     w.wgpuQueueWriteBuffer(q, b, offset, bytes.ptr, bytes.len);
+};
+
+// ---- a page's video and pictures: the desktop has none
+
+device_external_texture := proc(d: Device, desc: *gpu.ExternalTextureDescriptor) -> ExternalTexture {
+    std.panic("gpu: external textures are a page's (the desktop has no video elements)");
+};
+
+external_texture_drop := proc(t: ExternalTexture) {
+};
+
+queue_copy_external_image := proc(q: Queue, source: *gpu.ExternalImage, dest: *gpu.ExternalImageDest, size: gpu.Extent3D) {
+    std.panic("gpu: copy_external_image is a page's (the desktop has no pictures of a page)");
 };
 
 queue_write_texture := proc(q: Queue, dest: *gpu.TexelCopyTexture, data: *[]u8, layout: *gpu.TexelLayout, size: gpu.Extent3D) {

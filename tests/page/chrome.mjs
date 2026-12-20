@@ -22,12 +22,27 @@ const PAGE = `<!doctype html>
 <canvas width="64" height="48"></canvas>
 <script type="module">
 import { Gpu } from "./gpu.js";
+// tests/external.nox's pictures: a 4x4 canvas, texel (x, y) = (60x, 60y, 200, 255)
+const picture = document.createElement("canvas");
+picture.width = picture.height = 4;
+{
+    const c = picture.getContext("2d");
+    for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+        c.fillStyle = "rgb(" + 60 * x + ", " + 60 * y + ", 200)";
+        c.fillRect(x, y, 1, 1);
+    }
+}
+const tests = {
+    picture: () => picture,
+    video_frame: () => new VideoFrame(picture, { timestamp: 0 }),
+    close_frame: (frame) => frame.close(),
+};
 window.run = async (name) => {
     const out = [];
     const decoder = new TextDecoder();
     const { load } = await import("./" + name.replace(/\\.wasm$/, ".js"));
     const gpu = new Gpu({ log: (text) => out.push(text + "\\n") });
-    const program = await load(fetch(name), gpu.imports(), { write: (bytes) => out.push(decoder.decode(bytes)) });
+    const program = await load(fetch(name), { ...gpu.imports(), test: tests }, { write: (bytes) => out.push(decoder.decode(bytes)) });
     gpu.attach(program);
     let code;
     try {
@@ -55,7 +70,8 @@ for (const p of programs) {
 const browser = await chromium.launch({
     executablePath: process.env.CHROME,
     headless: true,
-    args: ["--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--no-sandbox"],
+    // (ANGLE on Vulkan: with GL, SwiftShader imports no external textures)
+    args: ["--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--no-sandbox", "--use-angle=vulkan", "--enable-features=Vulkan", "--use-vulkan=swiftshader"],
 });
 const page = await browser.newPage();
 page.on("pageerror", (e) => console.log(`[page error] ${e.message}`));

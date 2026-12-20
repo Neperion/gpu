@@ -1,0 +1,11 @@
+// tests/external.nox's pictures where there is no page (never called).
+std := import("std.nox");
+js := std.js;
+
+export { picture, video_frame, close_frame, drop }
+
+picture := proc() -> js.Object { std.panic("no page") };
+video_frame := proc() -> js.Object { std.panic("no page") };
+close_frame := proc(frame: js.Object) { };
+
+drop := proc(o: js.Object) { };

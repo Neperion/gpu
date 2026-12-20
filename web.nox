@@ -112,6 +112,10 @@ export {
     view_drop,
     device_sampler,
     sampler_drop,
+    ExternalTexture,
+    device_external_texture,
+    external_texture_drop,
+    queue_copy_external_image,
     device_shader,
     shader_drop,
     device_bind_group_layout,
@@ -179,6 +183,7 @@ Buffer := Object;
 Texture := Object;
 TextureView := Object;
 Sampler := Object;
+ExternalTexture := Object;
 ShaderModule := Object;
 BindGroupLayout := Object;
 PipelineLayout := Object;
@@ -272,6 +277,9 @@ GPUBufferBindingLayout := struct { @"type": *str, hasDynamicOffset: bool, minBin
 GPUSamplerBindingLayout := struct { @"type": *str };
 GPUTextureBindingLayout := struct { sampleType: *str, viewDimension: *str, multisampled: bool };
 GPUStorageTextureBindingLayout := struct { access: *str, format: *str, viewDimension: *str };
+// (WebGPU's is empty; `none`, left out as null, because the C backend
+// can't build a literal of an empty struct)
+GPUExternalTextureBindingLayout := struct { none: ?u32 = null };
 
 // (one of buffer, sampler, texture and storageTexture)
 GPUBindGroupLayoutEntry := struct {
@@ -281,6 +289,7 @@ GPUBindGroupLayoutEntry := struct {
     sampler: ?GPUSamplerBindingLayout = null,
     texture: ?GPUTextureBindingLayout = null,
     storageTexture: ?GPUStorageTextureBindingLayout = null,
+    externalTexture: ?GPUExternalTextureBindingLayout = null,
 };
 
 GPUBindGroupLayoutDescriptor := struct { label: *str, entries: *[]GPUBindGroupLayoutEntry };
@@ -288,7 +297,7 @@ GPUPipelineLayoutDescriptor := struct { label: *str, bindGroupLayouts: *[]Object
 
 GPUBufferBinding := struct { buffer: Object, offset: f64, size: ?f64 = null };
 // a GPUBindingResource: the buffer's range, the sampler or the view itself
-GPUBindingResource := union { buffer: GPUBufferBinding, sampler: Object, view: Object };
+GPUBindingResource := union { buffer: GPUBufferBinding, sampler: Object, view: Object, external: Object };
 GPUBindGroupEntry := struct { binding: u32, resource: GPUBindingResource };
 GPUBindGroupDescriptor := struct { label: *str, layout: Object, entries: *[]GPUBindGroupEntry };
 
@@ -406,6 +415,10 @@ GPURenderPassDescriptor := struct {
 GPUTexelCopyBufferLayout := struct { offset: f64, bytesPerRow: ?u32 = null, rowsPerImage: ?u32 = null };
 GPUTexelCopyBufferInfo := struct { buffer: Object, offset: f64, bytesPerRow: ?u32 = null, rowsPerImage: ?u32 = null };
 GPUTexelCopyTextureInfo := struct { texture: Object, mipLevel: u32, origin: gpu.Origin3D, aspect: *str };
+GPUExternalTextureDescriptor := struct { label: *str, source: Object, colorSpace: *str };
+GPUOrigin2D := struct { x: u32, y: u32 };
+GPUCopyExternalImageSourceInfo := struct { source: Object, origin: GPUOrigin2D, flipY: bool };
+GPUCopyExternalImageDestInfo := struct { texture: Object, mipLevel: u32, origin: gpu.Origin3D, aspect: *str, colorSpace: *str, premultipliedAlpha: bool };
 
 // (the canvas's size goes beside it: a canvas has its own)
 GPUCanvasConfiguration := struct {
@@ -507,6 +520,8 @@ extern "gpu" begin_occlusion_query: proc(pass: Object, index: u32);
 extern "gpu" end_occlusion_query: proc(pass: Object);
 extern "gpu" submit: proc(queue: Object, commands: *[]Object);
 extern "gpu" write_buffer: proc(queue: Object, buffer: Object, offset: f64, data: js.Bytes);
+extern "gpu" import_external_texture: proc(device: Object, desc: GPUExternalTextureDescriptor) -> Object;
+extern "gpu" copy_external_image: proc(queue: Object, source: GPUCopyExternalImageSourceInfo, dest: GPUCopyExternalImageDestInfo, size: GPUExtent3D);
 extern "gpu" write_texture: proc(queue: Object, dest: GPUTexelCopyTextureInfo, data: js.Bytes, layout: GPUTexelCopyBufferLayout, size: GPUExtent3D);
 extern "gpu" work_done: proc(queue: Object, word: usize);
 extern "gpu" canvas_context: proc(canvas: u32) -> ?Object;
@@ -1042,6 +1057,7 @@ device_bind_group_layout := proc(d: Device, label: *str, entries: *[]gpu.LayoutE
                     .viewDimension = TEXTURE_VIEW_DIMENSION[gpu.TextureViewDimension.tag_of(t.dimension)],
                 };
             }
+            .external_texture do { out*.externalTexture = GPUExternalTextureBindingLayout{ } }
         }
     }
     return create_bind_group_layout(d, .{ .label = label, .entries = list });
@@ -1079,6 +1095,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
             }
             .sampler => s: do { resource = .{ .sampler = s.raw } }
             .view => v: do { resource = .{ .view = v.raw } }
+            .external => t: do { resource = .{ .external = t.raw } }
             else { std.panic("gpu: binding arrays are the desktop's (a page has none)") }
         }
         out* = .{ .binding = e*.binding, .resource = resource };
@@ -1574,6 +1591,31 @@ queue_submit := proc(q: Queue, commands: *[]gpu.CommandBuffer) {
 
 queue_write_buffer := proc(q: Queue, b: Buffer, offset: u64, bytes: *[]u8) {
     write_buffer(q, b, f64.from(offset), .{ .data = bytes });
+};
+
+// ---- a page's video and pictures
+
+COLOR_SPACE: [2]*str = ["srgb"&, "display-p3"&];
+
+device_external_texture := proc(d: Device, desc: *gpu.ExternalTextureDescriptor) -> ExternalTexture {
+    return import_external_texture(d, .{ .label = desc*.label, .source = desc*.source, .colorSpace = COLOR_SPACE[gpu.PredefinedColorSpace.tag_of(desc*.color_space)] });
+};
+
+external_texture_drop := proc(t: ExternalTexture) {
+    t.drop();
+};
+
+queue_copy_external_image := proc(q: Queue, source: *gpu.ExternalImage, dest: *gpu.ExternalImageDest, size: gpu.Extent3D) {
+    from := GPUCopyExternalImageSourceInfo{ .source = source*.source, .origin = .{ .x = source*.origin_x, .y = source*.origin_y }, .flipY = source*.flip_y };
+    to := GPUCopyExternalImageDestInfo{
+        .texture = dest*.texture.raw,
+        .mipLevel = dest*.mip,
+        .origin = dest*.origin,
+        .aspect = TEXTURE_ASPECT[gpu.TextureAspect.tag_of(dest*.aspect)],
+        .colorSpace = COLOR_SPACE[gpu.PredefinedColorSpace.tag_of(dest*.color_space)],
+        .premultipliedAlpha = dest*.premultiplied_alpha,
+    };
+    copy_external_image(q, from, to, extent(size));
 };
 
 queue_write_texture := proc(q: Queue, dest: *gpu.TexelCopyTexture, data: *[]u8, layout: *gpu.TexelLayout, size: gpu.Extent3D) {
