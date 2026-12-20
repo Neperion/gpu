@@ -52,6 +52,7 @@ export {
     adapter_name,
     adapter_limits,
     adapter_has,
+    instance_has_wgsl,
     adapter_device,
     device_queue,
     device_drop,
@@ -119,12 +120,14 @@ export {
     encoder_compute_pass,
     compute_set_pipeline,
     compute_set_bind_group,
+    compute_set_immediates,
     compute_dispatch,
     compute_dispatch_indirect,
     compute_end,
     encoder_render_pass,
     render_set_pipeline,
     render_set_bind_group,
+    render_set_immediates,
     render_set_vertex_buffer,
     render_set_index_buffer,
     render_set_viewport,
@@ -179,6 +182,7 @@ Surface := Object;                       // a canvas and its "webgpu" context
 GPURequestAdapterOptions := struct {
     powerPreference: ?*str = null,
     forceFallbackAdapter: bool = false,
+    featureLevel: *str,
 };
 
 // `requiredLimits` goes as a list of names and values (gpu.Limits's
@@ -225,6 +229,7 @@ GPUTextureViewDescriptor := struct {
     mipLevelCount: ?u32 = null,
     baseArrayLayer: u32,
     arrayLayerCount: ?u32 = null,
+    swizzle: ?*str = null,
 };
 
 GPUSamplerDescriptor := struct {
@@ -257,7 +262,7 @@ GPUBindGroupLayoutEntry := struct {
 };
 
 GPUBindGroupLayoutDescriptor := struct { label: *str, entries: *[]GPUBindGroupLayoutEntry };
-GPUPipelineLayoutDescriptor := struct { label: *str, bindGroupLayouts: *[]Object };
+GPUPipelineLayoutDescriptor := struct { label: *str, bindGroupLayouts: *[]Object, immediateSize: u32 = 0 };
 
 GPUBufferBinding := struct { buffer: Object, offset: f64, size: ?f64 = null };
 // a GPUBindingResource: the buffer's range, the sampler or the view itself
@@ -448,6 +453,8 @@ extern "gpu" begin_compute_pass: proc(encoder: Object, desc: GPUComputePassDescr
 extern "gpu" begin_render_pass: proc(encoder: Object, desc: GPURenderPassDescriptor) -> Object;
 extern "gpu" set_pipeline: proc(pass: Object, pipeline: Object);
 extern "gpu" set_bind_group: proc(pass: Object, index: u32, group: Object, offsets: *[]u32);
+extern "gpu" set_immediates: proc(pass: Object, offset: u32, data: js.Bytes);
+extern "gpu" has_wgsl: proc(name: *str) -> bool;
 extern "gpu" dispatch_workgroups: proc(pass: Object, x: u32, y: u32, z: u32);
 extern "gpu" dispatch_workgroups_indirect: proc(pass: Object, buffer: Object, offset: f64);
 extern "gpu" end: proc(pass: Object);
@@ -612,7 +619,10 @@ instance_adapter := proc(i: Instance, s: Stream, options: *gpu.AdapterOptions) -
     if !available() {
         return .no_gpu;
     }
-    o := GPURequestAdapterOptions{ .forceFallbackAdapter = options*.fallback };
+    o := GPURequestAdapterOptions{
+        .forceFallbackAdapter = options*.fallback,
+        .featureLevel = "compatibility"& if options*.feature_level == .compatibility else "core"&,
+    };
     if options*.power? => p: {
         o.powerPreference = POWER_PREFERENCE[gpu.PowerPreference.tag_of(p)];
     }
@@ -802,6 +812,11 @@ texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureVie
     }
     if desc*.dimension? => dim: {
         v.dimension = TEXTURE_VIEW_DIMENSION[gpu.TextureViewDimension.tag_of(dim)];
+    }
+    letters: [4]u8 = undefined;
+    if desc*.swizzle? => z: {
+        letters = z.text();
+        v.swizzle = (*str).from(letters&[..]);
     }
     return create_view(t, v);
 };
@@ -997,13 +1012,13 @@ bind_group_layout_drop := proc(l: BindGroupLayout) {
     l.drop();
 };
 
-device_pipeline_layout := proc(d: Device, label: *str, groups: *[]gpu.BindGroupLayout) -> PipelineLayout {
+device_pipeline_layout := proc(d: Device, label: *str, groups: *[]gpu.BindGroupLayout, immediate_size: u32) -> PipelineLayout {
     list := list_of(Object, groups.len);
     defer heap().free(list);
     for g: in groups, out: in list {
         out* = g*.raw;
     }
-    return create_pipeline_layout(d, .{ .label = label, .bindGroupLayouts = list });
+    return create_pipeline_layout(d, .{ .label = label, .bindGroupLayouts = list, .immediateSize = immediate_size });
 };
 
 pipeline_layout_drop := proc(l: PipelineLayout) {
@@ -1277,6 +1292,18 @@ encoder_compute_pass := proc(e: CommandEncoder, desc: *gpu.ComputePassDescriptor
 
 compute_set_pipeline := proc(p: ComputePass, pipeline: ComputePipeline) {
     set_pipeline(p, pipeline);
+};
+
+compute_set_immediates := proc(p: ComputePass, offset: u32, bytes: *[]u8) {
+    set_immediates(p, offset, .{ .data = bytes });
+};
+
+render_set_immediates := proc(p: RenderPass, offset: u32, bytes: *[]u8) {
+    set_immediates(p, offset, .{ .data = bytes });
+};
+
+instance_has_wgsl := proc(i: Instance, name: *str) -> bool {
+    return available() and has_wgsl(name);
 };
 
 compute_set_bind_group := proc(p: ComputePass, index: u32, group: BindGroup, offsets: *[]u32) {
@@ -1777,4 +1804,10 @@ FEATURE := [
     "dual-source-blending"&,
     "subgroups"&,
     "primitive-index"&,
+    "core-features-and-limits"&,
+    "texture-formats-tier1"&,
+    "texture-formats-tier2"&,
+    "texture-component-swizzle"&,
+    "subgroup-size-control"&,
+    "immediates"&,                       // not a WebGPU feature: gpu.js answers from WGSL's immediate_address_space
 ];

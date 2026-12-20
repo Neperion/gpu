@@ -184,6 +184,7 @@ export class Gpu {
                         if (key in adapter.limits) limits[key] = value;
                     }
                     desc.requiredLimits = limits;
+                    desc.requiredFeatures = desc.requiredFeatures.filter((name) => name !== "immediates");
                     adapter.requestDevice(desc).then(
                         (device) => {
                             // (the device keeps its adapter, even once the
@@ -207,7 +208,12 @@ export class Gpu {
                     const value = of.limits[camel(name)];
                     return typeof value === "number" ? value : -1;
                 },
-                has_feature: (of, name) => of.features.has(name),
+                // (immediates are in every device that knows WGSL's
+                // immediate_address_space: no feature to ask for)
+                has_feature: (of, name) => name === "immediates"
+                    ? gpu.wgslLanguageFeatures?.has("immediate_address_space") ?? false
+                    : of.features.has(name),
+                has_wgsl: (name) => gpu.wgslLanguageFeatures?.has(name) ?? false,
                 error_count: (device) => self.errors.get(device) ?? 0,
                 queue_of: (device) => device.queue,
                 destroy: (o) => o.destroy?.(),
@@ -216,7 +222,12 @@ export class Gpu {
                     if (desc.mappedAtCreation) self.mapped.set(buffer, { base: 0, bytes: new Uint8Array(buffer.getMappedRange()) });
                     return buffer;
                 },
-                create_texture: (device, desc) => device.createTexture(desc),
+                create_texture(device, desc) {
+                    // (an engine without transient attachments makes an
+                    // ordinary one: the bit only says it can stay on chip)
+                    if ((desc.usage & 0x20) && globalThis.GPUTextureUsage?.TRANSIENT_ATTACHMENT !== 0x20) desc.usage &= ~0x20;
+                    return device.createTexture(desc);
+                },
                 create_view: (texture, desc) => texture.createView(desc),
                 create_sampler: (device, desc) => device.createSampler(desc),
                 create_shader_module(device, label, code, parts) {
@@ -368,6 +379,7 @@ export class Gpu {
                     if (offsets.length === 0) pass.setBindGroup(index, group);
                     else pass.setBindGroup(index, group, offsets, 0, offsets.length);
                 },
+                set_immediates: (pass, offset, data) => pass.setImmediates(offset, data),
                 dispatch_workgroups: (pass, x, y, z) => pass.dispatchWorkgroups(x, y, z),
                 dispatch_workgroups_indirect: (pass, buffer, offset) => pass.dispatchWorkgroupsIndirect(buffer, offset),
                 end: (pass) => pass.end(),

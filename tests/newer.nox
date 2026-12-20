@@ -1,0 +1,211 @@
+// Newer WebGPU: compatibility-mode adapters, WGSL language extensions,
+// swizzles, immediates (`var<immediate>` set per dispatch) and transient
+// attachments. What the adapter lacks is skipped and said so.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+// Each dispatch adds its immediate to every number.
+IMMEDIATE := "struct Push { add: u32, times: u32 }\nvar<immediate> push: Push;\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3u) {\n    if id.x < arrayLength(&data) {\n        data[id.x] = data[id.x] * push.times + push.add;\n    }\n}\n";
+// The four channels of a view, as the shader sees them.
+SWIZZLED := "@group(0) @binding(0) var picture: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> out: array<f32, 4>;\n@compute @workgroup_size(1)\nfn main() {\n    let c = textureLoad(picture, vec2u(0, 0), 0);\n    out = array<f32, 4>(c.r, c.g, c.b, c.a);\n}\n";
+// Draws nothing but a depth only the pass itself sees.
+FLAT := "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n    return vec4f(p[i], 0.5, 1.0);\n}\n@fragment fn fs() -> @location(0) vec4f {\n    return vec4f(0.0, 1.0, 0.0, 1.0);\n}\n";
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+
+    // swizzles as WebGPU spells them
+    grey := gpu.Swizzle.of("rrr1"&)? orelse return fail("Swizzle.of"&);
+    if grey.r != .r or grey.g != .r or grey.b != .r or grey.a != .one {
+        return fail("rrr1"&);
+    }
+    letters := grey.text();
+    if !(*str).from(letters&[..]).eq("rrr1"&) or gpu.Swizzle.of("rrx1"&) != null or gpu.Swizzle.of("rgb"&) != null {
+        return fail("swizzle text"&);
+    }
+
+    // WGSL language extensions
+    print("wgsl:");
+    for name: in [
+        "readonly_and_readwrite_storage_textures"&,
+        "packed_4x8_integer_dot_product"&,
+        "pointer_composite_access"&,
+        "immediate_address_space"&,
+        "subgroup_uniformity"&,
+    ]& {
+        if instance.has_wgsl(name*) {
+            print(f" {name*}");
+        }
+    }
+    println("");
+    if instance.has_wgsl("no_such_extension"&) {
+        return fail("an unknown extension"&);
+    }
+
+    // a compatibility-mode adapter is one too (perhaps the same)
+    compat := try instance.adapter(s, .{ .feature_level = .compatibility });
+    compat.drop();
+
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    names: [512]u8 = undefined;
+    info := adapter.info(names mut&[..]);
+    println(f"adapter: {info.device} ({info.backend.tag_name()})");
+    print("has:");
+    wanted: [8]gpu.Feature = undefined;
+    n: usize = 0;
+    newer: [6]gpu.Feature = .{ .core_features_and_limits, .texture_formats_tier1, .texture_formats_tier2, .texture_component_swizzle, .subgroup_size_control, .immediates };
+    for f: in newer& {
+        if adapter.has(f*) {
+            print(f" {f*.tag_name()}");
+            wanted[n] = f*;
+            n += 1;
+        }
+    }
+    println("");
+    limits := gpu.Limits.default();
+    limits.max_immediate_size = adapter.limits().max_immediate_size;
+    if adapter.has(.immediates) and limits.max_immediate_size < 8 {
+        return fail("immediates without room for them"&);
+    }
+    device := try adapter.device(s, .{ .label = "newer"&, .features = wanted&[0..n], .limits = limits });
+    defer device.drop();
+    for f: in wanted&[0..n] {
+        if !device.has(f*) {
+            return fail("a feature asked for"&);
+        }
+    }
+
+    // immediates: two dispatches, each with its own numbers
+    if device.has(.immediates) {
+        module := device.shader("immediate"&, IMMEDIATE&);
+        defer module.drop();
+        layout := device.bind_group_layout("data"&, [gpu.LayoutEntry.buffer(0, .{ .compute = true }, .storage)]&);
+        defer layout.drop();
+        pipeline_layout := device.pipeline_layout("immediate"&, [layout]&, 8);
+        defer pipeline_layout.drop();
+        pipeline := device.compute_pipeline(.{ .label = "immediate"&, .module = module, .layout = pipeline_layout });
+        defer pipeline.drop();
+        values: [100]u32 = undefined;
+        for v: in values mut&[..], i: u32 in 0.. {
+            v* = i;
+        }
+        data := device.buffer(.{ .size = 400, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+        defer data.drop();
+        out := device.buffer(.{ .size = 400, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer out.drop();
+        device.queue.write(data, 0, values[..]&);
+        group := device.bind_group(""&, layout, [gpu.BindGroupEntry.buffer(0, data)]&);
+        defer group.drop();
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group);
+        first := [u32.from(5), 2];        // x*2 + 5
+        pass.set_immediates(0, std.mem.as_bytes(first&));
+        pass.dispatch(2);
+        second := [u32.from(1)];          // then +1 (times stays 2): x*4 + 11
+        pass.set_immediates(0, std.mem.as_bytes(second&));
+        pass.dispatch(2);
+        pass.end();
+        encoder.copy_buffer_to_buffer(data, 0, out, 0, 400);
+        device.queue.submit([encoder.finish()]&);
+        try out.map(s, .read);
+        got: [100]u32 = undefined;
+        out.read(0, std.mem.bytes_of(got mut&[..]));
+        out.unmap();
+        for g: in got&[..], i: u32 in 0.. {
+            if g* != i * 4 + 11 {
+                println(f"immediates: {i} gave {g*}");
+                return fail("immediates"&);
+            }
+        }
+        println("immediates: two dispatches with their own numbers");
+    } else {
+        println("immediates: not here");
+    }
+
+    // swizzle: a one-channel texture read as grey with alpha 1
+    if device.has(.texture_component_swizzle) {
+        picture := device.texture(.{ .size = .{ .width = 1, .height = 1 }, .format = .r8unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+        defer picture.drop();
+        texel := [u8.from(51)];               // 0.2
+        device.queue.write_texture(.{ .texture = picture }, texel&[..], .{ .bytes_per_row = 256 }, .{ .width = 1, .height = 1 });
+        module := device.shader("swizzled"&, SWIZZLED&);
+        defer module.drop();
+        pipeline := device.compute_pipeline(.{ .label = "swizzled"&, .module = module });
+        defer pipeline.drop();
+        result := device.buffer(.{ .size = 16, .usage = .{ .storage = true, .copy_src = true } });
+        defer result.drop();
+        out := device.buffer(.{ .size = 16, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer out.drop();
+        view := picture.view(.{ .swizzle = grey });
+        defer view.drop();
+        group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.view(0, view), gpu.BindGroupEntry.buffer(1, result)]&);
+        defer group.drop();
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group);
+        pass.dispatch(1);
+        pass.end();
+        encoder.copy_buffer_to_buffer(result, 0, out, 0, 16);
+        device.queue.submit([encoder.finish()]&);
+        try out.map(s, .read);
+        c: [4]f32 = undefined;
+        out.read(0, std.mem.bytes_of(c mut&[..]));
+        out.unmap();
+        if std.math.abs(c[0] - 0.2) > 0.01 or c[1] != c[0] or c[2] != c[0] or c[3] != 1.0 {
+            println(f"swizzle: {c[0]} {c[1]} {c[2]} {c[3]}");
+            return fail("swizzle"&);
+        }
+        println("swizzle: rrr1 reads grey");
+    } else {
+        println("swizzle: not here");
+    }
+
+    // a transient depth attachment: used within the pass, never stored
+    {
+        device.push_error_scope(.validation);
+        depth := device.texture(.{ .label = "transient depth"&, .size = .{ .width = 16, .height = 16 }, .format = .depth24plus, .usage = .{ .render_attachment = true, .transient_attachment = true } });
+        defer depth.drop();
+        target := device.texture(.{ .size = .{ .width = 16, .height = 16 }, .format = .rgba8unorm, .usage = .{ .render_attachment = true } });
+        defer target.drop();
+        module := device.shader("flat"&, FLAT&);
+        defer module.drop();
+        pipeline := device.render_pipeline(.{
+            .label = "flat"&,
+            .vertex = .{ .module = module, .entry = "vs"& },
+            .fragment = .{ .module = module, .entry = "fs"&, .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& },
+            .depth_stencil = .{ .format = .depth24plus },
+        });
+        defer pipeline.drop();
+        encoder := device.encoder();
+        pass := encoder.render_pass(.{
+            .colors = [gpu.ColorAttachment{ .view = target.view() }]&,
+            .depth_stencil = gpu.DepthStencilAttachment{ .view = depth.view(), .depth_store = .discard },
+        });
+        pass.set_pipeline(pipeline);
+        pass.draw(3);
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+        message: [512]u8 = undefined;
+        caught := try device.pop_error_scope(s, message mut&[..]);
+        if caught? => e: {
+            println(f"transient attachment: {e.message}");
+            return fail("transient attachment"&);
+        }
+        println("transient attachment: drawn");
+    }
+
+    println(f"newer test passed, errors: {device.errors()}");
+    return .ok;
+};
