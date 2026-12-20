@@ -184,7 +184,7 @@ export class Gpu {
                         if (key in adapter.limits) limits[key] = value;
                     }
                     desc.requiredLimits = limits;
-                    desc.requiredFeatures = desc.requiredFeatures.filter((name) => name !== "immediates");
+                    desc.requiredFeatures = desc.requiredFeatures.filter((name) => name !== "immediates" && name !== "");
                     adapter.requestDevice(desc).then(
                         (device) => {
                             // (the device keeps its adapter, even once the
@@ -210,7 +210,7 @@ export class Gpu {
                 },
                 // (immediates are in every device that knows WGSL's
                 // immediate_address_space: no feature to ask for)
-                has_feature: (of, name) => name === "immediates"
+                has_feature: (of, name) => name === "" ? false : name === "immediates"
                     ? gpu.wgslLanguageFeatures?.has("immediate_address_space") ?? false
                     : of.features.has(name),
                 has_wgsl: (name) => gpu.wgslLanguageFeatures?.has(name) ?? false,
@@ -375,6 +375,9 @@ export class Gpu {
                 resolve_query_set: (encoder, set, first, count, dest, offset) => encoder.resolveQuerySet(set, first, count, dest, offset),
                 begin_compute_pass: (encoder, desc) => encoder.beginComputePass(desc),
                 begin_render_pass: (encoder, desc) => encoder.beginRenderPass(desc),
+                create_render_bundle_encoder: (device, desc) => device.createRenderBundleEncoder(desc),
+                finish_bundle: (encoder, label) => encoder.finish({ label }),
+                execute_bundles: (pass, bundles) => pass.executeBundles(bundles),
                 set_pipeline: (pass, pipeline) => pass.setPipeline(pipeline),
                 set_bind_group: (pass, index, group, offsets) => {
                     if (offsets.length === 0) pass.setBindGroup(index, group);

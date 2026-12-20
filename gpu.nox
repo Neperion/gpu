@@ -67,6 +67,10 @@ export {
     ComputePass,
     RenderPass,
     QuerySet,
+    PipelineStatistic,
+    RenderBundleDescriptor,
+    RenderBundleEncoder,
+    RenderBundle,
     Surface,
     SurfaceError,
     Timer,
@@ -413,7 +417,7 @@ VertexFormat := union {
 VertexStepMode := union { vertex:, instance: };
 LoadOp := union { load:, clear: };
 StoreOp := union { store:, discard: };
-QueryType := union { occlusion:, timestamp: };
+QueryType := union { occlusion:, timestamp:, pipeline_statistics: };    // the last: desktop only
 AlphaMode := union { opaque:, premultiplied: };
 Feature := union {
     depth_clip_control:,
@@ -441,6 +445,9 @@ Feature := union {
     texture_component_swizzle:,          // `TextureViewDescriptor.swizzle`
     subgroup_size_control:,              // WGSL `@subgroup_size(n)` (pages only so far)
     immediates:,                         // `var<immediate>`, `set_immediates` (see below)
+    // the desktop's own (wgpu-native), never in a page
+    pipeline_statistics:,                // QueryType.pipeline_statistics
+    multi_draw_indirect_count:,          // `RenderPass.multi_draw_indirect_count`
 };
 
 // What an adapter must be able to do: `.core` is all of WebGPU;
@@ -1807,6 +1814,19 @@ QuerySetDescriptor := struct {
     label: *str = ""&,
     kind: QueryType,
     count: u32,
+    // for `.pipeline_statistics`: what each query counts, a u64 each in
+    // this order when resolved
+    statistics: *[]PipelineStatistic = std.mem.empty(PipelineStatistic),
+};
+
+// What a pipeline statistics query counts, between `begin_statistics` and
+// `end_statistics` of a pass (needs `.pipeline_statistics`).
+PipelineStatistic := union {
+    vertex_shader_invocations:,
+    clipper_invocations:,                // primitives that reached clipping
+    clipper_primitives_out:,             // and that came out of it
+    fragment_shader_invocations:,
+    compute_shader_invocations:,
 };
 
 QuerySet := struct { raw: impl.QuerySet };
@@ -1939,6 +1959,16 @@ ComputePass.set_immediates := proc(self: Self, offset: u32, bytes: *[]u8) {
     impl.compute_set_immediates(self.raw, offset, bytes);
 };
 
+// Counts what the pass runs from here to `end_statistics` into query
+// `index` of a `.pipeline_statistics` set (the desktop only).
+ComputePass.begin_statistics := proc(self: Self, set: QuerySet, index: u32) {
+    impl.compute_statistics_begin(self.raw, set.raw, index);
+};
+
+ComputePass.end_statistics := proc(self: Self) {
+    impl.compute_statistics_end(self.raw);
+};
+
 ComputePass.dispatch := proc(self: Self, x: u32, y: u32 = 1, z: u32 = 1) {
     impl.compute_dispatch(self.raw, x, y, z);
 };
@@ -2052,6 +2082,36 @@ RenderPass.draw_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
 
 RenderPass.draw_indexed_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
     impl.render_draw_indirect(self.raw, buffer.raw, offset, true);
+};
+
+// `count` draws whose arguments follow each other in `buffer` from
+// `offset` (16 bytes each, 20 indexed). wgpu-native does them in one
+// call; a page draws them one by one.
+RenderPass.multi_draw_indirect := proc(self: Self, buffer: Buffer, offset: u64, count: u32, indexed: bool = false) {
+    impl.render_multi_draw_indirect(self.raw, buffer.raw, offset, count, indexed);
+};
+
+// As `multi_draw_indirect`, the count read by the GPU from a u32 in
+// `count_buffer` (at most `max_count`): draws a compute pass decided on.
+// Needs `.multi_draw_indirect_count` (the desktop only).
+RenderPass.multi_draw_indirect_count := proc(self: Self, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32, indexed: bool = false) {
+    impl.render_multi_draw_indirect_count(self.raw, buffer.raw, offset, count_buffer.raw, count_offset, max_count, indexed);
+};
+
+// As `ComputePass.begin_statistics`.
+RenderPass.begin_statistics := proc(self: Self, set: QuerySet, index: u32) {
+    impl.render_statistics_begin(self.raw, set.raw, index);
+};
+
+RenderPass.end_statistics := proc(self: Self) {
+    impl.render_statistics_end(self.raw);
+};
+
+// Plays recorded bundles (see `RenderBundleEncoder`). Afterwards the
+// pass's pipeline, bind groups and buffers are unset: set them again
+// before drawing more.
+RenderPass.execute_bundles := proc(self: Self, bundles: *[]RenderBundle) {
+    impl.render_execute_bundles(self.raw, bundles);
 };
 
 RenderPass.begin_occlusion_query := proc(self: Self, index: u32) {
@@ -2342,4 +2402,63 @@ Timer.reset := proc(this: *mut Self) {
         this*.sums[k] = 0.0;
         this*.samples[k] = 0;
     }
+};
+
+// ------------------------------------------------------------ render bundles
+
+// Draws recorded once and played in many passes: the CPU work of setting
+// pipelines, bind groups and buffers is done when recording, so a scene
+// that doesn't change costs little to draw each frame. The formats are
+// those of the passes it will be played in.
+RenderBundleDescriptor := struct {
+    label: *str = ""&,
+    colors: *[]TextureFormat,
+    depth_stencil: ?TextureFormat = null,
+    samples: u32 = 1,
+    depth_read_only: bool = false,
+    stencil_read_only: bool = false,
+};
+
+RenderBundleEncoder := struct { raw: impl.RenderBundleEncoder };
+RenderBundle := struct { raw: impl.RenderBundle };
+
+Device.bundle_encoder := proc(self: Self, d: RenderBundleDescriptor) -> RenderBundleEncoder {
+    return .{ .raw = impl.device_bundle_encoder(self.raw, d&) };
+};
+
+RenderBundleEncoder.set_pipeline := proc(self: Self, pipeline: RenderPipeline) {
+    impl.bundle_set_pipeline(self.raw, pipeline.raw);
+};
+
+RenderBundleEncoder.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dynamic_offsets: *[]u32 = std.mem.empty(u32)) {
+    impl.bundle_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
+};
+
+RenderBundleEncoder.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
+    impl.bundle_set_vertex_buffer(self.raw, slot, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
+};
+
+RenderBundleEncoder.set_index_buffer := proc(self: Self, buffer: Buffer, format: IndexFormat, offset: u64 = 0, size: ?u64 = null) {
+    impl.bundle_set_index_buffer(self.raw, buffer.raw, format, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
+};
+
+RenderBundleEncoder.draw := proc(self: Self, vertices: u32, instances: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0) {
+    impl.bundle_draw(self.raw, vertices, instances, first_vertex, first_instance);
+};
+
+RenderBundleEncoder.draw_indexed := proc(self: Self, indices: u32, instances: u32 = 1, first_index: u32 = 0, base_vertex: i32 = 0, first_instance: u32 = 0) {
+    impl.bundle_draw_indexed(self.raw, indices, instances, first_index, base_vertex, first_instance);
+};
+
+RenderBundleEncoder.draw_indirect := proc(self: Self, buffer: Buffer, offset: u64, indexed: bool = false) {
+    impl.bundle_draw_indirect(self.raw, buffer.raw, offset, indexed);
+};
+
+// The bundle; the encoder is used up.
+RenderBundleEncoder.finish := proc(self: Self, label: *str = ""&) -> RenderBundle {
+    return .{ .raw = impl.bundle_finish(self.raw, label) };
+};
+
+RenderBundle.drop := proc(self: Self) {
+    impl.bundle_drop(self.raw);
 };

@@ -36,9 +36,28 @@ export {
     ComputePass,
     RenderPass,
     QuerySet,
+    RenderBundleEncoder,
+    RenderBundle,
     Surface,
     instance_new,
     instance_has_wgsl,
+    compute_statistics_begin,
+    compute_statistics_end,
+    render_statistics_begin,
+    render_statistics_end,
+    render_multi_draw_indirect,
+    render_multi_draw_indirect_count,
+    render_execute_bundles,
+    device_bundle_encoder,
+    bundle_set_pipeline,
+    bundle_set_bind_group,
+    bundle_set_vertex_buffer,
+    bundle_set_index_buffer,
+    bundle_draw,
+    bundle_draw_indexed,
+    bundle_draw_indirect,
+    bundle_finish,
+    bundle_drop,
     texture_mip_levels,
     compute_set_immediates,
     render_set_immediates,
@@ -169,6 +188,8 @@ CommandEncoder := w.WGPUCommandEncoder;
 CommandBuffer := w.WGPUCommandBuffer;
 ComputePass := w.WGPUComputePassEncoder;
 RenderPass := w.WGPURenderPassEncoder;
+RenderBundleEncoder := w.WGPURenderBundleEncoder;
+RenderBundle := w.WGPURenderBundle;
 QuerySet := w.WGPUQuerySet;
 Surface := w.WGPUSurface;
 
@@ -1393,7 +1414,20 @@ render_pipeline_layout := proc(p: RenderPipeline, index: u32) -> BindGroupLayout
 // ------------------------------------------------------------ queries
 
 device_query_set := proc(d: Device, desc: *gpu.QuerySetDescriptor) -> QuerySet {
-    return w.wgpuDeviceCreateQuerySet(d, w.WGPUQuerySetDescriptor{ .nextInChain = null, .label = view(desc*.label), .@"type" = QUERY_TYPE[gpu.QueryType.tag_of(desc*.kind)], .count = desc*.count }&);
+    q := w.WGPUQuerySetDescriptor{ .nextInChain = null, .label = view(desc*.label), .@"type" = QUERY_TYPE[gpu.QueryType.tag_of(desc*.kind)], .count = desc*.count };
+    names: [5]w.WGPUPipelineStatisticName = undefined;
+    assert(desc*.statistics.len <= names.len);
+    for st: in desc*.statistics, name: in names mut&[0..desc*.statistics.len] {
+        name* = STATISTIC[gpu.PipelineStatistic.tag_of(st*)];
+    }
+    extras := std.mem.zeroes(w.WGPUQuerySetDescriptorExtras);
+    if desc*.kind == .pipeline_statistics {
+        extras.chain.sType = w.WGPUSType_QuerySetDescriptorExtras;
+        extras.pipelineStatistics = names[&];
+        extras.pipelineStatisticCount = desc*.statistics.len;
+        q.nextInChain = extras.chain mut&;
+    }
+    return w.wgpuDeviceCreateQuerySet(d, q&);
 };
 
 query_set_drop := proc(q: QuerySet) {
@@ -1632,6 +1666,108 @@ render_occlusion := proc(p: RenderPass, index: u32, begin: bool) {
     } else {
         w.wgpuRenderPassEncoderEndOcclusionQuery(p);
     }
+};
+
+compute_statistics_begin := proc(p: ComputePass, set: QuerySet, index: u32) {
+    w.wgpuComputePassEncoderBeginPipelineStatisticsQuery(p, set, index);
+};
+
+compute_statistics_end := proc(p: ComputePass) {
+    w.wgpuComputePassEncoderEndPipelineStatisticsQuery(p);
+};
+
+render_statistics_begin := proc(p: RenderPass, set: QuerySet, index: u32) {
+    w.wgpuRenderPassEncoderBeginPipelineStatisticsQuery(p, set, index);
+};
+
+render_statistics_end := proc(p: RenderPass) {
+    w.wgpuRenderPassEncoderEndPipelineStatisticsQuery(p);
+};
+
+render_multi_draw_indirect := proc(p: RenderPass, b: Buffer, offset: u64, count: u32, indexed: bool) {
+    if indexed {
+        w.wgpuRenderPassEncoderMultiDrawIndexedIndirect(p, b, offset, count);
+    } else {
+        w.wgpuRenderPassEncoderMultiDrawIndirect(p, b, offset, count);
+    }
+};
+
+render_multi_draw_indirect_count := proc(p: RenderPass, b: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32, indexed: bool) {
+    if indexed {
+        w.wgpuRenderPassEncoderMultiDrawIndexedIndirectCount(p, b, offset, count_buffer, count_offset, max_count);
+    } else {
+        w.wgpuRenderPassEncoderMultiDrawIndirectCount(p, b, offset, count_buffer, count_offset, max_count);
+    }
+};
+
+render_execute_bundles := proc(p: RenderPass, bundles: *[]gpu.RenderBundle) {
+    raw: [64]RenderBundle = undefined;
+    assert(bundles.len <= raw.len);
+    for b: in bundles, r: in raw mut&[0..bundles.len] {
+        r* = b*.raw;
+    }
+    w.wgpuRenderPassEncoderExecuteBundles(p, bundles.len, raw[&]);
+};
+
+device_bundle_encoder := proc(d: Device, desc: *gpu.RenderBundleDescriptor) -> RenderBundleEncoder {
+    formats: [8]w.WGPUTextureFormat = undefined;
+    assert(desc*.colors.len <= formats.len);
+    for f: in desc*.colors, out: in formats mut&[0..desc*.colors.len] {
+        out* = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(f*)];
+    }
+    b := std.mem.zeroes(w.WGPURenderBundleEncoderDescriptor);
+    b.label = view(desc*.label);
+    b.colorFormatCount = desc*.colors.len;
+    b.colorFormats = formats[&];
+    if desc*.depth_stencil? => f: {
+        b.depthStencilFormat = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(f)];
+    }
+    b.sampleCount = desc*.samples;
+    b.depthReadOnly = wbool(desc*.depth_read_only);
+    b.stencilReadOnly = wbool(desc*.stencil_read_only);
+    return w.wgpuDeviceCreateRenderBundleEncoder(d, b&);
+};
+
+bundle_set_pipeline := proc(e: RenderBundleEncoder, pipeline: RenderPipeline) {
+    w.wgpuRenderBundleEncoderSetPipeline(e, pipeline);
+};
+
+bundle_set_bind_group := proc(e: RenderBundleEncoder, index: u32, group: BindGroup, offsets: *[]u32) {
+    w.wgpuRenderBundleEncoderSetBindGroup(e, index, group, offsets.len, offsets.ptr);
+};
+
+bundle_set_vertex_buffer := proc(e: RenderBundleEncoder, slot: u32, b: Buffer, offset: u64, size: u64) {
+    w.wgpuRenderBundleEncoderSetVertexBuffer(e, slot, b, offset, size);
+};
+
+bundle_set_index_buffer := proc(e: RenderBundleEncoder, b: Buffer, format: gpu.IndexFormat, offset: u64, size: u64) {
+    w.wgpuRenderBundleEncoderSetIndexBuffer(e, b, INDEX_FORMAT[gpu.IndexFormat.tag_of(format)], offset, size);
+};
+
+bundle_draw := proc(e: RenderBundleEncoder, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    w.wgpuRenderBundleEncoderDraw(e, vertices, instances, first_vertex, first_instance);
+};
+
+bundle_draw_indexed := proc(e: RenderBundleEncoder, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    w.wgpuRenderBundleEncoderDrawIndexed(e, indices, instances, first_index, base_vertex, first_instance);
+};
+
+bundle_draw_indirect := proc(e: RenderBundleEncoder, b: Buffer, offset: u64, indexed: bool) {
+    if indexed {
+        w.wgpuRenderBundleEncoderDrawIndexedIndirect(e, b, offset);
+    } else {
+        w.wgpuRenderBundleEncoderDrawIndirect(e, b, offset);
+    }
+};
+
+bundle_finish := proc(e: RenderBundleEncoder, label: *str) -> RenderBundle {
+    bundle := w.wgpuRenderBundleEncoderFinish(e, w.WGPURenderBundleDescriptor{ .nextInChain = null, .label = view(label) }&);
+    w.wgpuRenderBundleEncoderRelease(e);
+    return bundle;
+};
+
+bundle_drop := proc(b: RenderBundle) {
+    w.wgpuRenderBundleRelease(b);
 };
 
 render_end := proc(p: RenderPass) {
@@ -2030,6 +2166,14 @@ STORE_OP := [
 QUERY_TYPE := [
     w.WGPUQueryType_Occlusion,
     w.WGPUQueryType_Timestamp,
+    w.WGPUQueryType.from(w.WGPUNativeQueryType_PipelineStatistics),
+];
+STATISTIC := [
+    w.WGPUPipelineStatisticName_VertexShaderInvocations,
+    w.WGPUPipelineStatisticName_ClipperInvocations,
+    w.WGPUPipelineStatisticName_ClipperPrimitivesOut,
+    w.WGPUPipelineStatisticName_FragmentShaderInvocations,
+    w.WGPUPipelineStatisticName_ComputeShaderInvocations,
 ];
 ALPHA_MODE := [
     w.WGPUCompositeAlphaMode_Opaque,
@@ -2060,6 +2204,8 @@ FEATURE := [
     w.WGPUFeatureName_TextureComponentSwizzle,
     NO_FEATURE,                          // subgroup size control: not in wgpu-native v29
     w.WGPUFeatureName.from(w.WGPUNativeFeature_Immediates),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineStatisticsQuery),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_MultiDrawIndirectCount),
 ];
 NO_FEATURE := w.WGPUFeatureName.from(0);
 COMPONENT := [
