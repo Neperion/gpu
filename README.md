@@ -152,6 +152,24 @@ start with the given ones (comma-separated). With several modules, each
 line names its module, which makes it easy to time versions of one shader
 side by side.
 
+### Threads
+
+On the desktop one device can be used from several threads at once: pass
+the `gpu.Device` (with its `queue`) to each, and each makes buffers,
+textures and bind groups, records commands with its own encoder, submits
+them, maps buffers and makes pipelines, with no lock of its own.
+Pipelines, layouts, bind groups, buffers, textures, samplers and shader
+modules made on one thread can be used on any other.
+
+What one thread changes as it goes stays with one thread at a time: an
+encoder and its passes, a buffer while it is mapped, a `Pending`, a
+`Timer`, a `ShaderWatch`. Error scopes belong to the thread that pushed
+them (as in wgpu's Rust API): a scope catches only the errors of its own
+thread's calls on that device, so threads that try things in scopes don't
+catch each other's errors. A pipeline made in the background
+(`compute_pipeline_start`) is made on a thread of its own, outside the
+caller's scopes. A page has one thread.
+
 ### Backends
 
 `gpu.Instance.new(.{ .backend = .dx12 })` asks for one backend of the
@@ -538,6 +556,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
 | `tests/external.nox` | a page's canvas copied into a texture (as it is and flipped), and a VideoFrame of it read by a shader as an external texture (headless Chrome only: it needs the page's pictures from `tests/page/chrome.mjs`) |
+| `tests/threads.nox` | four threads on one device, each with its own buffers, commands and read-backs through a shared pipeline, and its own error scopes (one thread's errors never land in another's); devices made and dropped on two threads at once; `-- ROUNDS` |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe

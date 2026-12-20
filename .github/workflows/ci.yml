@@ -49,6 +49,7 @@ jobs:
           nox run tests/pipelines.nox
           nox run tests/errors.nox
           nox run tests/external.nox
+          nox run tests/threads.nox
           nox run tests/layout.nox
           nox run tests/reload.nox
           nox run tests/newer.nox

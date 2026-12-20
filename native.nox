@@ -290,22 +290,45 @@ answer := proc(user: ?[*mut]u8, ok: bool, value: usize) {
     t*.word mut&.store(DONE if ok else FAILED, .release);
 };
 
-// The instances and devices whose callbacks may be due.
+// The instances and devices whose callbacks may be due. Any thread may
+// make, drop and pump them at once: `tables` guards both lists (a few
+// instructions at a time, never across a call into wgpu).
 static instances: [8]Instance = [null].repeat(8);
 static devices: [32]Device = [null].repeat(32);
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
+static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
+static tables: std.atomic.SpinLock = .{ };
 
 // Lets wgpu run the callbacks that are due: `wait` blocks until the
-// devices' queues are idle.
+// devices' queues are idle. (It holds a reference to each while it polls,
+// so another thread may drop one meanwhile.)
 pump := proc(wait: bool) {
-    for i: in instances&[..] {
+    held_instances: [8]Instance = [null].repeat(8);
+    held_devices: [32]Device = [null].repeat(32);
+    tables mut&.lock();
+    for i: in instances&[..], out: in held_instances mut&[..] {
         if i* != null {
-            w.wgpuInstanceProcessEvents(i*);
+            w.wgpuInstanceAddRef(i*);
+            out* = i*;
         }
     }
-    for d: in devices&[..] {
+    for d: in devices&[..], out: in held_devices mut&[..] {
+        if d* != null {
+            w.wgpuDeviceAddRef(d*);
+            out* = d*;
+        }
+    }
+    tables mut&.unlock();
+    for i: in held_instances&[..] {
+        if i* != null {
+            w.wgpuInstanceProcessEvents(i*);
+            w.wgpuInstanceRelease(i*);
+        }
+    }
+    for d: in held_devices&[..] {
         if d* != null {
             _ = w.wgpuDevicePoll(d*, wbool(wait), null);
+            w.wgpuDeviceRelease(d*);
         }
     }
 };
@@ -385,21 +408,25 @@ instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
     desc := std.mem.zeroes(w.WGPUInstanceDescriptor);
     desc.nextInChain = extras.chain mut&;
     inst := w.wgpuCreateInstance(desc&);
+    tables mut&.lock();
     for i: in instances mut&[..] {
         if i* == null {
             i* = inst;
             break;
         }
     }
+    tables mut&.unlock();
     return inst;
 };
 
 instance_drop := proc(inst: Instance) {
+    tables mut&.lock();
     for i: in instances mut&[..] {
         if i* == inst {
             i* = null;
         }
     }
+    tables mut&.unlock();
     w.wgpuInstanceRelease(inst);
 };
 
@@ -567,7 +594,13 @@ on_device := proc.callconv(.C)(status: w.WGPURequestDeviceStatus, found: w.WGPUD
     answer(user1, status == w.WGPURequestDeviceStatus_Success, usize.from(found));
 };
 
+// wgpu-native calls it on the thread whose call failed, before that call
+// returns: the error goes to that thread's innermost scope of its kind on
+// this device, if there is one, else it is printed and counted.
 on_error := proc.callconv(.C)(device: ?[*]w.WGPUDevice, kind: w.WGPUErrorType, message: w.WGPUStringView, user1: ?[*mut]u8, user2: ?[*mut]u8) {
+    if scope_catch(usize.from(user2) - 1, error_kind(kind), text(message)) {
+        return;
+    }
     eprintln(f"gpu error: {text(message)}");
     if user1? => counter: {
         count := (*mut Word).from(counter);
@@ -590,16 +623,24 @@ on_lost := proc.callconv(.C)(device: ?[*]w.WGPUDevice, reason: w.WGPUDeviceLostR
     // (wgpu-native says Destroyed for every loss, when a call fails with
     // it: only a device the program destroyed was)
     i := usize.from(user1) - 1;
-    if i >= 32 or lost_states[i]&.load(.acquire) != NOT_LOST {
+    if i >= 32 {
         return;
     }
-    destroyed := false;
     eprintln(f"gpu: device lost: {text(message)}");
-    {
-        at: usize = 0;
-        lost_lengths[i] = put(lost_texts[i] mut&[..], at mut&, text(message)).len;
-        lost_states[i] mut&.store(u32.from(1) if destroyed else 2, .release);
+    set_lost(i, 2, text(message));
+};
+
+// Keeps why device `i` was lost (`state` 1 destroyed, 2 anything else),
+// unless it was already: the first thread to get there writes the text.
+LOST_WRITING: u32 = 3;
+
+set_lost := proc(i: usize, state: u32, message: *str) {
+    if lost_states[i] mut&.cmpxchg(NOT_LOST, LOST_WRITING, .acquire, .relaxed) != null {
+        return;
     }
+    at: usize = 0;
+    lost_lengths[i] = put(lost_texts[i] mut&[..], at mut&, message).len;
+    lost_states[i] mut&.store(state, .release);
 };
 
 adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Result(gpu.Error, Device) {
@@ -608,19 +649,21 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     for f: in options*.features, out: in features mut&[0..options*.features.len] {
         out* = FEATURE[gpu.Feature.tag_of(f*)];
     }
-    // the device's place in `devices`, for its count of errors
+    // the device's place in `devices`, for its count of errors (kept for
+    // it from here on)
     place: ?usize = null;
-    for d: in devices&[..], i: usize in 0.. {
-        if d* == null and device_error_counts[i]&.load(.relaxed) != u32.max {
+    tables mut&.lock();
+    for t: in device_taken mut&[..], i: usize in 0.. {
+        if !t* {
+            t* = true;
             place = i;
             break;
         }
     }
+    tables mut&.unlock();
     index := place? orelse std.panic("gpu: more than 32 devices");
     device_error_counts[index] mut&.store(0, .relaxed);
     lost_states[index] mut&.store(NOT_LOST, .relaxed);
-    scope_fake[index] = 0;
-    scope_depth[index] = 0;
     desc := std.mem.zeroes(w.WGPUDeviceDescriptor);
     desc.label = view(options*.label);
     desc.requiredFeatureCount = options*.features.len;
@@ -640,6 +683,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     }
     desc.uncapturedErrorCallbackInfo.callback = on_error&;
     desc.uncapturedErrorCallbackInfo.userdata1 = ([*mut]u8).from(device_error_counts[index] mut&);
+    desc.uncapturedErrorCallbackInfo.userdata2 = ([*mut]u8).from(index + 1);
     desc.deviceLostCallbackInfo.mode = w.WGPUCallbackMode_AllowSpontaneous;
     desc.deviceLostCallbackInfo.callback = on_lost&;
     desc.deviceLostCallbackInfo.userdata1 = ([*mut]u8).from(index + 1);
@@ -648,10 +692,17 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     switch finish(s, slot) {
         .ok => found: do {
             device := Device.from(found);
+            tables mut&.lock();
             devices[index] = device;
+            tables mut&.unlock();
             return device;
         }
-        .err => e: do { return .canceled if e == .canceled else .no_device }
+        .err => e: do {
+            tables mut&.lock();
+            device_taken[index] = false;
+            tables mut&.unlock();
+            return .canceled if e == .canceled else .no_device;
+        }
     }
 };
 
@@ -660,15 +711,20 @@ device_queue := proc(d: Device) -> Queue {
 };
 
 device_drop := proc(d: Device) {
-    for slot: in devices mut&[..] {
+    tables mut&.lock();
+    for slot: in devices mut&[..], i: usize in 0.. {
         if slot* == d {
             slot* = null;
+            device_taken[i] = false;
         }
     }
+    tables mut&.unlock();
     w.wgpuDeviceRelease(d);
 };
 
 device_index := proc(d: Device) -> ?usize {
+    tables mut&.lock();
+    defer tables mut&.unlock();
     for slot: in devices&[..], i: usize in 0.. {
         if slot* == d {
             return i;
@@ -681,7 +737,7 @@ device_lost := proc(d: Device, message: *mut []u8) -> ?gpu.DeviceLost {
     pump(false);                         // (a loss may wait for its callback)
     i := device_index(d)? orelse return null;
     state := lost_states[i]&.load(.acquire);
-    if state == NOT_LOST {
+    if state == NOT_LOST or state == LOST_WRITING {
         return null;
     }
     at: usize = 0;
@@ -691,67 +747,98 @@ device_lost := proc(d: Device, message: *mut []u8) -> ?gpu.DeviceLost {
 
 device_destroy := proc(d: Device) {
     if device_index(d)? => i: {
-        if lost_states[i]&.load(.acquire) == NOT_LOST {
-            at: usize = 0;
-            lost_lengths[i] = put(lost_texts[i] mut&[..], at mut&, "the device was destroyed"&).len;
-            lost_states[i] mut&.store(1, .release);
-        }
+        set_lost(i, 1, "the device was destroyed"&);
     }
     w.wgpuDeviceDestroy(d);
 };
 
-// ---- error scopes: wgpu-native's, and a scope of `.internal` (which it
-// lacks, and never makes) kept here as one that catches nothing: bit k of
-// `scope_fake` is the scope at depth k
-static scope_fake: [32]u64 = [0].repeat(32);
-static scope_depth: [32]u32 = [0].repeat(32);
+// ---- error scopes: gpu's own, one list for each thread. (wgpu-native
+// keeps one list for each device, which threads would share: one
+// thread's error would land in another's scope.) wgpu-native makes no
+// `.internal` errors, so such a scope catches nothing.
+Scope := struct {
+    device: usize,                   // its place in `devices`
+    kind: gpu.ErrorKind,             // what it catches
+    caught: ?gpu.ErrorKind = null,   // the first error it caught
+    text: ?*mut []u8 = null,         // and its text (std.heap.allocator's)
+};
+
+SCOPES := 64;
+static.thread scopes: [SCOPES]Scope = undefined;
+static.thread scope_count: usize = 0;
+
+error_kind := proc(kind: w.WGPUErrorType) -> gpu.ErrorKind {
+    switch kind {
+        w.WGPUErrorType_Validation do { return .validation }
+        w.WGPUErrorType_OutOfMemory do { return .out_of_memory }
+        else { return .internal }
+    }
+};
+
+scope_push := proc(device: usize, kind: gpu.ErrorKind) {
+    if scope_count == SCOPES {
+        std.panic("gpu: 64 error scopes open at once on one thread");
+    }
+    scopes[scope_count] = Scope{ .device = device, .kind = kind };
+    scope_count += 1;
+};
+
+// Whether a scope of this thread took the error.
+scope_catch := proc(device: usize, kind: gpu.ErrorKind, message: *str) -> bool {
+    j := scope_count;
+    while j > 0 {
+        j -= 1;
+        sc := scopes[j] mut&;
+        if sc*.device == device and sc*.kind == kind {
+            if sc*.caught == null {
+                sc*.caught = kind;
+                switch std.heap.allocator.alloc(u8, message.len) {
+                    .ok => copy: do {
+                        std.mem.copy(copy, message[..]);
+                        sc*.text = copy;
+                    }
+                    .err do { }              // (caught, with no text)
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+};
+
+// Ends this thread's innermost scope on the device: what it caught, its
+// text copied into `message`.
+scope_pop := proc(device: usize, message: *mut []u8) -> ?gpu.DeviceError {
+    j := scope_count;
+    while j > 0 {
+        j -= 1;
+        if scopes[j].device == device {
+            sc := scopes[j];
+            for k: in j..scope_count - 1 {
+                scopes[k] = scopes[k + 1];
+            }
+            scope_count -= 1;
+            kind := sc.caught? orelse return null;
+            at: usize = 0;
+            out: *str = ""&;
+            if sc.text? => t: {
+                out = put(message, at mut&, (*str).from(t[..]));
+                std.heap.allocator.free(t);
+            }
+            return gpu.DeviceError{ .kind = kind, .message = out };
+        }
+    }
+    std.panic("gpu: pop_error_scope without a scope (on this thread)");
+};
 
 device_push_scope := proc(d: Device, kind: gpu.ErrorKind) {
     i := device_index(d)? orelse return;
-    depth := scope_depth[i];
-    if depth >= 64 {
-        std.panic("gpu: 64 error scopes open at once");
-    }
-    scope_depth[i] = depth + 1;
-    if kind == .internal {
-        scope_fake[i] |= u64.from(1) << depth;
-        return;
-    }
-    scope_fake[i] &= ~(u64.from(1) << depth);
-    w.wgpuDevicePushErrorScope(d, w.WGPUErrorFilter_Validation if kind == .validation else w.WGPUErrorFilter_OutOfMemory);
-};
-
-// What a popped scope caught, copied out of the callback.
-Popped := struct { kind: w.WGPUErrorType = 0, text: *mut []u8, length: usize = 0 };
-
-on_popped := proc.callconv(.C)(status: w.WGPUPopErrorScopeStatus, kind: w.WGPUErrorType, message: w.WGPUStringView, user1: ?[*mut]u8, user2: ?[*mut]u8) {
-    p := (*mut Popped).from(user1?);
-    if status != w.WGPUPopErrorScopeStatus_Success {
-        return;
-    }
-    p*.kind = kind;
-    at: usize = 0;
-    p*.length = put(p*.text, at mut&, text(message)).len;
+    scope_push(i, kind);
 };
 
 device_pop_scope := proc(d: Device, s: Stream, message: *mut []u8) -> Result(gpu.Error, ?gpu.DeviceError) {
     i := device_index(d)? orelse return .lost;
-    if scope_depth[i] == 0 {
-        std.panic("gpu: pop_error_scope without a scope");
-    }
-    depth := scope_depth[i] - 1;
-    scope_depth[i] = depth;
-    if scope_fake[i] & (u64.from(1) << depth) != 0 {
-        return null;
-    }
-    popped := Popped{ .text = message };
-    _ = w.wgpuDevicePopErrorScope(d, .{ .nextInChain = null, .mode = w.WGPUCallbackMode_AllowSpontaneous, .callback = on_popped&, .userdata1 = ([*mut]u8).from(popped mut&), .userdata2 = null });
-    switch popped.kind {
-        w.WGPUErrorType_Validation do { return gpu.DeviceError{ .kind = .validation, .message = (*str).from(message[0..popped.length]) } }
-        w.WGPUErrorType_OutOfMemory do { return gpu.DeviceError{ .kind = .out_of_memory, .message = (*str).from(message[0..popped.length]) } }
-        w.WGPUErrorType_Internal, w.WGPUErrorType_Unknown do { return gpu.DeviceError{ .kind = .internal, .message = (*str).from(message[0..popped.length]) } }
-        else { return null }
-    }
+    return scope_pop(i, message);
 };
 
 device_start_capture := proc(d: Device) -> bool {
@@ -1057,23 +1144,16 @@ sampler_drop := proc(s: Sampler) {
 // and printed with its part's name and line, then counted as the device's.
 device_shader := proc(d: Device, label: *str, wgsl: *str, source: *mut gpu.ShaderSource) -> ShaderModule {
     code := w.WGPUShaderSourceWGSL{ .chain = .{ .next = null, .sType = w.WGPUSType_ShaderSourceWGSL }, .code = view(wgsl) };
-    w.wgpuDevicePushErrorScope(d, w.WGPUErrorFilter_Validation);
+    i := device_index(d);
+    if i? => at: {
+        scope_push(at, .validation);
+    }
     module := w.wgpuDeviceCreateShaderModule(d, w.WGPUShaderModuleDescriptor{ .nextInChain = code.chain mut&, .label = view(label) }&);
+    at := i? orelse return module;
     message: [8192]u8 = undefined;
-    popped := Popped{ .text = message mut&[..] };
-    _ = w.wgpuDevicePopErrorScope(d, .{ .nextInChain = null, .mode = w.WGPUCallbackMode_AllowSpontaneous, .callback = on_popped&, .userdata1 = ([*mut]u8).from(popped mut&), .userdata2 = null });
-    if popped.kind == w.WGPUErrorType_NoError or popped.kind == 0 {
-        return module;
-    }
-    whole := (*str).from(message&[0..popped.length]);
-    if device_index(d)? => i: {
-        _ = device_error_counts[i] mut&.fetch_add(1, .relaxed);
-    }
-    if whole.index_of("CreateShaderModule"&) == null {
-        eprintln(f"gpu error: {whole}");          // (another thread's, caught by this scope)
-        return module;
-    }
-    source.keep_error(wgsl, naga_message(whole));
+    e := scope_pop(at, message mut&[..])? orelse return module;
+    _ = device_error_counts[at] mut&.fetch_add(1, .relaxed);
+    source.keep_error(wgsl, naga_message(e.message));
     return module;
 };
 
