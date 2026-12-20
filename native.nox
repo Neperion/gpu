@@ -36,8 +36,31 @@ export {
     ComputePass,
     RenderPass,
     QuerySet,
+    RenderBundleEncoder,
+    RenderBundle,
     Surface,
     instance_new,
+    instance_has_wgsl,
+    compute_statistics_begin,
+    compute_statistics_end,
+    render_statistics_begin,
+    render_statistics_end,
+    render_multi_draw_indirect,
+    render_multi_draw_indirect_count,
+    render_execute_bundles,
+    device_bundle_encoder,
+    bundle_set_pipeline,
+    bundle_set_bind_group,
+    bundle_set_vertex_buffer,
+    bundle_set_index_buffer,
+    bundle_draw,
+    bundle_draw_indexed,
+    bundle_draw_indirect,
+    bundle_finish,
+    bundle_drop,
+    texture_mip_levels,
+    compute_set_immediates,
+    render_set_immediates,
     adapter_backend,
     adapter_info,
     device_push_scope,
@@ -165,6 +188,8 @@ CommandEncoder := w.WGPUCommandEncoder;
 CommandBuffer := w.WGPUCommandBuffer;
 ComputePass := w.WGPUComputePassEncoder;
 RenderPass := w.WGPURenderPassEncoder;
+RenderBundleEncoder := w.WGPURenderBundleEncoder;
+RenderBundle := w.WGPURenderBundle;
 QuerySet := w.WGPUQuerySet;
 Surface := w.WGPUSurface;
 
@@ -386,6 +411,7 @@ instance_adapter := proc(inst: Instance, s: Stream, options: *gpu.AdapterOptions
         o.powerPreference = POWER_PREFERENCE[gpu.PowerPreference.tag_of(p)];
     }
     o.forceFallbackAdapter = wbool(options*.fallback);
+    o.featureLevel = w.WGPUFeatureLevel_Compatibility if options*.feature_level == .compatibility else w.WGPUFeatureLevel_Core;
     if options*.surface? => surface: {
         o.compatibleSurface = surface.raw;
     }
@@ -499,13 +525,34 @@ adapter_name := proc(a: Adapter, buffer: *mut []u8) -> *str {
 };
 
 adapter_limits := proc(a: Adapter) -> gpu.Limits {
+    // (wgpu-native keeps the immediate size in its own chained limits)
+    native := std.mem.zeroes(w.WGPUNativeLimits);
+    native.chain.sType = w.WGPUSType_NativeLimits;
     l := std.mem.zeroes(w.WGPULimits);
+    l.nextInChain = native.chain mut&;
     _ = w.wgpuAdapterGetLimits(a, l mut&);
-    return limits_from(l&);
+    return limits_from(l&, native&);
 };
 
 adapter_has := proc(a: Adapter, feature: gpu.Feature) -> bool {
-    return w.wgpuAdapterHasFeature(a, FEATURE[gpu.Feature.tag_of(feature)]) != 0;
+    name := FEATURE[gpu.Feature.tag_of(feature)];
+    return name != NO_FEATURE and w.wgpuAdapterHasFeature(a, name) != 0;
+};
+
+// What naga (wgpu-native v29) takes in `requires`; it has no call to ask.
+WGSL_EXTENSIONS := [
+    "readonly_and_readwrite_storage_textures"&,
+    "packed_4x8_integer_dot_product"&,
+    "pointer_composite_access"&,
+];
+
+instance_has_wgsl := proc(inst: Instance, name: *str) -> bool {
+    for known: in WGSL_EXTENSIONS& {
+        if known*.eq(name) {
+            return true;
+        }
+    }
+    return false;
 };
 
 on_device := proc.callconv(.C)(status: w.WGPURequestDeviceStatus, found: w.WGPUDevice, message: w.WGPUStringView, user1: ?[*mut]u8, user2: ?[*mut]u8) {
@@ -574,8 +621,12 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     desc.requiredFeatureCount = options*.features.len;
     desc.requiredFeatures = features[&];
     limits := std.mem.zeroes(w.WGPULimits);
+    native := std.mem.zeroes(w.WGPUNativeLimits);
     if options*.limits? => l: {
         limits = limits_to(l&);
+        native.chain.sType = w.WGPUSType_NativeLimits;
+        native.maxImmediateSize = l.max_immediate_size;
+        limits.nextInChain = native.chain mut&;
         desc.requiredLimits = limits&;
     }
     desc.uncapturedErrorCallbackInfo.callback = on_error&;
@@ -728,13 +779,17 @@ instance_report := proc(inst: Instance) -> ?gpu.Report {
 };
 
 device_limits := proc(d: Device) -> gpu.Limits {
+    native := std.mem.zeroes(w.WGPUNativeLimits);
+    native.chain.sType = w.WGPUSType_NativeLimits;
     l := std.mem.zeroes(w.WGPULimits);
+    l.nextInChain = native.chain mut&;
     _ = w.wgpuDeviceGetLimits(d, l mut&);
-    return limits_from(l&);
+    return limits_from(l&, native&);
 };
 
 device_has := proc(d: Device, feature: gpu.Feature) -> bool {
-    return w.wgpuDeviceHasFeature(d, FEATURE[gpu.Feature.tag_of(feature)]) != 0;
+    name := FEATURE[gpu.Feature.tag_of(feature)];
+    return name != NO_FEATURE and w.wgpuDeviceHasFeature(d, name) != 0;
 };
 
 device_errors := proc(d: Device) -> u32 {
@@ -742,7 +797,7 @@ device_errors := proc(d: Device) -> u32 {
     return device_error_counts[i]&.load(.relaxed);
 };
 
-limits_from := proc(l: *w.WGPULimits) -> gpu.Limits {
+limits_from := proc(l: *w.WGPULimits, native: *w.WGPUNativeLimits) -> gpu.Limits {
     return .{
         .max_texture_dimension_1d = l*.maxTextureDimension1D,
         .max_texture_dimension_2d = l*.maxTextureDimension2D,
@@ -775,6 +830,7 @@ limits_from := proc(l: *w.WGPULimits) -> gpu.Limits {
         .max_compute_workgroup_size_y = l*.maxComputeWorkgroupSizeY,
         .max_compute_workgroup_size_z = l*.maxComputeWorkgroupSizeZ,
         .max_compute_workgroups_per_dimension = l*.maxComputeWorkgroupsPerDimension,
+        .max_immediate_size = native*.maxImmediateSize,
     };
 };
 
@@ -844,14 +900,26 @@ buffer_map_start := proc(b: Buffer, mode: gpu.MapMode, offset: u64, size: u64) -
     return slot;
 };
 
+// (wgpu-native maps from multiples of 8, in multiples of 4: the range
+// around the bytes asked for, which the buffer's own map covers)
+Around := struct { start: u64, size: usize, skip: usize };
+
+around := proc(offset: u64, n: usize) -> Around {
+    start := offset & ~u64.from(7);
+    end := (offset + u64.from(n) + 3) & ~u64.from(3);
+    return .{ .start = start, .size = usize.from(end - start), .skip = usize.from(offset - start) };
+};
+
 buffer_read := proc(b: Buffer, offset: u64, out: *mut []u8) {
-    mapped := ([*]u8).from(w.wgpuBufferGetConstMappedRange(b, offset, out.len)? orelse std.panic("gpu: Buffer.read: those bytes aren't mapped"));
-    std.mem.copy(out, mapped[0..out.len]);
+    r := around(offset, out.len);
+    mapped := ([*]u8).from(w.wgpuBufferGetConstMappedRange(b, r.start, r.size)? orelse std.panic("gpu: Buffer.read: those bytes aren't mapped"));
+    std.mem.copy(out, mapped[r.skip..r.skip + out.len]);
 };
 
 buffer_write := proc(b: Buffer, offset: u64, bytes: *[]u8) {
-    mapped := ([*mut]u8).from(w.wgpuBufferGetMappedRange(b, offset, bytes.len)? orelse std.panic("gpu: Buffer.write: those bytes aren't mapped for writing"));
-    std.mem.copy(mapped[0..bytes.len], bytes);
+    r := around(offset, bytes.len);
+    mapped := ([*mut]u8).from(w.wgpuBufferGetMappedRange(b, r.start, r.size)? orelse std.panic("gpu: Buffer.write: those bytes aren't mapped for writing"));
+    std.mem.copy(mapped[r.skip..r.skip + bytes.len], bytes);
 };
 
 buffer_unmap := proc(b: Buffer) {
@@ -872,7 +940,11 @@ device_texture := proc(d: Device, desc: *gpu.TextureDescriptor) -> Texture {
     }
     t := std.mem.zeroes(w.WGPUTextureDescriptor);
     t.label = view(desc*.label);
-    t.usage = desc*.usage.bits();
+    // (wgpu-native v29 refuses the transient bit: such a texture is an
+    // ordinary attachment there)
+    usage := desc*.usage;
+    usage.transient_attachment = false;
+    t.usage = usage.bits();
     t.dimension = TEXTURE_DIMENSION[gpu.TextureDimension.tag_of(desc*.dimension)];
     t.size = extent(desc*.size);
     t.format = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(desc*.format)];
@@ -906,6 +978,10 @@ format_from := proc(f: w.WGPUTextureFormat) -> gpu.TextureFormat {
     return out;
 };
 
+texture_mip_levels := proc(t: Texture) -> u32 {
+    return w.wgpuTextureGetMipLevelCount(t);
+};
+
 texture_format := proc(t: Texture) -> gpu.TextureFormat {
     return format_from(w.wgpuTextureGetFormat(t));
 };
@@ -924,6 +1000,17 @@ texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureVie
     v.baseArrayLayer = desc*.base_layer;
     v.arrayLayerCount = desc*.layer_count? orelse UNDEFINED_U32;
     v.aspect = TEXTURE_ASPECT[gpu.TextureAspect.tag_of(desc*.aspect)];
+    swizzle := std.mem.zeroes(w.WGPUTextureComponentSwizzleDescriptor);
+    if desc*.swizzle? => z: {
+        swizzle.chain.sType = w.WGPUSType_TextureComponentSwizzleDescriptor;
+        swizzle.swizzle = .{
+            .r = COMPONENT[gpu.Component.tag_of(z.r)],
+            .g = COMPONENT[gpu.Component.tag_of(z.g)],
+            .b = COMPONENT[gpu.Component.tag_of(z.b)],
+            .a = COMPONENT[gpu.Component.tag_of(z.a)],
+        };
+        v.nextInChain = swizzle.chain mut&;
+    }
     return w.wgpuTextureCreateView(t, v&);
 };
 
@@ -1065,13 +1152,21 @@ bind_group_layout_drop := proc(l: BindGroupLayout) {
     w.wgpuBindGroupLayoutRelease(l);
 };
 
-device_pipeline_layout := proc(d: Device, label: *str, groups: *[]gpu.BindGroupLayout) -> PipelineLayout {
+device_pipeline_layout := proc(d: Device, label: *str, groups: *[]gpu.BindGroupLayout, immediate_size: u32) -> PipelineLayout {
     raw: [8]BindGroupLayout = undefined;
     assert(groups.len <= raw.len);
     for g: in groups, r: in raw mut&[0..groups.len] {
         r* = g*.raw;
     }
-    return w.wgpuDeviceCreatePipelineLayout(d, w.WGPUPipelineLayoutDescriptor{ .nextInChain = null, .label = view(label), .bindGroupLayoutCount = groups.len, .bindGroupLayouts = raw[&], .immediateSize = 0 }&);
+    desc := w.WGPUPipelineLayoutDescriptor{ .nextInChain = null, .label = view(label), .bindGroupLayoutCount = groups.len, .bindGroupLayouts = raw[&], .immediateSize = immediate_size };
+    // (wgpu-native v29 reads the size from its own extras, not webgpu.h's member)
+    extras := std.mem.zeroes(w.WGPUPipelineLayoutExtras);
+    if immediate_size > 0 {
+        extras.chain.sType = w.WGPUSType_PipelineLayoutExtras;
+        extras.immediateDataSize = immediate_size;
+        desc.nextInChain = extras.chain mut&;
+    }
+    return w.wgpuDeviceCreatePipelineLayout(d, desc&);
 };
 
 pipeline_layout_drop := proc(l: PipelineLayout) {
@@ -1319,7 +1414,20 @@ render_pipeline_layout := proc(p: RenderPipeline, index: u32) -> BindGroupLayout
 // ------------------------------------------------------------ queries
 
 device_query_set := proc(d: Device, desc: *gpu.QuerySetDescriptor) -> QuerySet {
-    return w.wgpuDeviceCreateQuerySet(d, w.WGPUQuerySetDescriptor{ .nextInChain = null, .label = view(desc*.label), .@"type" = QUERY_TYPE[gpu.QueryType.tag_of(desc*.kind)], .count = desc*.count }&);
+    q := w.WGPUQuerySetDescriptor{ .nextInChain = null, .label = view(desc*.label), .@"type" = QUERY_TYPE[gpu.QueryType.tag_of(desc*.kind)], .count = desc*.count };
+    names: [5]w.WGPUPipelineStatisticName = undefined;
+    assert(desc*.statistics.len <= names.len);
+    for st: in desc*.statistics, name: in names mut&[0..desc*.statistics.len] {
+        name* = STATISTIC[gpu.PipelineStatistic.tag_of(st*)];
+    }
+    extras := std.mem.zeroes(w.WGPUQuerySetDescriptorExtras);
+    if desc*.kind == .pipeline_statistics {
+        extras.chain.sType = w.WGPUSType_QuerySetDescriptorExtras;
+        extras.pipelineStatistics = names[&];
+        extras.pipelineStatisticCount = desc*.statistics.len;
+        q.nextInChain = extras.chain mut&;
+    }
+    return w.wgpuDeviceCreateQuerySet(d, q&);
 };
 
 query_set_drop := proc(q: QuerySet) {
@@ -1430,6 +1538,10 @@ compute_set_bind_group := proc(p: ComputePass, index: u32, group: BindGroup, off
     w.wgpuComputePassEncoderSetBindGroup(p, index, group, offsets.len, offsets.ptr);
 };
 
+compute_set_immediates := proc(p: ComputePass, offset: u32, bytes: *[]u8) {
+    w.wgpuComputePassEncoderSetImmediates(p, offset, u32.from(bytes.len), bytes.ptr);
+};
+
 compute_dispatch := proc(p: ComputePass, x: u32, y: u32, z: u32) {
     w.wgpuComputePassEncoderDispatchWorkgroups(p, x, y, z);
 };
@@ -1503,6 +1615,10 @@ render_set_bind_group := proc(p: RenderPass, index: u32, group: BindGroup, offse
     w.wgpuRenderPassEncoderSetBindGroup(p, index, group, offsets.len, offsets.ptr);
 };
 
+render_set_immediates := proc(p: RenderPass, offset: u32, bytes: *[]u8) {
+    w.wgpuRenderPassEncoderSetImmediates(p, offset, u32.from(bytes.len), bytes.ptr);
+};
+
 render_set_vertex_buffer := proc(p: RenderPass, slot: u32, b: Buffer, offset: u64, size: u64) {
     w.wgpuRenderPassEncoderSetVertexBuffer(p, slot, b, offset, size);
 };
@@ -1550,6 +1666,108 @@ render_occlusion := proc(p: RenderPass, index: u32, begin: bool) {
     } else {
         w.wgpuRenderPassEncoderEndOcclusionQuery(p);
     }
+};
+
+compute_statistics_begin := proc(p: ComputePass, set: QuerySet, index: u32) {
+    w.wgpuComputePassEncoderBeginPipelineStatisticsQuery(p, set, index);
+};
+
+compute_statistics_end := proc(p: ComputePass) {
+    w.wgpuComputePassEncoderEndPipelineStatisticsQuery(p);
+};
+
+render_statistics_begin := proc(p: RenderPass, set: QuerySet, index: u32) {
+    w.wgpuRenderPassEncoderBeginPipelineStatisticsQuery(p, set, index);
+};
+
+render_statistics_end := proc(p: RenderPass) {
+    w.wgpuRenderPassEncoderEndPipelineStatisticsQuery(p);
+};
+
+render_multi_draw_indirect := proc(p: RenderPass, b: Buffer, offset: u64, count: u32, indexed: bool) {
+    if indexed {
+        w.wgpuRenderPassEncoderMultiDrawIndexedIndirect(p, b, offset, count);
+    } else {
+        w.wgpuRenderPassEncoderMultiDrawIndirect(p, b, offset, count);
+    }
+};
+
+render_multi_draw_indirect_count := proc(p: RenderPass, b: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32, indexed: bool) {
+    if indexed {
+        w.wgpuRenderPassEncoderMultiDrawIndexedIndirectCount(p, b, offset, count_buffer, count_offset, max_count);
+    } else {
+        w.wgpuRenderPassEncoderMultiDrawIndirectCount(p, b, offset, count_buffer, count_offset, max_count);
+    }
+};
+
+render_execute_bundles := proc(p: RenderPass, bundles: *[]gpu.RenderBundle) {
+    raw: [64]RenderBundle = undefined;
+    assert(bundles.len <= raw.len);
+    for b: in bundles, r: in raw mut&[0..bundles.len] {
+        r* = b*.raw;
+    }
+    w.wgpuRenderPassEncoderExecuteBundles(p, bundles.len, raw[&]);
+};
+
+device_bundle_encoder := proc(d: Device, desc: *gpu.RenderBundleDescriptor) -> RenderBundleEncoder {
+    formats: [8]w.WGPUTextureFormat = undefined;
+    assert(desc*.colors.len <= formats.len);
+    for f: in desc*.colors, out: in formats mut&[0..desc*.colors.len] {
+        out* = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(f*)];
+    }
+    b := std.mem.zeroes(w.WGPURenderBundleEncoderDescriptor);
+    b.label = view(desc*.label);
+    b.colorFormatCount = desc*.colors.len;
+    b.colorFormats = formats[&];
+    if desc*.depth_stencil? => f: {
+        b.depthStencilFormat = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(f)];
+    }
+    b.sampleCount = desc*.samples;
+    b.depthReadOnly = wbool(desc*.depth_read_only);
+    b.stencilReadOnly = wbool(desc*.stencil_read_only);
+    return w.wgpuDeviceCreateRenderBundleEncoder(d, b&);
+};
+
+bundle_set_pipeline := proc(e: RenderBundleEncoder, pipeline: RenderPipeline) {
+    w.wgpuRenderBundleEncoderSetPipeline(e, pipeline);
+};
+
+bundle_set_bind_group := proc(e: RenderBundleEncoder, index: u32, group: BindGroup, offsets: *[]u32) {
+    w.wgpuRenderBundleEncoderSetBindGroup(e, index, group, offsets.len, offsets.ptr);
+};
+
+bundle_set_vertex_buffer := proc(e: RenderBundleEncoder, slot: u32, b: Buffer, offset: u64, size: u64) {
+    w.wgpuRenderBundleEncoderSetVertexBuffer(e, slot, b, offset, size);
+};
+
+bundle_set_index_buffer := proc(e: RenderBundleEncoder, b: Buffer, format: gpu.IndexFormat, offset: u64, size: u64) {
+    w.wgpuRenderBundleEncoderSetIndexBuffer(e, b, INDEX_FORMAT[gpu.IndexFormat.tag_of(format)], offset, size);
+};
+
+bundle_draw := proc(e: RenderBundleEncoder, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    w.wgpuRenderBundleEncoderDraw(e, vertices, instances, first_vertex, first_instance);
+};
+
+bundle_draw_indexed := proc(e: RenderBundleEncoder, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    w.wgpuRenderBundleEncoderDrawIndexed(e, indices, instances, first_index, base_vertex, first_instance);
+};
+
+bundle_draw_indirect := proc(e: RenderBundleEncoder, b: Buffer, offset: u64, indexed: bool) {
+    if indexed {
+        w.wgpuRenderBundleEncoderDrawIndexedIndirect(e, b, offset);
+    } else {
+        w.wgpuRenderBundleEncoderDrawIndirect(e, b, offset);
+    }
+};
+
+bundle_finish := proc(e: RenderBundleEncoder, label: *str) -> RenderBundle {
+    bundle := w.wgpuRenderBundleEncoderFinish(e, w.WGPURenderBundleDescriptor{ .nextInChain = null, .label = view(label) }&);
+    w.wgpuRenderBundleEncoderRelease(e);
+    return bundle;
+};
+
+bundle_drop := proc(b: RenderBundle) {
+    w.wgpuRenderBundleRelease(b);
 };
 
 render_end := proc(p: RenderPass) {
@@ -1948,6 +2166,14 @@ STORE_OP := [
 QUERY_TYPE := [
     w.WGPUQueryType_Occlusion,
     w.WGPUQueryType_Timestamp,
+    w.WGPUQueryType.from(w.WGPUNativeQueryType_PipelineStatistics),
+];
+STATISTIC := [
+    w.WGPUPipelineStatisticName_VertexShaderInvocations,
+    w.WGPUPipelineStatisticName_ClipperInvocations,
+    w.WGPUPipelineStatisticName_ClipperPrimitivesOut,
+    w.WGPUPipelineStatisticName_FragmentShaderInvocations,
+    w.WGPUPipelineStatisticName_ComputeShaderInvocations,
 ];
 ALPHA_MODE := [
     w.WGPUCompositeAlphaMode_Opaque,
@@ -1972,4 +2198,21 @@ FEATURE := [
     w.WGPUFeatureName_DualSourceBlending,
     w.WGPUFeatureName_Subgroups,
     w.WGPUFeatureName_PrimitiveIndex,
+    w.WGPUFeatureName_CoreFeaturesAndLimits,
+    w.WGPUFeatureName_TextureFormatsTier1,
+    w.WGPUFeatureName_TextureFormatsTier2,
+    w.WGPUFeatureName_TextureComponentSwizzle,
+    NO_FEATURE,                          // subgroup size control: not in wgpu-native v29
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_Immediates),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineStatisticsQuery),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_MultiDrawIndirectCount),
+];
+NO_FEATURE := w.WGPUFeatureName.from(0);
+COMPONENT := [
+    w.WGPUComponentSwizzle_Zero,
+    w.WGPUComponentSwizzle_One,
+    w.WGPUComponentSwizzle_R,
+    w.WGPUComponentSwizzle_G,
+    w.WGPUComponentSwizzle_B,
+    w.WGPUComponentSwizzle_A,
 ];

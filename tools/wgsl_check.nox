@@ -1,0 +1,95 @@
+// wgsl_check: WGSL checked before the program runs, as the GPU will
+// check it, with each error at its file and line.
+//
+//   nox run tools/wgsl_check.nox -- MODULE...
+//
+// Each MODULE is one shader module: a .wgsl file, or files joined with
+// `+` and put together in that order (as a program that glues its WGSL
+// from parts, `Device.shader_parts`), so an error names the file it is
+// in, not a line of the glued text. Errors are printed as
+// `file:line:column: error: ...` with the line and carets, on stderr;
+// the exit code is 1 when any module has one. The device has every
+// optional feature the adapter has, so `enable f16;` and kin pass where
+// the GPU allows them. (wgpu-native's checker is naga, a page's is the
+// browser's: they mostly agree, not always.)
+//
+// Roamstead's shaders, from its folder:
+//
+//   wgsl_check shaders/common.wgsl+shaders/atmosphere.wgsl+shaders/lighting.wgsl shaders/gen.wgsl
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+builtin := import("builtin");
+
+List := std.List;
+a := std.heap.allocator;
+
+stop := proc(path: *str, why: *str) -> builtin.Never {
+    eprintln(f"{path}: {why}");
+    std.process.exit(1);
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    args := std.process.args();
+    if args.len < 2 {
+        println("wgsl_check FILE.wgsl[+MORE.wgsl]...");
+        return .ok;
+    }
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    features: List(gpu.Feature) = .{ };
+    for v: in gpu.Feature.variants {
+        f: gpu.Feature = undefined;
+        v.set(f mut&, ());
+        if adapter.has(f) {
+            _ = features mut&.append(a, f);
+        }
+    }
+    device := try adapter.device(s, .{ .label = "wgsl_check"&, .features = features.elems, .limits = adapter.limits() });
+    defer device.drop();
+
+    modules: usize = 0;
+    failed: usize = 0;
+    errors: usize = 0;
+    for arg: in args[1..args.len] {
+        label := (*str).from(arg*);
+        parts: List(gpu.ShaderPart) = .{ };
+        names := label.split("+"&);
+        while names mut&.next()? => path: {
+            switch std.fs.read_file(s, a, path) {
+                .ok => bytes: do {
+                    text := (*str).parse(bytes).ok orelse stop(path, "not UTF-8 text"&);
+                    _ = parts mut&.append(a, .{ .name = path, .wgsl = text });
+                }
+                .err => e: do { stop(path, e.describe()) }
+            }
+        }
+        module := device.shader_parts(label, parts.elems);
+        defer module.drop();
+        messages := try module.messages(s, a);
+        defer messages mut&.drop(a);
+        found: usize = 0;
+        for m: in messages.items {
+            if m*.kind == .error {
+                found += 1;
+            } else {
+                // (errors are printed as the module is made)
+                eprintln(f"{m*.file}:{m*.line}:{m*.column}: {m*.kind.tag_name()}: {m*.text}");
+            }
+        }
+        modules += 1;
+        if found > 0 {
+            failed += 1;
+            errors += found;
+        }
+    }
+    if failed > 0 {
+        eprintln(f"wgsl_check: {errors} error(s) in {failed} of {modules} module(s)");
+        std.process.exit(1);
+    }
+    println(f"wgsl_check: {modules} module(s) fine");
+    return .ok;
+};

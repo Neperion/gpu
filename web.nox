@@ -37,6 +37,8 @@ export {
     ComputePass,
     RenderPass,
     QuerySet,
+    RenderBundleEncoder,
+    RenderBundle,
     Surface,
     instance_new,
     adapter_backend,
@@ -52,6 +54,25 @@ export {
     adapter_name,
     adapter_limits,
     adapter_has,
+    instance_has_wgsl,
+    compute_statistics_begin,
+    compute_statistics_end,
+    render_statistics_begin,
+    render_statistics_end,
+    render_multi_draw_indirect,
+    render_multi_draw_indirect_count,
+    render_execute_bundles,
+    device_bundle_encoder,
+    bundle_set_pipeline,
+    bundle_set_bind_group,
+    bundle_set_vertex_buffer,
+    bundle_set_index_buffer,
+    bundle_draw,
+    bundle_draw_indexed,
+    bundle_draw_indirect,
+    bundle_finish,
+    bundle_drop,
+    texture_mip_levels,
     adapter_device,
     device_queue,
     device_drop,
@@ -119,12 +140,14 @@ export {
     encoder_compute_pass,
     compute_set_pipeline,
     compute_set_bind_group,
+    compute_set_immediates,
     compute_dispatch,
     compute_dispatch_indirect,
     compute_end,
     encoder_render_pass,
     render_set_pipeline,
     render_set_bind_group,
+    render_set_immediates,
     render_set_vertex_buffer,
     render_set_index_buffer,
     render_set_viewport,
@@ -166,6 +189,8 @@ CommandEncoder := Object;
 CommandBuffer := Object;
 ComputePass := Object;
 RenderPass := Object;
+RenderBundleEncoder := Object;
+RenderBundle := Object;
 QuerySet := Object;
 Surface := Object;                       // a canvas and its "webgpu" context
 
@@ -179,6 +204,7 @@ Surface := Object;                       // a canvas and its "webgpu" context
 GPURequestAdapterOptions := struct {
     powerPreference: ?*str = null,
     forceFallbackAdapter: bool = false,
+    featureLevel: *str,
 };
 
 // `requiredLimits` goes as a list of names and values (gpu.Limits's
@@ -225,6 +251,7 @@ GPUTextureViewDescriptor := struct {
     mipLevelCount: ?u32 = null,
     baseArrayLayer: u32,
     arrayLayerCount: ?u32 = null,
+    swizzle: ?*str = null,
 };
 
 GPUSamplerDescriptor := struct {
@@ -257,7 +284,7 @@ GPUBindGroupLayoutEntry := struct {
 };
 
 GPUBindGroupLayoutDescriptor := struct { label: *str, entries: *[]GPUBindGroupLayoutEntry };
-GPUPipelineLayoutDescriptor := struct { label: *str, bindGroupLayouts: *[]Object };
+GPUPipelineLayoutDescriptor := struct { label: *str, bindGroupLayouts: *[]Object, immediateSize: u32 = 0 };
 
 GPUBufferBinding := struct { buffer: Object, offset: f64, size: ?f64 = null };
 // a GPUBindingResource: the buffer's range, the sampler or the view itself
@@ -359,6 +386,15 @@ GPURenderPassDepthStencilAttachment := struct {
     stencilReadOnly: bool,
 };
 
+GPURenderBundleEncoderDescriptor := struct {
+    label: *str,
+    colorFormats: *[]*str,
+    depthStencilFormat: ?*str = null,
+    sampleCount: u32,
+    depthReadOnly: bool,
+    stencilReadOnly: bool,
+};
+
 GPURenderPassDescriptor := struct {
     label: *str,
     colorAttachments: *[]GPURenderPassColorAttachment,
@@ -437,6 +473,7 @@ extern "gpu" write_mapped: proc(buffer: Object, offset: f64, data: js.Bytes);
 extern "gpu" unmap: proc(buffer: Object);
 extern "gpu" texture_extent: proc(texture: Object) -> GPUExtent3D;
 extern "gpu" texture_format_name: proc(texture: Object, name: js.Bytes) -> u32;
+extern "gpu" mip_level_count: proc(texture: Object) -> u32;
 extern "gpu" finish_commands: proc(encoder: Object) -> Object;
 extern "gpu" copy_buffer_to_buffer: proc(encoder: Object, source: Object, source_offset: f64, dest: Object, dest_offset: f64, size: f64);
 extern "gpu" copy_buffer_to_texture: proc(encoder: Object, source: GPUTexelCopyBufferInfo, dest: GPUTexelCopyTextureInfo, size: GPUExtent3D);
@@ -448,6 +485,11 @@ extern "gpu" begin_compute_pass: proc(encoder: Object, desc: GPUComputePassDescr
 extern "gpu" begin_render_pass: proc(encoder: Object, desc: GPURenderPassDescriptor) -> Object;
 extern "gpu" set_pipeline: proc(pass: Object, pipeline: Object);
 extern "gpu" set_bind_group: proc(pass: Object, index: u32, group: Object, offsets: *[]u32);
+extern "gpu" set_immediates: proc(pass: Object, offset: u32, data: js.Bytes);
+extern "gpu" has_wgsl: proc(name: *str) -> bool;
+extern "gpu" create_render_bundle_encoder: proc(device: Object, desc: GPURenderBundleEncoderDescriptor) -> Object;
+extern "gpu" finish_bundle: proc(encoder: Object, label: *str) -> Object;
+extern "gpu" execute_bundles: proc(pass: Object, bundles: *[]Object);
 extern "gpu" dispatch_workgroups: proc(pass: Object, x: u32, y: u32, z: u32);
 extern "gpu" dispatch_workgroups_indirect: proc(pass: Object, buffer: Object, offset: f64);
 extern "gpu" end: proc(pass: Object);
@@ -612,7 +654,10 @@ instance_adapter := proc(i: Instance, s: Stream, options: *gpu.AdapterOptions) -
     if !available() {
         return .no_gpu;
     }
-    o := GPURequestAdapterOptions{ .forceFallbackAdapter = options*.fallback };
+    o := GPURequestAdapterOptions{
+        .forceFallbackAdapter = options*.fallback,
+        .featureLevel = "compatibility"& if options*.feature_level == .compatibility else "core"&,
+    };
     if options*.power? => p: {
         o.powerPreference = POWER_PREFERENCE[gpu.PowerPreference.tag_of(p)];
     }
@@ -782,6 +827,10 @@ texture_size := proc(t: Texture) -> gpu.Extent3D {
     return .{ .width = e.width, .height = e.height, .depth = e.depthOrArrayLayers };
 };
 
+texture_mip_levels := proc(t: Texture) -> u32 {
+    return mip_level_count(t);
+};
+
 texture_format := proc(t: Texture) -> gpu.TextureFormat {
     name: [64]u8 = undefined;
     n := texture_format_name(t, .{ .data = name mut&[..] });
@@ -802,6 +851,11 @@ texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureVie
     }
     if desc*.dimension? => dim: {
         v.dimension = TEXTURE_VIEW_DIMENSION[gpu.TextureViewDimension.tag_of(dim)];
+    }
+    letters: [4]u8 = undefined;
+    if desc*.swizzle? => z: {
+        letters = z.text();
+        v.swizzle = (*str).from(letters&[..]);
     }
     return create_view(t, v);
 };
@@ -997,13 +1051,13 @@ bind_group_layout_drop := proc(l: BindGroupLayout) {
     l.drop();
 };
 
-device_pipeline_layout := proc(d: Device, label: *str, groups: *[]gpu.BindGroupLayout) -> PipelineLayout {
+device_pipeline_layout := proc(d: Device, label: *str, groups: *[]gpu.BindGroupLayout, immediate_size: u32) -> PipelineLayout {
     list := list_of(Object, groups.len);
     defer heap().free(list);
     for g: in groups, out: in list {
         out* = g*.raw;
     }
-    return create_pipeline_layout(d, .{ .label = label, .bindGroupLayouts = list });
+    return create_pipeline_layout(d, .{ .label = label, .bindGroupLayouts = list, .immediateSize = immediate_size });
 };
 
 pipeline_layout_drop := proc(l: PipelineLayout) {
@@ -1279,6 +1333,18 @@ compute_set_pipeline := proc(p: ComputePass, pipeline: ComputePipeline) {
     set_pipeline(p, pipeline);
 };
 
+compute_set_immediates := proc(p: ComputePass, offset: u32, bytes: *[]u8) {
+    set_immediates(p, offset, .{ .data = bytes });
+};
+
+render_set_immediates := proc(p: RenderPass, offset: u32, bytes: *[]u8) {
+    set_immediates(p, offset, .{ .data = bytes });
+};
+
+instance_has_wgsl := proc(i: Instance, name: *str) -> bool {
+    return available() and has_wgsl(name);
+};
+
 compute_set_bind_group := proc(p: ComputePass, index: u32, group: BindGroup, offsets: *[]u32) {
     set_bind_group(p, index, group, offsets);
 };
@@ -1394,6 +1460,91 @@ render_occlusion := proc(p: RenderPass, index: u32, begin: bool) {
     } else {
         end_occlusion_query(p);
     }
+};
+
+// (pipeline statistics and draw counts on the GPU are wgpu-native's: a
+// page has no such query sets, so nothing gets here)
+compute_statistics_begin := proc(p: ComputePass, set: QuerySet, index: u32) { };
+compute_statistics_end := proc(p: ComputePass) { };
+render_statistics_begin := proc(p: RenderPass, set: QuerySet, index: u32) { };
+render_statistics_end := proc(p: RenderPass) { };
+
+render_multi_draw_indirect := proc(p: RenderPass, b: Buffer, offset: u64, count: u32, indexed: bool) {
+    stride: u64 = 20 if indexed else 16;
+    for i: u64 in 0..u64.from(count) {
+        render_draw_indirect(p, b, offset + i * stride, indexed);
+    }
+};
+
+render_multi_draw_indirect_count := proc(p: RenderPass, b: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32, indexed: bool) {
+    std.panic("gpu: multi_draw_indirect_count needs .multi_draw_indirect_count, which a page lacks");
+};
+
+render_execute_bundles := proc(p: RenderPass, bundles: *[]gpu.RenderBundle) {
+    list := list_of(Object, bundles.len);
+    defer heap().free(list);
+    for b: in bundles, out: in list {
+        out* = b*.raw;
+    }
+    execute_bundles(p, list);
+};
+
+device_bundle_encoder := proc(d: Device, desc: *gpu.RenderBundleDescriptor) -> RenderBundleEncoder {
+    formats := list_of(*str, desc*.colors.len);
+    defer heap().free(formats);
+    for f: in desc*.colors, out: in formats {
+        out* = format_name(f*);
+    }
+    b := GPURenderBundleEncoderDescriptor{
+        .label = desc*.label,
+        .colorFormats = formats,
+        .sampleCount = desc*.samples,
+        .depthReadOnly = desc*.depth_read_only,
+        .stencilReadOnly = desc*.stencil_read_only,
+    };
+    if desc*.depth_stencil? => f: {
+        b.depthStencilFormat = format_name(f);
+    }
+    return create_render_bundle_encoder(d, b);
+};
+
+// (a bundle encoder takes the same calls as a pass)
+bundle_set_pipeline := proc(e: RenderBundleEncoder, pipeline: RenderPipeline) {
+    render_set_pipeline(e, pipeline);
+};
+
+bundle_set_bind_group := proc(e: RenderBundleEncoder, index: u32, group: BindGroup, offsets: *[]u32) {
+    render_set_bind_group(e, index, group, offsets);
+};
+
+bundle_set_vertex_buffer := proc(e: RenderBundleEncoder, slot: u32, b: Buffer, offset: u64, size: u64) {
+    render_set_vertex_buffer(e, slot, b, offset, size);
+};
+
+bundle_set_index_buffer := proc(e: RenderBundleEncoder, b: Buffer, format: gpu.IndexFormat, offset: u64, size: u64) {
+    render_set_index_buffer(e, b, format, offset, size);
+};
+
+bundle_draw := proc(e: RenderBundleEncoder, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    render_draw(e, vertices, instances, first_vertex, first_instance);
+};
+
+bundle_draw_indexed := proc(e: RenderBundleEncoder, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    render_draw_indexed(e, indices, instances, first_index, base_vertex, first_instance);
+};
+
+bundle_draw_indirect := proc(e: RenderBundleEncoder, b: Buffer, offset: u64, indexed: bool) {
+    render_draw_indirect(e, b, offset, indexed);
+};
+
+bundle_finish := proc(e: RenderBundleEncoder, label: *str) -> RenderBundle {
+    bundle := finish_bundle(e, label);
+    e.drop();
+    return bundle;
+};
+
+bundle_drop := proc(b: RenderBundle) {
+    b.drop();
 };
 
 render_end := proc(p: RenderPass) {
@@ -1753,6 +1904,7 @@ STORE_OP := [
 QUERY_TYPE := [
     "occlusion"&,
     "timestamp"&,
+    "pipeline-statistics"&,              // (no page has it)
 ];
 ALPHA_MODE := [
     "opaque"&,
@@ -1777,4 +1929,12 @@ FEATURE := [
     "dual-source-blending"&,
     "subgroups"&,
     "primitive-index"&,
+    "core-features-and-limits"&,
+    "texture-formats-tier1"&,
+    "texture-formats-tier2"&,
+    "texture-component-swizzle"&,
+    "subgroup-size-control"&,
+    "immediates"&,                       // not a WebGPU feature: gpu.js answers from WGSL's immediate_address_space
+    ""&,                                 // pipeline statistics: the desktop's
+    ""&,                                 // multi-draw with a count buffer: the desktop's
 ];

@@ -184,6 +184,7 @@ export class Gpu {
                         if (key in adapter.limits) limits[key] = value;
                     }
                     desc.requiredLimits = limits;
+                    desc.requiredFeatures = desc.requiredFeatures.filter((name) => name !== "immediates" && name !== "");
                     adapter.requestDevice(desc).then(
                         (device) => {
                             // (the device keeps its adapter, even once the
@@ -207,7 +208,12 @@ export class Gpu {
                     const value = of.limits[camel(name)];
                     return typeof value === "number" ? value : -1;
                 },
-                has_feature: (of, name) => of.features.has(name),
+                // (immediates are in every device that knows WGSL's
+                // immediate_address_space: no feature to ask for)
+                has_feature: (of, name) => name === "" ? false : name === "immediates"
+                    ? gpu.wgslLanguageFeatures?.has("immediate_address_space") ?? false
+                    : of.features.has(name),
+                has_wgsl: (name) => gpu.wgslLanguageFeatures?.has(name) ?? false,
                 error_count: (device) => self.errors.get(device) ?? 0,
                 queue_of: (device) => device.queue,
                 destroy: (o) => o.destroy?.(),
@@ -216,7 +222,12 @@ export class Gpu {
                     if (desc.mappedAtCreation) self.mapped.set(buffer, { base: 0, bytes: new Uint8Array(buffer.getMappedRange()) });
                     return buffer;
                 },
-                create_texture: (device, desc) => device.createTexture(desc),
+                create_texture(device, desc) {
+                    // (an engine without transient attachments makes an
+                    // ordinary one: the bit only says it can stay on chip)
+                    if ((desc.usage & 0x20) && globalThis.GPUTextureUsage?.TRANSIENT_ATTACHMENT !== 0x20) desc.usage &= ~0x20;
+                    return device.createTexture(desc);
+                },
                 create_view: (texture, desc) => texture.createView(desc),
                 create_sampler: (device, desc) => device.createSampler(desc),
                 create_shader_module(device, label, code, parts) {
@@ -354,6 +365,7 @@ export class Gpu {
                 },
                 texture_extent: (texture) => texture,       // (its width, height and depthOrArrayLayers)
                 texture_format_name: (texture, name) => give(texture.format, name),
+                mip_level_count: (texture) => texture.mipLevelCount,
                 finish_commands: (encoder) => encoder.finish(),
                 copy_buffer_to_buffer: (encoder, source, sourceOffset, dest, destOffset, size) => encoder.copyBufferToBuffer(source, sourceOffset, dest, destOffset, size),
                 copy_buffer_to_texture: (encoder, source, dest, size) => encoder.copyBufferToTexture(source, dest, size),
@@ -363,11 +375,15 @@ export class Gpu {
                 resolve_query_set: (encoder, set, first, count, dest, offset) => encoder.resolveQuerySet(set, first, count, dest, offset),
                 begin_compute_pass: (encoder, desc) => encoder.beginComputePass(desc),
                 begin_render_pass: (encoder, desc) => encoder.beginRenderPass(desc),
+                create_render_bundle_encoder: (device, desc) => device.createRenderBundleEncoder(desc),
+                finish_bundle: (encoder, label) => encoder.finish({ label }),
+                execute_bundles: (pass, bundles) => pass.executeBundles(bundles),
                 set_pipeline: (pass, pipeline) => pass.setPipeline(pipeline),
                 set_bind_group: (pass, index, group, offsets) => {
                     if (offsets.length === 0) pass.setBindGroup(index, group);
                     else pass.setBindGroup(index, group, offsets, 0, offsets.length);
                 },
+                set_immediates: (pass, offset, data) => pass.setImmediates(offset, data),
                 dispatch_workgroups: (pass, x, y, z) => pass.dispatchWorkgroups(x, y, z),
                 dispatch_workgroups_indirect: (pass, buffer, offset) => pass.dispatchWorkgroupsIndirect(buffer, offset),
                 end: (pass) => pass.end(),

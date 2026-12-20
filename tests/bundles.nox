@@ -1,0 +1,153 @@
+// Render bundles, several indirect draws in one call (and their count
+// read by the GPU), and pipeline statistics: each where the engine has it.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+SIZE: u32 = 16;
+// vertices 0-2: a corner at the top left; 3-5: one at the bottom right;
+// 6-8: the whole picture
+SHADER := "@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let p = array(vec2f(-1.0, 1.0), vec2f(0.0, 1.0), vec2f(-1.0, 0.0), vec2f(1.0, -1.0), vec2f(0.0, -1.0), vec2f(1.0, 0.0), vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n    return vec4f(p[i], 0.0, 1.0);\n}\n@fragment fn green() -> @location(0) vec4f {\n    return vec4f(0.0, 1.0, 0.0, 1.0);\n}\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\n@compute @workgroup_size(64) fn count(@builtin(global_invocation_id) id: vec3u) {\n    data[id.x] = id.x;\n}\n";
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+// Draws with `draw` into a fresh picture and gives its green channel at
+// three places: top left, bottom right, top right.
+Picture := struct { top_left: u8, bottom_right: u8, top_right: u8 };
+
+picture := proc(s: std.Stream, device: gpu.Device, pipeline: gpu.RenderPipeline, how: u32, args: gpu.Buffer, count: gpu.Buffer, bundle: ?gpu.RenderBundle) -> Result(gpu.Error, Picture) {
+    target := device.texture(.{ .size = .{ .width = SIZE, .height = SIZE }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer target.drop();
+    view := target.view();
+    defer view.drop();
+    readback := device.buffer(.{ .size = u64.from(SIZE) * 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer readback.drop();
+    encoder := device.encoder();
+    pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+    if how == 0 {
+        pass.execute_bundles([bundle? orelse std.panic("no bundle")]&);
+    } else if how == 1 {
+        pass.set_pipeline(pipeline);
+        pass.multi_draw_indirect(args, 0, 2);
+    } else {
+        pass.set_pipeline(pipeline);
+        pass.multi_draw_indirect_count(args, 0, count, 0, 2);
+    }
+    pass.end();
+    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = readback, .bytes_per_row = 256 }, .{ .width = SIZE, .height = SIZE });
+    device.queue.submit([encoder.finish()]&);
+    try readback.map(s, .read);
+    texels: [16 * 256]u8 = undefined;
+    readback.read(0, texels mut&[..]);
+    readback.unmap();
+    at := proc(texels: *[16 * 256]u8, x: usize, y: usize) -> u8 {
+        return texels[y * 256 + x * 4 + 1]*;
+    };
+    return .{ .top_left = at(texels&, 1, 1), .bottom_right = at(texels&, 14, 14), .top_right = at(texels&, 14, 1) };
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    wanted: [2]gpu.Feature = undefined;
+    n: usize = 0;
+    if adapter.has(.pipeline_statistics) {
+        wanted[n] = .pipeline_statistics;
+        n += 1;
+    }
+    if adapter.has(.multi_draw_indirect_count) {
+        wanted[n] = .multi_draw_indirect_count;
+        n += 1;
+    }
+    device := try adapter.device(s, .{ .label = "bundles"&, .features = wanted&[0..n] });
+    defer device.drop();
+
+    module := device.shader("bundles"&, SHADER&);
+    defer module.drop();
+    pipeline := device.render_pipeline(.{
+        .label = "corners"&,
+        .vertex = .{ .module = module, .entry = "corner"& },
+        .fragment = .{ .module = module, .entry = "green"&, .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& },
+    });
+    defer pipeline.drop();
+    // two draws: the corner at the top left, then the one at the bottom right
+    draws := [u32.from(3), 1, 0, 0, 3, 1, 3, 0];
+    args := device.buffer_with("draws"&, .{ .indirect = true }, std.mem.as_bytes(draws&));
+    defer args.drop();
+    one := [u32.from(1)];
+    count := device.buffer_with("count"&, .{ .indirect = true }, std.mem.as_bytes(one&));
+    defer count.drop();
+
+    // a bundle drawing the whole picture, played in a pass
+    recorder := device.bundle_encoder(.{ .label = "whole"&, .colors = [gpu.TextureFormat{ .rgba8unorm }]& });
+    recorder.set_pipeline(pipeline);
+    recorder.draw(3, 1, 6);
+    bundle := recorder.finish("whole"&);
+    defer bundle.drop();
+    whole := try picture(s, device, pipeline, 0, args, count, bundle);
+    if whole.top_left != 255 or whole.bottom_right != 255 or whole.top_right != 255 {
+        return fail("the bundle"&);
+    }
+    println("bundle: played");
+
+    both := try picture(s, device, pipeline, 1, args, count, null);
+    if both.top_left != 255 or both.bottom_right != 255 or both.top_right != 0 {
+        println(f"multi-draw: {both.top_left} {both.bottom_right} {both.top_right}");
+        return fail("multi_draw_indirect"&);
+    }
+    println("multi-draw: two draws");
+
+    if device.has(.multi_draw_indirect_count) {
+        first := try picture(s, device, pipeline, 2, args, count, null);
+        if first.top_left != 255 or first.bottom_right != 0 {
+            return fail("multi_draw_indirect_count"&);
+        }
+        println("multi-draw count: one of two, as the GPU read it");
+    } else {
+        println("multi-draw count: not here");
+    }
+
+    if device.has(.pipeline_statistics) {
+        set := device.query_set(.{ .kind = .pipeline_statistics, .count = 1, .statistics = [gpu.PipelineStatistic{ .compute_shader_invocations }]& });
+        defer set.drop();
+        compute := device.compute_pipeline(.{ .label = "count"&, .module = module, .entry = "count"& });
+        defer compute.drop();
+        data := device.buffer(.{ .size = 256 * 4, .usage = .{ .storage = true } });
+        defer data.drop();
+        group := device.bind_group(""&, compute.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+        defer group.drop();
+        resolved := device.buffer(.{ .size = 8, .usage = .{ .query_resolve = true, .copy_src = true } });
+        defer resolved.drop();
+        out := device.buffer(.{ .size = 8, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer out.drop();
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.set_pipeline(compute);
+        pass.set_bind_group(0, group);
+        pass.begin_statistics(set, 0);
+        pass.dispatch(4);
+        pass.end_statistics();
+        pass.end();
+        encoder.resolve_query_set(set, 0, 1, resolved, 0);
+        encoder.copy_buffer_to_buffer(resolved, 0, out, 0, 8);
+        device.queue.submit([encoder.finish()]&);
+        try out.map(s, .read);
+        got: [1]u64 = undefined;
+        out.read(0, std.mem.bytes_of(got mut&[..]));
+        out.unmap();
+        println(f"statistics: {got[0]} compute invocations");
+        if got[0] != 256 {
+            return fail("pipeline statistics"&);
+        }
+    } else {
+        println("statistics: not here");
+    }
+    println(f"bundles test passed, errors: {device.errors()}");
+    return .ok;
+};

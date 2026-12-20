@@ -41,6 +41,7 @@ builtin := import("builtin");
 web := builtin.target.arch == .wasm32 and builtin.target.os == .freestanding;
 impl := import("web.nox") if web else import("native.nox");
 layout := import("layout.nox");
+upload := import("upload.nox");
 
 export {
     Error,
@@ -66,6 +67,10 @@ export {
     ComputePass,
     RenderPass,
     QuerySet,
+    PipelineStatistic,
+    RenderBundleDescriptor,
+    RenderBundleEncoder,
+    RenderBundle,
     Surface,
     SurfaceError,
     Timer,
@@ -79,6 +84,9 @@ export {
     ShaderMessages,
     MessageKind,
     ShaderWatch,
+    Mipmaps,
+    Block,
+    mip_levels,
     AdapterInfo,
     AdapterKind,
     Report,
@@ -168,6 +176,9 @@ export {
     QueryType,
     AlphaMode,
     Feature,
+    FeatureLevel,
+    Component,
+    Swizzle,
     DebugCall,
     ShaderSource,
     WholeMessage,
@@ -184,6 +195,9 @@ LayoutDifference := layout.LayoutDifference;
 LayoutProblem := layout.LayoutProblem;
 WgslLayout := layout.WgslLayout;
 wgsl_type_layout := layout.wgsl_type_layout;
+Mipmaps := upload.Mipmaps;
+Block := upload.Block;
+mip_levels := upload.mip_levels;
 
 // ------------------------------------------------------------ errors
 
@@ -403,7 +417,7 @@ VertexFormat := union {
 VertexStepMode := union { vertex:, instance: };
 LoadOp := union { load:, clear: };
 StoreOp := union { store:, discard: };
-QueryType := union { occlusion:, timestamp: };
+QueryType := union { occlusion:, timestamp:, pipeline_statistics: };    // the last: desktop only
 AlphaMode := union { opaque:, premultiplied: };
 Feature := union {
     depth_clip_control:,
@@ -424,7 +438,24 @@ Feature := union {
     dual_source_blending:,
     subgroups:,
     primitive_index:,
+    // newer ones (2025-2026)
+    core_features_and_limits:,           // the device is a full WebGPU one, not a compatibility-mode one
+    texture_formats_tier1:,              // r16unorm and kin, more render/storage formats
+    texture_formats_tier2:,              // read-write storage on more formats (gives tier1)
+    texture_component_swizzle:,          // `TextureViewDescriptor.swizzle`
+    subgroup_size_control:,              // WGSL `@subgroup_size(n)` (pages only so far)
+    immediates:,                         // `var<immediate>`, `set_immediates` (see below)
+    // the desktop's own (wgpu-native), never in a page
+    pipeline_statistics:,                // QueryType.pipeline_statistics
+    multi_draw_indirect_count:,          // `RenderPass.multi_draw_indirect_count`
 };
+
+// What an adapter must be able to do: `.core` is all of WebGPU;
+// `.compatibility` also allows older GPUs (OpenGL ES 3.1, Direct3D 11
+// class) whose devices lack some of it, unless they have
+// `.core_features_and_limits`. wgpu-native gives the same adapters
+// either way.
+FeatureLevel := union { core:, compatibility: };
 // How a window shows its pictures (the desktop's; a page has its own).
 PresentMode := union { fifo:, fifo_relaxed:, immediate:, mailbox: };
 
@@ -464,6 +495,9 @@ TextureUsage := struct {
     texture_binding: bool = false,
     storage_binding: bool = false,
     render_attachment: bool = false,
+    // only drawn into within one render pass, never stored: tile GPUs keep
+    // it on chip (render_attachment only, store_op .discard)
+    transient_attachment: bool = false,
 };
 
 TextureUsage.bits := proc(self: Self) -> u64 {
@@ -523,10 +557,19 @@ Instance.drop := proc(self: Self) {
     impl.instance_drop(self.raw);
 };
 
+// Whether WGSL here has a language extension, by WGSL's name for it
+// ("pointer_composite_access", "immediate_address_space"): what a shader
+// may name in `requires ...;`. A page asks the browser; on the desktop it
+// is the list of what wgpu-native's naga takes, checked by tests/newer.nox.
+Instance.has_wgsl := proc(self: Self, name: *str) -> bool {
+    return impl.instance_has_wgsl(self.raw, name);
+};
+
 AdapterOptions := struct {
     power: ?PowerPreference = null,
     fallback: bool = false,              // the software adapter, if there is one
     surface: ?Surface = null,            // one that can draw to it (the desktop's choice)
+    feature_level: FeatureLevel = .core,
 };
 
 // The best adapter for `options`, or `.no_adapter`.
@@ -642,6 +685,9 @@ Limits := struct {
     max_compute_workgroup_size_y: u32 = 256,
     max_compute_workgroup_size_z: u32 = 64,
     max_compute_workgroups_per_dimension: u32 = 65535,
+    // bytes of `var<immediate>` data: 0 asks for none (a page's devices
+    // all have some; the desktop's need `.immediates`)
+    max_immediate_size: u32 = 0,
 };
 
 Limits.default := proc() -> Self {
@@ -779,6 +825,12 @@ BufferDescriptor := struct {
 
 Buffer := struct { raw: impl.Buffer };
 
+// A buffer made with `bytes` in it (its size rounded up to 4), without a
+// copy through the queue: `device.buffer_with("vertices"&, .{ .vertex = true }, std.mem.as_bytes(corners&))`.
+Device.buffer_with := proc(self: Self, label: *str, usage: BufferUsage, bytes: *[]u8) -> Buffer {
+    return upload.buffer_with(self, label, usage, bytes);
+};
+
 Device.buffer := proc(self: Self, d: BufferDescriptor) -> Buffer {
     return .{ .raw = impl.device_buffer(self.raw, d&) };
 };
@@ -896,6 +948,29 @@ Texture.format := proc(self: Self) -> TextureFormat {
     return impl.texture_format(self.raw);
 };
 
+// Its depth (a 3D texture) or its array layers.
+Texture.layers := proc(self: Self) -> u32 {
+    return impl.texture_size(self.raw).depth;
+};
+
+Texture.mip_levels := proc(self: Self) -> u32 {
+    return impl.texture_mip_levels(self.raw);
+};
+
+// A texture with its texels: every array layer (or depth slice) of mip
+// level 0, rows packed (each row as many bytes as its texels take: no
+// 256-byte padding), compressed formats in blocks. `copy_dst` is added
+// to the usage. With `mip_levels` above 1, `gpu.Mipmaps` draws the rest.
+Device.texture_with := proc(self: Self, d: TextureDescriptor, texels: *[]u8) -> Texture {
+    return upload.texture_with(self, d, texels);
+};
+
+// Bytes, rows and size of a format's texel blocks (1 x 1 texels except
+// compressed formats; `bytes` 0 for depth and stencil).
+TextureFormat.block := proc(self: Self) -> Block {
+    return upload.block_of(self);
+};
+
 TextureViewDescriptor := struct {
     label: *str = ""&,
     format: ?TextureFormat = null,       // null: the texture's
@@ -905,6 +980,49 @@ TextureViewDescriptor := struct {
     mip_count: ?u32 = null,              // null: the rest
     base_layer: u32 = 0,
     layer_count: ?u32 = null,
+    swizzle: ?Swizzle = null,            // needs `.texture_component_swizzle`
+};
+
+// Where each channel a shader reads from a view comes from: a channel of
+// the texture, or 0 or 1. `Swizzle.of("rrr1")` shows a one-channel
+// texture as grey, as WebGPU spells it.
+Component := union { zero:, one:, r:, g:, b:, a: };
+Swizzle := struct {
+    r: Component = .r,
+    g: Component = .g,
+    b: Component = .b,
+    a: Component = .a,
+};
+
+// Four of r g b a 0 1, as in WebGPU's `swizzle: "rrr1"`; null for anything else.
+Swizzle.of := proc(text: *str) -> ?Self {
+    if text.len != 4 {
+        return null;
+    }
+    parts: [4]Component = undefined;
+    for part: in parts mut&[..], i: usize in 0.. {
+        switch text[i]* {
+            '0' do { part* = .zero }
+            '1' do { part* = .one }
+            'r' do { part* = .r }
+            'g' do { part* = .g }
+            'b' do { part* = .b }
+            'a' do { part* = .a }
+            else { return null }
+        }
+    }
+    return .{ .r = parts[0], .g = parts[1], .b = parts[2], .a = parts[3] };
+};
+
+// As WebGPU writes it ("rrr1").
+Swizzle.text := proc(self: Self) -> [4]u8 {
+    LETTERS := "01rgba";
+    return .{
+        LETTERS[Component.tag_of(self.r)],
+        LETTERS[Component.tag_of(self.g)],
+        LETTERS[Component.tag_of(self.b)],
+        LETTERS[Component.tag_of(self.a)],
+    };
 };
 
 TextureView := struct { raw: impl.TextureView };
@@ -1432,8 +1550,10 @@ BindGroupLayout.drop := proc(self: Self) {
 
 PipelineLayout := struct { raw: impl.PipelineLayout };
 
-Device.pipeline_layout := proc(self: Self, label: *str, groups: *[]BindGroupLayout) -> PipelineLayout {
-    return .{ .raw = impl.device_pipeline_layout(self.raw, label, groups) };
+// `immediate_size`: the bytes of `var<immediate>` data its shaders use
+// (a multiple of 4; a pipeline made with `layout = null` counts its own).
+Device.pipeline_layout := proc(self: Self, label: *str, groups: *[]BindGroupLayout, immediate_size: u32 = 0) -> PipelineLayout {
+    return .{ .raw = impl.device_pipeline_layout(self.raw, label, groups, immediate_size) };
 };
 
 PipelineLayout.drop := proc(self: Self) {
@@ -1694,6 +1814,19 @@ QuerySetDescriptor := struct {
     label: *str = ""&,
     kind: QueryType,
     count: u32,
+    // for `.pipeline_statistics`: what each query counts, a u64 each in
+    // this order when resolved
+    statistics: *[]PipelineStatistic = std.mem.empty(PipelineStatistic),
+};
+
+// What a pipeline statistics query counts, between `begin_statistics` and
+// `end_statistics` of a pass (needs `.pipeline_statistics`).
+PipelineStatistic := union {
+    vertex_shader_invocations:,
+    clipper_invocations:,                // primitives that reached clipping
+    clipper_primitives_out:,             // and that came out of it
+    fragment_shader_invocations:,
+    compute_shader_invocations:,
 };
 
 QuerySet := struct { raw: impl.QuerySet };
@@ -1818,6 +1951,24 @@ ComputePass.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dyn
     impl.compute_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
 };
 
+// Sets the pipeline's `var<immediate>` data from `offset` on (both
+// multiples of 4): the fastest way to give a shader a few numbers that
+// change at every dispatch or draw. Needs `.immediates` on the desktop;
+// in a page, WGSL's `requires immediate_address_space;`.
+ComputePass.set_immediates := proc(self: Self, offset: u32, bytes: *[]u8) {
+    impl.compute_set_immediates(self.raw, offset, bytes);
+};
+
+// Counts what the pass runs from here to `end_statistics` into query
+// `index` of a `.pipeline_statistics` set (the desktop only).
+ComputePass.begin_statistics := proc(self: Self, set: QuerySet, index: u32) {
+    impl.compute_statistics_begin(self.raw, set.raw, index);
+};
+
+ComputePass.end_statistics := proc(self: Self) {
+    impl.compute_statistics_end(self.raw);
+};
+
 ComputePass.dispatch := proc(self: Self, x: u32, y: u32 = 1, z: u32 = 1) {
     impl.compute_dispatch(self.raw, x, y, z);
 };
@@ -1888,6 +2039,11 @@ RenderPass.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dyna
     impl.render_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
 };
 
+// As `ComputePass.set_immediates`.
+RenderPass.set_immediates := proc(self: Self, offset: u32, bytes: *[]u8) {
+    impl.render_set_immediates(self.raw, offset, bytes);
+};
+
 RenderPass.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
     impl.render_set_vertex_buffer(self.raw, slot, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
 };
@@ -1926,6 +2082,36 @@ RenderPass.draw_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
 
 RenderPass.draw_indexed_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
     impl.render_draw_indirect(self.raw, buffer.raw, offset, true);
+};
+
+// `count` draws whose arguments follow each other in `buffer` from
+// `offset` (16 bytes each, 20 indexed). wgpu-native does them in one
+// call; a page draws them one by one.
+RenderPass.multi_draw_indirect := proc(self: Self, buffer: Buffer, offset: u64, count: u32, indexed: bool = false) {
+    impl.render_multi_draw_indirect(self.raw, buffer.raw, offset, count, indexed);
+};
+
+// As `multi_draw_indirect`, the count read by the GPU from a u32 in
+// `count_buffer` (at most `max_count`): draws a compute pass decided on.
+// Needs `.multi_draw_indirect_count` (the desktop only).
+RenderPass.multi_draw_indirect_count := proc(self: Self, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32, indexed: bool = false) {
+    impl.render_multi_draw_indirect_count(self.raw, buffer.raw, offset, count_buffer.raw, count_offset, max_count, indexed);
+};
+
+// As `ComputePass.begin_statistics`.
+RenderPass.begin_statistics := proc(self: Self, set: QuerySet, index: u32) {
+    impl.render_statistics_begin(self.raw, set.raw, index);
+};
+
+RenderPass.end_statistics := proc(self: Self) {
+    impl.render_statistics_end(self.raw);
+};
+
+// Plays recorded bundles (see `RenderBundleEncoder`). Afterwards the
+// pass's pipeline, bind groups and buffers are unset: set them again
+// before drawing more.
+RenderPass.execute_bundles := proc(self: Self, bundles: *[]RenderBundle) {
+    impl.render_execute_bundles(self.raw, bundles);
 };
 
 RenderPass.begin_occlusion_query := proc(self: Self, index: u32) {
@@ -2216,4 +2402,63 @@ Timer.reset := proc(this: *mut Self) {
         this*.sums[k] = 0.0;
         this*.samples[k] = 0;
     }
+};
+
+// ------------------------------------------------------------ render bundles
+
+// Draws recorded once and played in many passes: the CPU work of setting
+// pipelines, bind groups and buffers is done when recording, so a scene
+// that doesn't change costs little to draw each frame. The formats are
+// those of the passes it will be played in.
+RenderBundleDescriptor := struct {
+    label: *str = ""&,
+    colors: *[]TextureFormat,
+    depth_stencil: ?TextureFormat = null,
+    samples: u32 = 1,
+    depth_read_only: bool = false,
+    stencil_read_only: bool = false,
+};
+
+RenderBundleEncoder := struct { raw: impl.RenderBundleEncoder };
+RenderBundle := struct { raw: impl.RenderBundle };
+
+Device.bundle_encoder := proc(self: Self, d: RenderBundleDescriptor) -> RenderBundleEncoder {
+    return .{ .raw = impl.device_bundle_encoder(self.raw, d&) };
+};
+
+RenderBundleEncoder.set_pipeline := proc(self: Self, pipeline: RenderPipeline) {
+    impl.bundle_set_pipeline(self.raw, pipeline.raw);
+};
+
+RenderBundleEncoder.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dynamic_offsets: *[]u32 = std.mem.empty(u32)) {
+    impl.bundle_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
+};
+
+RenderBundleEncoder.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
+    impl.bundle_set_vertex_buffer(self.raw, slot, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
+};
+
+RenderBundleEncoder.set_index_buffer := proc(self: Self, buffer: Buffer, format: IndexFormat, offset: u64 = 0, size: ?u64 = null) {
+    impl.bundle_set_index_buffer(self.raw, buffer.raw, format, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
+};
+
+RenderBundleEncoder.draw := proc(self: Self, vertices: u32, instances: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0) {
+    impl.bundle_draw(self.raw, vertices, instances, first_vertex, first_instance);
+};
+
+RenderBundleEncoder.draw_indexed := proc(self: Self, indices: u32, instances: u32 = 1, first_index: u32 = 0, base_vertex: i32 = 0, first_instance: u32 = 0) {
+    impl.bundle_draw_indexed(self.raw, indices, instances, first_index, base_vertex, first_instance);
+};
+
+RenderBundleEncoder.draw_indirect := proc(self: Self, buffer: Buffer, offset: u64, indexed: bool = false) {
+    impl.bundle_draw_indirect(self.raw, buffer.raw, offset, indexed);
+};
+
+// The bundle; the encoder is used up.
+RenderBundleEncoder.finish := proc(self: Self, label: *str = ""&) -> RenderBundle {
+    return .{ .raw = impl.bundle_finish(self.raw, label) };
+};
+
+RenderBundle.drop := proc(self: Self) {
+    impl.bundle_drop(self.raw);
 };

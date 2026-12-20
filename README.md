@@ -286,6 +286,96 @@ field or an array of structs is checked against its member's struct; a
 runtime-sized array at the end needs no field. `gpu.layout_difference`
 is the same check as a value, for a shader read at run time.
 
+### Newer WebGPU
+
+What WebGPU gained in 2025 and 2026, where the engine has it:
+
+```nox
+adapter := try instance.adapter(s, .{ .feature_level = .compatibility });   // older GPUs too
+if instance.has_wgsl("pointer_composite_access"&) { ... }                   // WGSL's `requires` names
+
+// immediates: a few bytes a shader reads as `var<immediate> push: Push;`,
+// set per dispatch or draw, without a buffer
+limits := gpu.Limits.default();
+limits.max_immediate_size = adapter.limits().max_immediate_size;
+device := try adapter.device(s, .{ .features = [gpu.Feature.immediates]&, .limits = limits });
+layout := device.pipeline_layout("push"&, groups&, 8);                     // 8 bytes of immediates
+pass.set_immediates(0, std.mem.as_bytes(numbers&));
+
+// a one-channel texture seen as grey (`.texture_component_swizzle`)
+view := texture.view(.{ .swizzle = gpu.Swizzle.of("rrr1"&) });
+
+// a depth buffer that never leaves the pass (kept on chip on tile GPUs)
+depth := device.texture(.{ ..., .usage = .{ .render_attachment = true, .transient_attachment = true } });
+```
+
+New features: `.core_features_and_limits`, `.texture_formats_tier1`,
+`.texture_formats_tier2`, `.texture_component_swizzle`,
+`.subgroup_size_control`, `.immediates`. On the desktop (wgpu-native
+v29) immediates need the feature and a `max_immediate_size`; a page has
+them wherever WGSL has `immediate_address_space`, and the same shader
+works in both without `requires`. wgpu-native has no swizzles, no
+subgroup size control, and makes transient textures ordinary ones;
+`has_wgsl` there answers from the list naga takes.
+
+### Uploads
+
+```nox
+corners := device.buffer_with("corners"&, .{ .vertex = true }, std.mem.as_bytes(CORNERS&));
+
+// a picture from media.image (rows packed; any format but depth/stencil)
+picture := device.texture_with(.{
+    .size = .{ .width = image.width, .height = image.height },
+    .format = .rgba8unorm_srgb,
+    .mip_levels = gpu.mip_levels(image.width, image.height),
+    .usage = .{ .texture_binding = true, .render_attachment = true },
+}, std.mem.bytes_of(image.pixels));
+
+mipmaps := gpu.Mipmaps.new(device);     // keeps a pipeline per format
+defer mipmaps mut&.drop();
+mipmaps mut&.make(picture);             // or .record(encoder, picture)
+```
+
+`texture_with` writes every layer of level 0 and adds `copy_dst`;
+`TextureFormat.block()` gives the bytes per texel (per block when
+compressed). gpu has no staging ring of its own: `queue.write` and
+`queue.write_texture` already copy through wgpu's and the browser's.
+
+### Render bundles, multi-draw, pipeline statistics
+
+```nox
+// recorded once, played each frame
+recorder := device.bundle_encoder(.{ .colors = [gpu.TextureFormat{ .bgra8unorm }]&, .depth_stencil = .depth24plus });
+recorder.set_pipeline(terrain);
+recorder.set_bind_group(0, world);
+recorder.set_vertex_buffer(0, chunks);
+recorder.draw(vertices);
+scene := recorder.finish("scene"&);
+pass.execute_bundles([scene]&);
+
+pass.multi_draw_indirect(args, 0, 64);                        // 64 draws, 16 bytes each
+pass.multi_draw_indirect_count(args, 0, counts, 0, 64);       // as many as a compute pass wrote
+
+// how many invocations a pass ran (the desktop: `.pipeline_statistics`)
+set := device.query_set(.{ .kind = .pipeline_statistics, .count = 1,
+    .statistics = [gpu.PipelineStatistic{ .fragment_shader_invocations }]& });
+pass.begin_statistics(set, 0); ... pass.end_statistics();
+encoder.resolve_query_set(set, 0, 1, resolved, 0);           // a u64 per statistic
+```
+
+A page draws `multi_draw_indirect`'s draws one by one; the count buffer
+and statistics are wgpu-native's alone (`Device.has` says).
+
+### Checking WGSL before running
+
+```sh
+nox run tools/wgsl_check.nox -- shaders/common.wgsl+shaders/lighting.wgsl shaders/gen.wgsl
+```
+
+Each argument is a module (`+` joins files, as `shader_parts`). Errors
+name their file and line; the exit code is 1 when there are any, so a
+build script or CI can stop on them.
+
 ### GPU timers
 
 ```nox
@@ -372,6 +462,9 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
+| `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a transient depth attachment (each where the engine has it) |
+| `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
+| `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
@@ -396,11 +489,14 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   commands one function each.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
 - `build.nox`: wgpu-native, a release for each desktop system.
+- `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
+- `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
 
 ## Not yet
 
-- Render bundles, external (video) textures. A cache of compiled
-  pipelines kept between runs (wgpu-native's C API has none yet; for now
-  the driver's own cache keeps them).
+- External (video) textures and pictures copied straight from a page's
+  images.
+- A cache of compiled pipelines kept between runs (wgpu-native's C API
+  has none yet; for now the driver's own cache keeps them).
 - GPU code written in Nox instead of WGSL.
