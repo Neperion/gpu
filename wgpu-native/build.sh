@@ -22,6 +22,8 @@ if [ ! -d "$work/wgpu-native" ]; then
     (cd "$work/wgpu-native" && git apply "$here/wgpu-native.patch")
 fi
 cd "$work/wgpu-native"
+# its rust-toolchain.toml pins a Rust: the target goes on that one
+rustup target add "$target" >/dev/null 2>&1 || true
 cargo fetch -q
 registry=$(cargo metadata --format-version 1 | sed 's/,/\n/g' | sed -n "s|.*\"manifest_path\":\"\(.*\)/wgpu-hal-$crates/Cargo.toml\".*|\1|p" | head -1)
 for crate in wgpu-hal wgpu-core; do
