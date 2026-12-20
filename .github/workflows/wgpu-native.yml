@@ -1,11 +1,12 @@
 # gpu's wgpu-native: the v29.0.0.0 release with wgpu-native/*.patch,
 # built for every desktop target and published as a release of this
-# repository. Push a tag `wgpu-native-v29.0.0.0-N` (or run it by hand with
-# that tag name) and build.nox can name the release's zips.
+# repository. Push a branch `release/wgpu-native-v29.0.0.0-N` (or run it by
+# hand with that tag name): the release is tagged `wgpu-native-v29.0.0.0-N`
+# at that commit, and build.nox can name its zips.
 name: wgpu-native
 on:
   push:
-    tags: ["wgpu-native-*"]
+    branches: ["release/wgpu-native-*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -55,8 +56,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          TAG=${TAG#release/}
           cd zips
           sha256sum *.zip > SHA256SUMS
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" \
             --notes "wgpu-native v29.0.0.0 with gpu's patches (wgpu-native/ in this repository): pipeline caches on Vulkan and Direct3D 12." \
             *.zip SHA256SUMS
