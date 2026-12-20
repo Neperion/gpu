@@ -451,6 +451,7 @@ Feature := union {
     texture_component_swizzle:,          // `TextureViewDescriptor.swizzle`
     subgroup_size_control:,              // WGSL `@subgroup_size(n)` (pages only so far)
     immediates:,                         // `var<immediate>`, `set_immediates` (see below)
+    texture_compression_unaligned:,      // compressed textures of any size, not only whole blocks (pages only so far)
     // the desktop's own (wgpu-native), never in a page
     pipeline_statistics:,                // QueryType.pipeline_statistics
     multi_draw_indirect_count:,          // `RenderPass.multi_draw_indirect_count`

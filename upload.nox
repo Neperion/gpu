@@ -55,7 +55,10 @@ texture_with := proc(device: gpu.Device, d: gpu.TextureDescriptor, texels: *[]u8
     desc := d;
     desc.usage.copy_dst = true;
     texture := device.texture(desc);
-    device.queue.write_texture(.{ .texture = texture }, texels, .{ .bytes_per_row = across * block.bytes, .rows_per_image = down }, d.size);
+    // (whole blocks: a compressed texture of a size that isn't, made with
+    // `.texture_compression_unaligned`, is written up to its blocks' edge)
+    whole := gpu.Extent3D{ .width = across * block.width, .height = down * block.height, .depth = layers };
+    device.queue.write_texture(.{ .texture = texture }, texels, .{ .bytes_per_row = across * block.bytes, .rows_per_image = down }, whole);
     return texture;
 };
 
