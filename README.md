@@ -161,6 +161,17 @@ wgpu's own choice: Vulkan, Metal or Direct3D 12, then OpenGL).
 On Direct3D 12 shaders are compiled by DXC when dxcompiler.dll is beside the
 program or on the PATH, and otherwise by the older, much slower FXC.
 
+**Direct3D 12 compiles every shader again at every start.** gpu keeps no
+pipeline cache: wgpu-native's C API has none, and wgpu's own cache works
+on Vulkan only (on Direct3D 12 it holds nothing). On Vulkan the driver
+keeps its own cache, so only the first start after a shader or driver
+change pays. On Direct3D 12 there is no such cache, and every start pays
+the full time. For Roamstead's 21 pipelines on an RTX 4070 SUPER, a warm
+start takes about 0.1 s on Vulkan and 14 s on Direct3D 12 one after
+another (making them at once helps). So prefer Vulkan, the default on
+Windows, and keep Direct3D 12 as a fallback for machines without a working
+Vulkan driver.
+
 ### Windows
 
 `instance.surface(window)` takes a `std.WindowHandle` (xcb, Xlib, Wayland,
