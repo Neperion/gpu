@@ -1,0 +1,141 @@
+// Pipelines made in the background: eight compute pipelines started at
+// once and awaited, each then run in turn; one polled until it comes; one
+// abandoned; a render pipeline; one that fails; and, with `--backend
+// NAME`, the backend asked for (vulkan, dx12, metal, gl).
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+builtin := import("builtin");
+SHADER := builtin.read_file("compute.wgsl");
+RENDER := builtin.read_file("render.wgsl");
+
+backend_named := proc(name: *str) -> ?gpu.Backend {
+    for v: in gpu.Backend.variants {
+        if name.eq(v.name&) {
+            out: gpu.Backend;
+            v.set(out mut&, ());
+            return out;
+        }
+    }
+    return null;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    args := std.process.args();
+    for a: in args, i: usize in 0.. {
+        if a*.eq("--backend"&) and i + 1 < args.len {
+            options.backend = backend_named((*str).from(args[i + 1]*));
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
+    device := try adapter.device(s, .{ .label = "test"& });
+    defer device.drop();
+
+    n: usize = 256;
+    values: [256]u32 = undefined;
+    for v: in values mut&[..], i: u32 in 0.. {
+        v* = i;
+    }
+    data := device.buffer(.{ .label = "data"&, .size = n * 4, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+    defer data.drop();
+    out := device.buffer(.{ .label = "out"&, .size = n * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer out.drop();
+    device.queue.write(data, 0, values[..]&);
+
+    module := device.shader("double"&, SHADER&);
+    defer module.drop();
+
+    // eight at once
+    COUNT := 8;
+    coming: [COUNT]gpu.PendingCompute = undefined;
+    for c: in coming mut&[..] {
+        c* = device.compute_pipeline_start(.{ .label = "double"&, .module = module });
+    }
+    pipelines: [COUNT]gpu.ComputePipeline = undefined;
+    for c: in coming&[..], p: in pipelines mut&[..] {
+        p* = try c*.await(s);
+    }
+    encoder := device.encoder();
+    for p: in pipelines&[..] {
+        group := device.bind_group(""&, p*.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+        pass := encoder.compute_pass();
+        pass.set_pipeline(p*);
+        pass.set_bind_group(0, group);
+        pass.dispatch(u32.from((n + 63) / 64));
+        pass.end();
+        group.drop();
+    }
+    encoder.copy_buffer_to_buffer(data, 0, out, 0, n * 4);
+    device.queue.submit([encoder.finish()]&);
+    try out.map(s, .read);
+    got: [256]u32 = undefined;
+    out.read(0, std.mem.bytes_of(got mut&[..]));
+    out.unmap();
+    for g: in got&[..], i: u32 in 0.. {
+        want := (i + 1) * 256 - 1;           // x -> 2x + 1, eight times
+        if g* != want {
+            println(f"wrong at {i}: {g*}, not {want}");
+            return .map_failed;
+        }
+    }
+    for p: in pipelines&[..] {
+        p*.drop();
+    }
+    println(f"{COUNT} pipelines made at once, each ran");
+
+    // polled until it comes (a frame's way), and one abandoned
+    abandoned := device.compute_pipeline_start(.{ .label = "abandoned"&, .module = module });
+    abandoned.abandon();
+    polled := device.compute_pipeline_start(.{ .label = "polled"&, .module = module });
+    polls: usize = 0;
+    while true {
+        if polled.poll()? => r: {
+            p := try r;
+            p.drop();
+            break;
+        }
+        polls += 1;
+        _ = std.time.sleep(s, 1_000_000);         // (a frame's sleep: 1 ms)
+    }
+    println(f"one polled (it came after {polls} polls), one abandoned");
+
+    // a render pipeline
+    shapes := device.shader("render"&, RENDER&);
+    defer shapes.drop();
+    red := try device.render_pipeline_start(.{
+        .label = "red"&,
+        .vertex = .{ .module = shapes, .entry = "triangle"& },
+        .depth_stencil = gpu.DepthStencilState{ .format = .depth24plus, .depth_write = true, .depth_compare = .less },
+        .fragment = .{ .module = shapes, .entry = "red"&, .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& },
+    }).await(s);
+    red.drop();
+    println(f"a render pipeline made in the background, errors: {device.errors()}");
+
+    // a pipeline that can't be made: a page says so; on the desktop it
+    // comes, and its error is logged and counted
+    switch device.compute_pipeline_start(.{ .label = "no such entry"&, .module = module, .entry = "nope"& }).await(s) {
+        .ok => p: do {
+            p.drop();
+            if device.errors() == 0 {
+                println("a pipeline without its entry point came without an error");
+                return .map_failed;
+            }
+            println(f"a pipeline without its entry point came, errors: {device.errors()} (expected)");
+        }
+        .err => e: do {
+            if e != .pipeline_failed {
+                return e;
+            }
+            println(f"a pipeline without its entry point: {e.describe()} (expected)");
+        }
+    }
+    return .ok;
+};

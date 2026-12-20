@@ -49,6 +49,8 @@ export {
     Queue,
     Buffer,
     Pending,
+    PendingCompute,
+    PendingRender,
     Texture,
     TextureView,
     Sampler,
@@ -67,6 +69,8 @@ export {
     SurfaceError,
     Timer,
     // descriptors and the values in them
+    InstanceOptions,
+    Backend,
     AdapterOptions,
     DeviceOptions,
     Limits,
@@ -161,6 +165,7 @@ Error := union {
     map_failed:,
     lost:,               // the device was lost
     canceled:,           // the task waiting was canceled
+    pipeline_failed:,    // a pipeline made in the background couldn't be made (its shader's errors are logged)
 };
 
 // What the error means, in a few words: `e.describe()`.
@@ -173,12 +178,16 @@ Error.describe := proc(self: Self) -> *str {
         .map_failed do { return "a GPU buffer couldn't be mapped"& }
         .lost do { return "the GPU device was lost"& }
         .canceled do { return "canceled"& }
+        .pipeline_failed do { return "a GPU pipeline couldn't be made"& }
     }
 };
 
 // ------------------------------------------------------------ enums (WebGPU's, in its order)
 
 PowerPreference := union { low_power:, high_performance: };
+// The system's GPU API underneath: on the desktop, wgpu-native's; in a
+// page, always `.webgpu`.
+Backend := union { vulkan:, metal:, dx12:, gl:, webgpu: };
 TextureDimension := union { d1:, d2:, d3: };
 TextureViewDimension := union { d1:, d2:, d2_array:, cube:, cube_array:, d3: };
 TextureAspect := union { all:, stencil_only:, depth_only: };
@@ -458,9 +467,17 @@ MapMode := union { read:, write: };
 
 Instance := struct { raw: impl.Instance };
 
+InstanceOptions := struct {
+    // Only this backend (the desktop's): null for wgpu's own choice, the
+    // first that works of Vulkan, Metal and Direct3D 12 (then OpenGL).
+    // `.dx12` makes shaders with DXC when dxcompiler.dll is beside the
+    // program or on the PATH, else with the older, slower FXC.
+    backend: ?Backend = null,
+};
+
 // Where adapters and windows' surfaces come from.
-Instance.new := proc() -> Self {
-    return .{ .raw = impl.instance_new() };
+Instance.new := proc(options: InstanceOptions = .{ }) -> Self {
+    return .{ .raw = impl.instance_new(options&) };
 };
 
 Instance.drop := proc(self: Self) {
@@ -494,6 +511,11 @@ Adapter := struct { raw: impl.Adapter };
 
 Adapter.drop := proc(self: Self) {
     impl.adapter_drop(self.raw);
+};
+
+// Which backend the adapter runs on (`.webgpu` in a page).
+Adapter.backend := proc(self: Self) -> Backend {
+    return impl.adapter_backend(self.raw);
 };
 
 // The adapter's name ("NVIDIA GeForce RTX 4070", "llvmpipe"), in `buffer`.
@@ -1001,6 +1023,81 @@ RenderPipeline.drop := proc(self: Self) {
 
 RenderPipeline.bind_group_layout := proc(self: Self, index: u32) -> BindGroupLayout {
     return .{ .raw = impl.render_pipeline_layout(self.raw, index) };
+};
+
+// ------------------------------------------------------------ pipelines made in the background
+
+// `compute_pipeline` without waiting (WebGPU's `createComputePipelineAsync`):
+// the shader is translated and compiled while the program goes on, so
+// several pipelines are made at once (on the desktop each on a thread of
+// its own) and a loading screen keeps drawing. What `d` points to (its
+// label, entry and constants) must live until the pipeline has come.
+//
+//   a_coming := device.compute_pipeline_start(.{ .module = m, .entry = "a"& });
+//   b_coming := device.compute_pipeline_start(.{ .module = m, .entry = "b"& });
+//   a := try a_coming.await(s);         // both are being made meanwhile
+//   b := try b_coming.await(s);
+Device.compute_pipeline_start := proc(self: Self, d: ComputePipelineDescriptor) -> PendingCompute {
+    return .{ .slot = impl.device_compute_pipeline_start(self.raw, d) };
+};
+
+// `render_pipeline` without waiting, as `compute_pipeline_start`.
+Device.render_pipeline_start := proc(self: Self, d: RenderPipelineDescriptor) -> PendingRender {
+    return .{ .slot = impl.device_render_pipeline_start(self.raw, d) };
+};
+
+// A pipeline on its way: `is_done()`, `await(s)`, `poll()` and `abandon()`
+// as for `Pending`. `.pipeline_failed` where it couldn't be made (a page
+// says so; on the desktop a pipeline whose shader has errors still comes,
+// and its errors are logged and counted, as for `compute_pipeline`).
+// An abandoned pipeline is dropped when it comes.
+PendingCompute := struct { slot: u32 };
+
+PendingCompute.is_done := proc(self: Self) -> bool {
+    return impl.map_ready(self.slot);
+};
+
+PendingCompute.await := proc(self: Self, s: std.Stream) -> Result(Error, ComputePipeline) {
+    switch impl.finish_pipeline(s, self.slot) {
+        .ok => raw: do { return ComputePipeline{ .raw = impl.compute_pipeline_of(raw) } }
+        .err => e: do { return e }
+    }
+};
+
+// The pipeline if it has come, else null (ask again later).
+PendingCompute.poll := proc(self: Self) -> ?Result(Error, ComputePipeline) {
+    if !impl.map_ready(self.slot) {
+        return null;
+    }
+    return self.await(std.Stream.blocking());       // (its answer has come: no wait)
+};
+
+PendingCompute.abandon := proc(self: Self) {
+    impl.abandon(self.slot);
+};
+
+PendingRender := struct { slot: u32 };
+
+PendingRender.is_done := proc(self: Self) -> bool {
+    return impl.map_ready(self.slot);
+};
+
+PendingRender.await := proc(self: Self, s: std.Stream) -> Result(Error, RenderPipeline) {
+    switch impl.finish_pipeline(s, self.slot) {
+        .ok => raw: do { return RenderPipeline{ .raw = impl.render_pipeline_of(raw) } }
+        .err => e: do { return e }
+    }
+};
+
+PendingRender.poll := proc(self: Self) -> ?Result(Error, RenderPipeline) {
+    if !impl.map_ready(self.slot) {
+        return null;
+    }
+    return self.await(std.Stream.blocking());
+};
+
+PendingRender.abandon := proc(self: Self) {
+    impl.abandon(self.slot);
 };
 
 // ------------------------------------------------------------ queries

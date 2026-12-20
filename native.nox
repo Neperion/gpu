@@ -38,6 +38,12 @@ export {
     QuerySet,
     Surface,
     instance_new,
+    adapter_backend,
+    device_compute_pipeline_start,
+    device_render_pipeline_start,
+    finish_pipeline,
+    compute_pipeline_of,
+    render_pipeline_of,
     instance_drop,
     instance_adapter,
     instance_surface,
@@ -184,7 +190,10 @@ Wait := struct {
     word: Word = .{ .raw = 0 },
     taken: Word = .{ .raw = 0 },
     value: usize = 0,
+    kind: Kind = .plain,             // what `value` is, to drop it if nobody takes it
 };
+
+Kind := union { plain:, compute:, render: };
 
 DONE: u32 = 1;
 FAILED: u32 = 2;
@@ -205,8 +214,16 @@ take_wait := proc() -> u32 {
             free = t*.taken mut&.cmpxchg(ABANDONED, 1, .acquire, .relaxed) == null;
         }
         if free {
+            if t*.value != 0 {                   // (a pipeline that came after it was abandoned)
+                switch t*.kind {
+                    .plain do { }
+                    .compute do { w.wgpuComputePipelineRelease(ComputePipeline.from(t*.value)) }
+                    .render do { w.wgpuRenderPipelineRelease(RenderPipeline.from(t*.value)) }
+                }
+            }
             t*.word mut&.store(0, .release);
             t*.value = 0;
+            t*.kind = .plain;
             return u32.from(i);
         }
     }
@@ -276,6 +293,7 @@ finish := proc(s: Stream, slot: u32) -> Result(gpu.Error, usize) {
     }
     ok := t*.word&.load(.acquire) == DONE;
     value := t*.value;
+    t*.value = 0;
     t*.taken mut&.store(0, .release);
     if !ok {
         return .map_failed;
@@ -304,8 +322,25 @@ finish_map := proc(s: Stream, slot: u32) -> Result(gpu.Error) {
 
 // ------------------------------------------------------------ instance, adapter, device
 
-instance_new := proc() -> Instance {
-    inst := w.wgpuCreateInstance(null);
+BACKENDS: [5]w.WGPUInstanceBackend = [
+    w.WGPUInstanceBackend_Vulkan,
+    w.WGPUInstanceBackend_Metal,
+    w.WGPUInstanceBackend_DX12,
+    w.WGPUInstanceBackend_GL,
+    w.WGPUInstanceBackend_BrowserWebGPU,
+];
+
+instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
+    extras := std.mem.zeroes(w.WGPUInstanceExtras);
+    extras.chain.sType = w.WGPUSType_InstanceExtras;
+    if options*.backend? => b: {
+        extras.backends = BACKENDS[gpu.Backend.tag_of(b)];
+    }
+    // (Direct3D 12's shader compiler: wgpu's choice, DXC if dxcompiler.dll
+    // is beside the program or on the PATH, else FXC)
+    desc := std.mem.zeroes(w.WGPUInstanceDescriptor);
+    desc.nextInChain = extras.chain mut&;
+    inst := w.wgpuCreateInstance(desc&);
     for i: in instances mut&[..] {
         if i* == null {
             i* = inst;
@@ -382,6 +417,19 @@ instance_surface := proc(inst: Instance, h: std.WindowHandle) -> ?Surface {
 
 adapter_drop := proc(a: Adapter) {
     w.wgpuAdapterRelease(a);
+};
+
+adapter_backend := proc(a: Adapter) -> gpu.Backend {
+    info := std.mem.zeroes(w.WGPUAdapterInfo);
+    _ = w.wgpuAdapterGetInfo(a, info mut&);
+    defer w.wgpuAdapterInfoFreeMembers(info);
+    switch info.backendType {
+        w.WGPUBackendType_Vulkan do { return .vulkan }
+        w.WGPUBackendType_Metal do { return .metal }
+        w.WGPUBackendType_D3D12 do { return .dx12 }
+        w.WGPUBackendType_WebGPU do { return .webgpu }
+        else { return .gl }
+    }
 };
 
 adapter_name := proc(a: Adapter, buffer: *mut []u8) -> *str {
@@ -834,6 +882,66 @@ device_compute_pipeline := proc(d: Device, desc: *gpu.ComputePipelineDescriptor)
 
 compute_pipeline_drop := proc(p: ComputePipeline) {
     w.wgpuComputePipelineRelease(p);
+};
+
+// A pipeline made in the background: on a thread of its own, which
+// answers the wait in `slot` (wgpu-native has no `CreateComputePipelineAsync`).
+// Where there are no threads, or none can be started, it is made here.
+make_compute := proc(d: Device, desc: gpu.ComputePipelineDescriptor, slot: u32) {
+    p := device_compute_pipeline(d, desc&);
+    answer(user_of(slot), p != null, usize.from(p));
+};
+
+make_render := proc(d: Device, desc: gpu.RenderPipelineDescriptor, slot: u32) {
+    p := device_render_pipeline(d, desc&);
+    answer(user_of(slot), p != null, usize.from(p));
+};
+
+device_compute_pipeline_start := proc(d: Device, desc: gpu.ComputePipelineDescriptor) -> u32 {
+    slot := take_wait();
+    waits[slot].kind = .compute;
+    if std.thread.has_threads {
+        switch std.thread.Thread.spawn(std.heap.allocator, make_compute, (d, desc, slot)) {
+            .ok => t: do {
+                t.detach();
+                return slot;
+            }
+            .err do { }                  // (no thread to be had: made here)
+        }
+    }
+    make_compute(d, desc, slot);
+    return slot;
+};
+
+device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescriptor) -> u32 {
+    slot := take_wait();
+    waits[slot].kind = .render;
+    if std.thread.has_threads {
+        switch std.thread.Thread.spawn(std.heap.allocator, make_render, (d, desc, slot)) {
+            .ok => t: do {
+                t.detach();
+                return slot;
+            }
+            .err do { }                  // (no thread to be had: made here)
+        }
+    }
+    make_render(d, desc, slot);
+    return slot;
+};
+
+finish_pipeline := proc(s: Stream, slot: u32) -> Result(gpu.Error, usize) {
+    switch finish(s, slot) {
+        .ok => p: do { return p }
+        .err => e: do { return .canceled if e == .canceled else .pipeline_failed }
+    }
+};
+
+compute_pipeline_of := proc(raw: usize) -> ComputePipeline {
+    return ComputePipeline.from(raw);
+};
+
+render_pipeline_of := proc(raw: usize) -> RenderPipeline {
+    return RenderPipeline.from(raw);
 };
 
 compute_pipeline_layout := proc(p: ComputePipeline, index: u32) -> BindGroupLayout {

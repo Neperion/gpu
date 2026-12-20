@@ -1,0 +1,240 @@
+// shader_time: how long a program's WGSL takes to become pipelines, the
+// part of loading that happens again at every start.
+//
+//   nox run tools/shader_time.nox -- [--backend NAME] [--parallel] [--fresh] [--only NAME,...] MODULE...
+//
+// Each MODULE is one shader module: a .wgsl file, or files joined with
+// `+`, read and put together in that order (as a program that glues its
+// WGSL from parts). Every `@compute` entry point of a module becomes a pipeline with the layout its shader implies; `--only` keeps
+// those whose names start with one of the NAMEs. Pipelines are made one
+// after another, or with `--parallel` all at once in the background
+// (`compute_pipeline_start`). `--backend` is vulkan, dx12, metal or gl.
+//
+// The driver keeps its own cache of what it compiled, so the first run
+// after a shader changes is the slow one; run twice to see both.
+// `--fresh` adds a new suffix to every WGSL entry point's name, so the
+// driver has never seen them and each run is a first one.
+// Roamstead's shaders, from its folder:
+//
+//   shader_time shaders/common.wgsl+shaders/atmosphere.wgsl+shaders/lighting.wgsl shaders/gen.wgsl
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+List := std.List;
+a := std.heap.allocator;
+
+PIPELINES := 64;
+
+Entry := struct {
+    module: usize,
+    name: *str,                          // as the module names it (with --fresh's suffix)
+    shown: *str,                         // as the source names it
+    made: u64 = 0,                       // nanoseconds: to make (one after another) or until it came (at once)
+};
+
+backend_named := proc(name: *str) -> ?gpu.Backend {
+    for v: in gpu.Backend.variants {
+        if name.eq(v.name&) {
+            out: gpu.Backend;
+            v.set(out mut&, ());
+            return out;
+        }
+    }
+    return null;
+};
+
+// Whether `name` starts with one of the comma-separated `only` (all if empty).
+wanted := proc(name: *str, only: *str) -> bool {
+    if only.len == 0 {
+        return true;
+    }
+    names := only.split(","&);
+    while names mut&.next()? => n: {
+        if name.starts_with(n) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The names of the module's `@compute` entry points, added to `entries`.
+find_entries := proc(text: *str, module: usize, suffix: *str, only: *str, entries: *mut List(Entry)) {
+    rest := text;
+    while rest.index_of("@compute"&)? => at: {
+        rest = rest.part(at + 8, rest.len);
+        f := rest.index_of("fn "&)? orelse return;
+        name := rest.part(f + 3, rest.len);
+        end := name.index_of_scalar('(')? orelse return;
+        shown := name.part(0, end).trim(" \t\r\n"&);
+        if wanted(shown, only) {
+            full: List(u8) = .{ };
+            _ = full mut&.extend(a, shown[..]);
+            _ = full mut&.extend(a, suffix[..]);
+            _ = entries.append(a, .{ .module = module, .name = (*str).from(full.elems), .shown = shown });
+        }
+        rest = name.part(end, name.len);
+    }
+};
+
+// The text with `suffix` added to the name of every `@compute` entry point.
+freshen := proc(text: *str, suffix: *str) -> *str {
+    out: List(u8) = .{ };
+    rest := text;
+    while rest.index_of("@compute"&)? => at: {
+        f := rest.part(at, rest.len).index_of("fn "&)? orelse break;
+        name_at := at + f + 3;
+        end := rest.part(name_at, rest.len).index_of_scalar('(')? orelse break;
+        name := rest.part(0, name_at + end).trim_end(" \t\r\n"&);
+        _ = out mut&.extend(a, name[..]);
+        _ = out mut&.extend(a, suffix[..]);
+        rest = rest.part(name.len, rest.len);
+    }
+    _ = out mut&.extend(a, rest[..]);
+    return (*str).from(out.elems);
+};
+
+
+
+ms := proc(ns: u64) -> f64 {
+    return f64.from(ns) / 1_000_000.0;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    parallel := false;
+    fresh := false;
+    only: *str = ""&;
+    sources: List(*str) = .{ };
+    labels: List(*str) = .{ };
+    args := std.process.args();
+    i: usize = 1;
+    while i < args.len {
+        arg := (*str).from(args[i]*);
+        if arg.eq("--backend"&) and i + 1 < args.len {
+            i += 1;
+            options.backend = backend_named((*str).from(args[i]*));
+            if options.backend == null {
+                println(f"no backend called {(*str).from(args[i]*)}: vulkan, dx12, metal or gl");
+                return .no_adapter;
+            }
+        } else if arg.eq("--parallel"&) {
+            parallel = true;
+        } else if arg.eq("--fresh"&) {
+            fresh = true;
+        } else if arg.eq("--only"&) and i + 1 < args.len {
+            i += 1;
+            only = (*str).from(args[i]*);
+        } else {
+            text: List(u8) = .{ };
+            parts := arg.split("+"&);
+            while parts mut&.next()? => path: {
+                switch std.fs.read_file(s, a, path) {
+                    .ok => bytes: do {
+                        _ = text mut&.extend(a, bytes);
+                        _ = text mut&.append(a, '\n');
+                    }
+                    .err => e: do {
+                        println(f"can't read {path}: {e.describe()}");
+                        return .no_device;
+                    }
+                }
+            }
+            _ = sources mut&.append(a, (*str).from(text.elems));
+            _ = labels mut&.append(a, arg);
+        }
+        i += 1;
+    }
+    if sources.elems.len == 0 {
+        println("shader_time [--backend vulkan|dx12|metal|gl] [--parallel] [--fresh] [--only NAME,...] FILE.wgsl[+MORE.wgsl]...");
+        return .ok;
+    }
+
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ .power = .high_performance });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"{adapter.name(name mut&[..])} ({adapter.backend().tag_name()}), {"at once"& if parallel else "one after another"&}");
+    device := try adapter.device(s, .{ .label = "shader_time"&, .limits = adapter.limits() });
+    defer device.drop();
+    stamp: [32]u8 = undefined;
+    suffix: *str = ""&;
+    if fresh {
+        suffix = (*str).from(f"_f{std.time.milli_timestamp(s)}".write_to(stamp mut&).ok orelse ""&);
+    }
+
+    // the modules: WGSL parsed and checked
+    modules: List(gpu.ShaderModule) = .{ };
+    entries: List(Entry) = .{ };
+    clock := std.time.Timer.start(s);
+    all := std.time.Timer.start(s);
+    for source: in sources.elems, label: in labels.elems, m: usize in 0.. {
+        text := freshen(source*, suffix) if fresh else source*;
+        _ = clock mut&.lap(s);
+        _ = modules mut&.append(a, device.shader(label*, text));
+        took := clock mut&.lap(s);
+        lines := text.split("\n"&);
+        count: usize = 0;
+        while lines mut&.next() != null { count += 1 }
+        println(f"module {label*}: {count} lines, parsed in {ms(took)#.1} ms");
+        find_entries(source*, m, suffix, only, entries mut&);
+    }
+    modules_took := all&.read(s);
+    if entries.elems.len > PIPELINES {
+        println(f"more than {PIPELINES} entry points");
+        return .ok;
+    }
+
+    // the pipelines
+    pipelines: [PIPELINES]?gpu.ComputePipeline = [null].repeat(PIPELINES);
+    _ = clock mut&.lap(s);
+    if parallel {
+        coming: [PIPELINES]gpu.PendingCompute = undefined;
+        for e: in entries.elems, c: in coming mut&[0..entries.elems.len] {
+            c* = device.compute_pipeline_start(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name });
+        }
+        // in the order they come
+        left := entries.elems.len;
+        while left > 0 {
+            for e: in entries.elems, c: in coming&[0..entries.elems.len], p: in pipelines mut&[0..entries.elems.len] {
+                if p* == null and e*.made == 0 {
+                    if c*.poll()? => r: {
+                        p* = try r;
+                        e*.made = clock&.read(s);
+                        left -= 1;
+                    }
+                }
+            }
+            _ = std.time.sleep(s, 200_000);
+        }
+    } else {
+        for e: in entries.elems, p: in pipelines mut&[0..entries.elems.len] {
+            p* = device.compute_pipeline(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name });
+            e*.made = clock mut&.lap(s);
+        }
+    }
+    pipelines_took := clock&.read(s) if parallel else 0;
+    sum: u64 = 0;
+    for e: in entries.elems {
+        sum += e*.made;
+        came: *str = "  (came)"& if parallel else ""&;
+        if sources.elems.len > 1 {
+            println(f"  {e*.shown#<20} {ms(e*.made)#>9.1} ms{came}  {labels.elems[e*.module]*}");
+        } else {
+            println(f"  {e*.shown#<20} {ms(e*.made)#>9.1} ms{came}");
+        }
+    }
+    if !parallel {
+        pipelines_took = sum;
+    }
+    println(f"{entries.elems.len} pipelines in {ms(pipelines_took)#.0} ms, modules in {ms(modules_took)#.0} ms: {ms(pipelines_took + modules_took)#.0} ms in all, GPU errors: {device.errors()}");
+    for p: in pipelines&[0..entries.elems.len] {
+        if p*? => x: { x.drop() }
+    }
+    for m: in modules.elems {
+        m*.drop();
+    }
+    return .ok;
+};

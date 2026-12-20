@@ -39,6 +39,12 @@ export {
     QuerySet,
     Surface,
     instance_new,
+    adapter_backend,
+    device_compute_pipeline_start,
+    device_render_pipeline_start,
+    finish_pipeline,
+    compute_pipeline_of,
+    render_pipeline_of,
     instance_drop,
     instance_adapter,
     instance_surface,
@@ -382,6 +388,10 @@ extern "gpu" create_pipeline_layout: proc(device: Object, desc: GPUPipelineLayou
 extern "gpu" create_bind_group: proc(device: Object, desc: GPUBindGroupDescriptor) -> Object;
 extern "gpu" create_compute_pipeline: proc(device: Object, desc: GPUComputePipelineDescriptor) -> Object;
 extern "gpu" create_render_pipeline: proc(device: Object, desc: GPURenderPipelineDescriptor) -> Object;
+// The same made in the background: the pipeline's number goes to `out`,
+// then DONE or FAILED to `word`.
+extern "gpu" create_compute_pipeline_async: proc(device: Object, desc: GPUComputePipelineDescriptor, word: usize, out: usize);
+extern "gpu" create_render_pipeline_async: proc(device: Object, desc: GPURenderPipelineDescriptor, word: usize, out: usize);
 extern "gpu" create_query_set: proc(device: Object, desc: GPUQuerySetDescriptor) -> Object;
 extern "gpu" create_command_encoder: proc(device: Object, label: *str) -> Object;
 extern "gpu" layout_of: proc(pipeline: Object, index: u32) -> Object;
@@ -553,8 +563,12 @@ finish_map := proc(s: Stream, slot: u32) -> Result(gpu.Error) {
 
 // ------------------------------------------------------------ instance, adapter, device
 
-instance_new := proc() -> Instance {
+instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
     return 1;
+};
+
+adapter_backend := proc(a: Adapter) -> gpu.Backend {
+    return .webgpu;
 };
 
 instance_drop := proc(i: Instance) { };
@@ -880,12 +894,44 @@ layout_or_auto := proc(layout: ?gpu.PipelineLayout) -> GPULayout {
     return .auto;
 };
 
-device_compute_pipeline := proc(d: Device, desc: *gpu.ComputePipelineDescriptor) -> ComputePipeline {
-    return create_compute_pipeline(d, .{
+compute_descriptor := proc(desc: *gpu.ComputePipelineDescriptor) -> GPUComputePipelineDescriptor {
+    return .{
         .label = desc*.label,
         .layout = layout_or_auto(desc*.layout),
         .compute = .{ .module = desc*.module.raw, .entryPoint = desc*.entry, .constants = desc*.constants },
-    });
+    };
+};
+
+device_compute_pipeline := proc(d: Device, desc: *gpu.ComputePipelineDescriptor) -> ComputePipeline {
+    return create_compute_pipeline(d, compute_descriptor(desc));
+};
+
+// Pipelines made in the background: the browser's `create...PipelineAsync`.
+device_compute_pipeline_start := proc(d: Device, desc: gpu.ComputePipelineDescriptor) -> u32 {
+    slot := take_wait();
+    create_compute_pipeline_async(d, compute_descriptor(desc&), word_address(slot), value_address(slot));
+    return slot;
+};
+
+device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescriptor) -> u32 {
+    slot := take_wait();
+    _ = render_pipeline_made(d, desc&, slot);
+    return slot;
+};
+
+finish_pipeline := proc(s: Stream, slot: u32) -> Result(gpu.Error, u32) {
+    switch finish(s, slot) {
+        .ok => p: do { return p }
+        .err => e: do { return .canceled if e == .canceled else .pipeline_failed }
+    }
+};
+
+compute_pipeline_of := proc(raw: u32) -> ComputePipeline {
+    return Object{ .id = raw };
+};
+
+render_pipeline_of := proc(raw: u32) -> RenderPipeline {
+    return Object{ .id = raw };
 };
 
 compute_pipeline_drop := proc(p: ComputePipeline) {
@@ -914,6 +960,12 @@ blend_component := proc(c: gpu.BlendComponent) -> GPUBlendComponent {
 };
 
 device_render_pipeline := proc(d: Device, desc: *gpu.RenderPipelineDescriptor) -> RenderPipeline {
+    return render_pipeline_made(d, desc, null)? orelse std.unreachable();
+};
+
+// The pipeline, or with `slot` null: it is made in the background and
+// answers that wait.
+render_pipeline_made := proc(d: Device, desc: *gpu.RenderPipelineDescriptor, slot: ?u32) -> ?RenderPipeline {
     // vertex: the buffers, and all their attributes in one list
     v := desc*.vertex&;
     count: usize = 0;
@@ -990,6 +1042,10 @@ device_render_pipeline := proc(d: Device, desc: *gpu.RenderPipelineDescriptor) -
             }
         }
         r.fragment = GPUFragmentState{ .module = f.module.raw, .entryPoint = f.entry, .constants = f.constants, .targets = targets };
+    }
+    if slot? => n: {
+        create_render_pipeline_async(d, r, word_address(n), value_address(n));
+        return null;
     }
     return create_render_pipeline(d, r);
 };

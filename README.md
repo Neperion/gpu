@@ -113,6 +113,54 @@ if reading.poll()? => answer: {           // a later frame: here by now?
 }
 ```
 
+### Pipelines made in the background
+
+Making a pipeline translates and compiles its shader, which for big
+shaders is the slow part of starting a program. `device.compute_pipeline_start(d)`
+and `device.render_pipeline_start(d)` make one without waiting (WebGPU's
+`create...PipelineAsync`): on the desktop each on a thread of its own, so
+several are made at once, and in a page by the browser. They give a
+`gpu.PendingCompute` or `gpu.PendingRender`, with `is_done`, `await`,
+`poll` and `abandon` as for `Pending`. What the descriptor points to (its
+label, entry and constants) must live until the pipeline has come.
+
+```nox
+light_coming := device.compute_pipeline_start(.{ .module = world, .entry = "light"& });
+sky_coming := device.compute_pipeline_start(.{ .module = world, .entry = "sky"& });
+light := try light_coming.await(s);         // both are being made meanwhile
+sky := try sky_coming.await(s);
+```
+
+A page answers `.pipeline_failed` for a pipeline that can't be made. On the
+desktop such a pipeline still comes, and its errors are printed and counted
+in `device.errors()`, as for `compute_pipeline`.
+
+`tools/shader_time.nox` times a program's WGSL: how long each module takes
+to parse and each pipeline to be made, one after another or
+(`--parallel`) all at once:
+
+```sh
+nox run tools/shader_time.nox -- shaders/common.wgsl+shaders/lighting.wgsl shaders/gen.wgsl
+nox run tools/shader_time.nox -- --parallel --backend dx12 shaders/gen.wgsl
+nox run tools/shader_time.nox -- --fresh --only trace_pass a.wgsl b.wgsl
+```
+
+The driver keeps what it compiled, so only the first run after a shader
+changes shows the real cost. `--fresh` gives every entry point a new name,
+so each run is a first one; `--only` makes just the pipelines whose names
+start with the given ones (comma-separated). With several modules, each
+line names its module, which makes it easy to time versions of one shader
+side by side.
+
+### Backends
+
+`gpu.Instance.new(.{ .backend = .dx12 })` asks for one backend of the
+desktop's: `.vulkan`, `.dx12`, `.metal` or `.gl` (the default, null, is
+wgpu's own choice: Vulkan, Metal or Direct3D 12, then OpenGL).
+`adapter.backend()` says which one an adapter runs on (`.webgpu` in a page).
+On Direct3D 12 shaders are compiled by DXC when dxcompiler.dll is beside the
+program or on the PATH, and otherwise by the older, much slower FXC.
+
 ### Windows
 
 `instance.surface(window)` takes a `std.WindowHandle` (xcb, Xlib, Wayland,
@@ -222,6 +270,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
+| `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, a render pipeline, one that fails; `-- --backend NAME` |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
 (`VK_ICD_FILENAMES=.../lvp_icd.json`) runs them on the processor.
@@ -245,9 +294,11 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   commands one function each.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
 - `build.nox`: wgpu-native, a release for each desktop system.
+- `tools/shader_time.nox`: how long shaders take to become pipelines.
 
 ## Not yet
 
-- Render bundles, error scopes, pipelines made asynchronously, external
-  (video) textures, a device-lost callback.
+- Render bundles, error scopes, external (video) textures, a device-lost
+  callback. A cache of compiled pipelines kept between runs (wgpu-native's
+  C API has none yet).
 - GPU code written in Nox instead of WGSL.
