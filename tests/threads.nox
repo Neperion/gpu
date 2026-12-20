@@ -4,7 +4,7 @@
 // catch only that thread's errors (thread 1 makes a bad buffer every
 // round, the others never do); one thread makes a broken shader, whose
 // error lands in that shader only. Then two threads make devices and
-// drop them at once. `-- ROUNDS` (default 20).
+// drop them at once. `-- ROUNDS` (default 20), `-- BACKEND` (vulkan, dx12, ...).
 std := import("std.nox");
 using std.prelude;
 gpu := import("../gpu.nox");
@@ -140,16 +140,28 @@ devices := proc(adapter: gpu.Adapter, times: usize, failures: *mut atomic.Value(
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
     rounds: usize = 20;
+    options: gpu.InstanceOptions = .{ };
     args := std.process.args();
-    if args.len > 1 {
-        rounds = usize.parse(args[1]*).ok orelse 20;
+    for a: in args[1..] {
+        arg := (*str).from(a*);
+        for v: in gpu.Backend.variants {
+            if arg.eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+        switch usize.parse(a*) {
+            .ok => n: do { rounds = n }
+            .err do { }
+        }
     }
-    instance := gpu.Instance.new();
+    instance := gpu.Instance.new(options);
     defer instance.drop();
     adapter := try instance.adapter(s, .{ });
     defer adapter.drop();
     name: [256]u8 = undefined;
-    println(f"adapter: {adapter.name(name mut&[..])}");
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
     device := try adapter.device(s, .{ .label = "threads"& });
     defer device.drop();
     module := device.shader("double"&, SHADER&);
