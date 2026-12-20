@@ -1,0 +1,422 @@
+// Struct layouts checked between Nox and WGSL: a struct the program
+// writes into a buffer must have each field where the shader reads it.
+// `check_layout` runs at compile time, on a shader that is a constant
+// (`builtin.read_file`), and stops the build at the first field that
+// differs:
+//
+//   SHADER := builtin.read_file("shaders/frame.wgsl");
+//   Frame := struct.ordered { view: [16]f32, sun: [3]f32, time: f32 };
+//   gpu.check_layout(Frame, SHADER, "Frame");      (at the top level: run while compiling)
+//
+// `layout_difference` is the same check as a value, for a shader read at
+// run time (one reloaded while the program runs): null when they agree.
+//
+// Fields are matched by name, so their order in the Nox struct doesn't
+// matter, only where each one is (a plain Nox struct may reorder its
+// fields to save padding; `struct.ordered` keeps C's layout). A Nox field
+// whose name starts with `_` is padding, and needs no WGSL member. Each
+// field's size must be the member's (`[3]f32` for a `vec3f`, `[16]f32`
+// or `[4][4]f32` for a `mat4x4f`), and the whole struct's size the WGSL
+// struct's (its size rounded up to its alignment, as in an array of
+// them), except where the WGSL struct ends with a runtime-sized array
+// (which needs no Nox field: its items follow the struct). A
+// field that is a struct is checked the same way against its member's
+// struct.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+
+export { check_layout, layout_difference, LayoutDifference, LayoutProblem, WgslLayout, wgsl_type_layout }
+
+// What differs.
+LayoutProblem := union {
+    no_struct:,          // the WGSL has no struct of that name
+    unknown_type:,       // a member's type isn't one this check knows (`wgsl` is the type's text)
+    missing:,            // a WGSL member has no Nox field of its name
+    extra:,              // a Nox field (not `_`...) has no WGSL member of its name
+    offset:,             // the field is at another byte (`wgsl`, `nox`: the offsets)
+    size:,               // the field has another size (`wgsl`, `nox`: the sizes)
+    total_size:,        // the structs have other sizes
+};
+
+LayoutDifference := struct {
+    name: *str,          // the WGSL struct (the inner one, for a field that is a struct)
+    member: *str = ""&,  // its member (or the Nox field, for `.extra`); "" for the struct itself
+    problem: LayoutProblem,
+    wgsl: u64 = 0,
+    nox: u64 = 0,
+    text: *str = ""&,    // the WGSL type, for `.unknown_type`
+};
+
+// Stops the build where the Nox struct `T` and the WGSL struct `name` in
+// `wgsl` differ, saying where and how.
+check_layout := proc(T: type, wgsl: str, name: str) {
+    found := layout_difference(T, wgsl&, name&);
+    if found? => d: {
+        switch d.problem {
+            .no_struct do { builtin.compile_error(f"gpu.check_layout: the WGSL has no struct {d.name}") }
+            .unknown_type do { builtin.compile_error(f"gpu.check_layout: {d.name}.{d.member}: a WGSL type this check doesn't know: {d.text}") }
+            .missing do { builtin.compile_error(f"gpu.check_layout: {d.name}.{d.member}: the Nox struct has no field of that name (WGSL has it at byte {d.wgsl})") }
+            .extra do { builtin.compile_error(f"gpu.check_layout: {d.name}.{d.member}: a Nox field that the WGSL struct lacks (name padding `_...`)") }
+            .offset do { builtin.compile_error(f"gpu.check_layout: {d.name}.{d.member}: at byte {d.wgsl} in WGSL but {d.nox} in Nox (a plain struct may reorder its fields: `struct.ordered` keeps them in order)") }
+            .size do { builtin.compile_error(f"gpu.check_layout: {d.name}.{d.member}: {d.wgsl} bytes in WGSL but {d.nox} in Nox") }
+            .total_size do { builtin.compile_error(f"gpu.check_layout: {d.name}: {d.wgsl} bytes in WGSL (with its padding at the end) but {d.nox} in Nox") }
+        }
+    }
+};
+
+// The first difference between the Nox struct `T` and the WGSL struct
+// `name` in `wgsl`, or null when they agree.
+layout_difference := proc(T: type, wgsl: *str, name: *str) -> ?LayoutDifference {
+    return difference_at(T, wgsl, name);
+};
+
+difference_at := proc(T: type, wgsl: *str, name: *str) -> ?LayoutDifference {
+    body := struct_body(wgsl, name)? orelse return LayoutDifference{ .name = name, .problem = .no_struct };
+    whole: WgslLayout = .{ .alignment = 1, .size = 0 };
+    // each WGSL member: a Nox field of its name, at its offset, of its size
+    r := Members{ .wgsl = wgsl, .at = body };
+    while r mut&.next()? => m: {
+        if m.problem? => problem: {
+            return LayoutDifference{ .name = name, .member = m.name, .problem = problem, .text = m.type_text };
+        }
+        found := false;
+        for f: in T.fields {
+            if !found and m.name.eq(f.name&) {
+                found = true;
+                nox_offset: u64 = f.offset;
+                nox_size: u64 = f.value_type.size;
+                if nox_offset != m.offset {
+                    return LayoutDifference{ .name = name, .member = m.name, .problem = .offset, .wgsl = m.offset, .nox = nox_offset };
+                }
+                if !m.layout.runtime and nox_size != m.layout.size {
+                    return LayoutDifference{ .name = name, .member = m.name, .problem = .size, .wgsl = m.layout.size, .nox = nox_size };
+                }
+                if f.value_type.kind == .struct {
+                    if is_struct(wgsl, m.type_text) {
+                        if difference_at(f.value_type, wgsl, m.type_text)? => d: {
+                            return d;
+                        }
+                    }
+                } else if f.value_type.kind == .array {
+                    // an array of structs: its element against the WGSL array's
+                    if f.value_type.child.kind == .struct and m.type_text.starts_with("array<"&) {
+                        args := inside(m.type_text);
+                        element := args.part(0, top_level_comma(args)? orelse args.len).trim(" \t\r\n"&);
+                        if is_struct(wgsl, element) {
+                            if difference_at(f.value_type.child, wgsl, element)? => d: {
+                                return d;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !found and !m.layout.runtime {           // (an array without a length can follow the struct)
+            return LayoutDifference{ .name = name, .member = m.name, .problem = .missing, .wgsl = m.offset };
+        }
+        whole = r.layout;
+    }
+    // each Nox field: a WGSL member of its name, unless it is padding
+    for f: in T.fields {
+        if !(f.name&).starts_with("_"&) {
+            named := false;
+            again := Members{ .wgsl = wgsl, .at = body };
+            while again mut&.next()? => m: {
+                if m.name.eq(f.name&) {
+                    named = true;
+                }
+            }
+            if !named {
+                return LayoutDifference{ .name = name, .member = f.name&, .problem = .extra };
+            }
+        }
+    }
+    total: u64 = T.size;
+    if !whole.runtime and total != whole.size {
+        return LayoutDifference{ .name = name, .problem = .total_size, .wgsl = whole.size, .nox = total };
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ WGSL's layout rules
+
+// A WGSL type's alignment and size in a buffer (WGSL's "memory layout"
+// rules, the same for uniform and storage buffers: the uniform rules only
+// forbid some layouts, which the shader's compiler reports). `runtime`: an
+// array without a length, whose size counts one element.
+WgslLayout := struct { alignment: u64, size: u64, runtime: bool = false };
+
+round_up := proc(n: u64, k: u64) -> u64 {
+    return (n + k - 1) / k * k;
+};
+
+// The layout of the type written `text` in `wgsl` (which holds the structs
+// and aliases it names), or null for one this check doesn't know (a
+// texture, a pointer, bool, which buffers can't hold).
+wgsl_type_layout := proc(wgsl: *str, text: *str) -> ?WgslLayout {
+    t := text.trim(" \t\r\n"&);
+    // scalars
+    if t.eq("f32"&) or t.eq("i32"&) or t.eq("u32"&) {
+        return WgslLayout{ .alignment = 4, .size = 4 };
+    }
+    if t.eq("f16"&) {
+        return WgslLayout{ .alignment = 2, .size = 2 };
+    }
+    if t.starts_with("atomic<"&) {
+        return wgsl_type_layout(wgsl, inside(t));
+    }
+    // vectors: vec3f, vec3<f32>
+    if t.starts_with("vec"&) and t.len >= 4 {
+        n := u64.from(t[3]* - '0');
+        element := scalar_size(t, 4)? orelse return null;
+        if n < 2 or n > 4 {
+            return null;
+        }
+        return WgslLayout{ .alignment = element * (2 if n == 2 else 4), .size = element * n };
+    }
+    // matrices: mat4x3f, mat4x3<f32>: C columns of vecR
+    if t.starts_with("mat"&) and t.len >= 6 and t[4]* == 'x' {
+        columns := u64.from(t[3]* - '0');
+        rows := u64.from(t[5]* - '0');
+        element := scalar_size(t, 6)? orelse return null;
+        if columns < 2 or columns > 4 or rows < 2 or rows > 4 {
+            return null;
+        }
+        alignment := element * (2 if rows == 2 else 4);
+        return WgslLayout{ .alignment = alignment, .size = columns * round_up(element * rows, alignment) };
+    }
+    // arrays: array<E, N>, array<E>
+    if t.starts_with("array<"&) {
+        args := inside(t);
+        comma := top_level_comma(args);
+        element_text := args.part(0, comma? orelse args.len);
+        e := wgsl_type_layout(wgsl, element_text)? orelse return null;
+        stride := round_up(e.size, e.alignment);
+        if comma? => c: {
+            count := u64.parse(args.part(c + 1, args.len).trim(" \t\r\nu"&)).ok orelse return null;
+            return WgslLayout{ .alignment = e.alignment, .size = stride * count };
+        }
+        return WgslLayout{ .alignment = e.alignment, .size = stride, .runtime = true };
+    }
+    // a struct of the shader's, or an alias
+    if struct_body(wgsl, t)? => body: {
+        r := Members{ .wgsl = wgsl, .at = body };
+        while r mut&.next()? => m: {
+            if m.problem != null {
+                return null;
+            }
+        }
+        return r.layout;
+    }
+    if alias_of(wgsl, t)? => aliased: {
+        return wgsl_type_layout(wgsl, aliased);
+    }
+    return null;
+};
+
+// The size of the scalar a vector's or matrix's name ends with, after
+// byte `at`: `f`, `i`, `u`, `h` or `<f32>`...
+scalar_size := proc(t: *str, at: usize) -> ?u64 {
+    rest := t.part(at, t.len);
+    if rest.eq("f"&) or rest.eq("i"&) or rest.eq("u"&) or rest.eq("<f32>"&) or rest.eq("<i32>"&) or rest.eq("<u32>"&) {
+        return 4;
+    }
+    if rest.eq("h"&) or rest.eq("<f16>"&) {
+        return 2;
+    }
+    return null;
+};
+
+// What is between a type's outer `<` and `>`.
+inside := proc(t: *str) -> *str {
+    open := t.index_of("<"&)? orelse return ""&;
+    close := t.last_index_of(">"&)? orelse return ""&;
+    return t.part(open + 1, close);
+};
+
+top_level_comma := proc(args: *str) -> ?usize {
+    depth: u32 = 0;
+    for c: in args, i: usize in 0.. {
+        if c* == '<' {
+            depth += 1;
+        } else if c* == '>' and depth > 0 {
+            depth -= 1;
+        } else if c* == ',' and depth == 0 {
+            return i;
+        }
+    }
+    return null;
+};
+
+is_struct := proc(wgsl: *str, name: *str) -> bool {
+    return struct_body(wgsl, name) != null;
+};
+
+// ------------------------------------------------------------ reading WGSL
+
+is_word := proc(c: u8) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+};
+
+// Past spaces and comments from `at`.
+skip := proc(wgsl: *str, at: usize) -> usize {
+    i := at;
+    while i < wgsl.len {
+        c := wgsl[i]*;
+        if c == ' ' or c == '\t' or c == '\n' or c == '\r' {
+            i += 1;
+        } else if c == '/' and i + 1 < wgsl.len and wgsl[i + 1]* == '/' {
+            while i < wgsl.len and wgsl[i]* != '\n' { i += 1 }
+        } else if c == '/' and i + 1 < wgsl.len and wgsl[i + 1]* == '*' {
+            depth: u32 = 0;
+            while i + 1 < wgsl.len {
+                if wgsl[i]* == '/' and wgsl[i + 1]* == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if wgsl[i]* == '*' and wgsl[i + 1]* == '/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    return i;
+};
+
+// Where the word `word` stands alone after `keyword` (`struct Frame`,
+// `alias Color`) in `wgsl`: the byte after the name.
+declared := proc(wgsl: *str, keyword: *str, word: *str) -> ?usize {
+    from: usize = 0;
+    while from < wgsl.len {
+        at := from + (wgsl.part(from, wgsl.len).index_of(keyword)? orelse return null);
+        from = at + keyword.len;
+        if at > 0 and is_word(wgsl[at - 1]*) {
+            continue;
+        }
+        name_at := skip(wgsl, from);
+        if name_at == from or name_at + word.len > wgsl.len {
+            continue;
+        }
+        end := name_at + word.len;
+        if wgsl.part(name_at, end).eq(word) and (end == wgsl.len or !is_word(wgsl[end]*)) {
+            return end;
+        }
+    }
+    return null;
+};
+
+// The byte after the `{` of struct `name`.
+struct_body := proc(wgsl: *str, name: *str) -> ?usize {
+    end := declared(wgsl, "struct"&, name)? orelse return null;
+    at := skip(wgsl, end);
+    if at < wgsl.len and wgsl[at]* == '{' {
+        return at + 1;
+    }
+    return null;
+};
+
+// The type alias `name` stands for (`alias Color = vec4f;`).
+alias_of := proc(wgsl: *str, name: *str) -> ?*str {
+    end := declared(wgsl, "alias"&, name)? orelse return null;
+    at := skip(wgsl, end);
+    if at >= wgsl.len or wgsl[at]* != '=' {
+        return null;
+    }
+    stop := at + (wgsl.part(at, wgsl.len).index_of(";"&)? orelse return null);
+    return wgsl.part(at + 1, stop);
+};
+
+// A member of a struct as `Members` reads it, laid out.
+Member := struct {
+    name: *str,
+    type_text: *str,
+    offset: u64 = 0,
+    layout: WgslLayout = .{ .alignment = 1, .size = 0 },
+    problem: ?LayoutProblem = null,
+};
+
+// The members of a struct, one by one from its body, with their offsets;
+// `layout` is the struct's so far (its whole layout once `next` gives null).
+Members := struct {
+    wgsl: *str,
+    at: usize,
+    end: u64 = 0,
+    layout: WgslLayout = .{ .alignment = 1, .size = 0 },
+};
+
+Members.next := proc(this: *mut Self) -> ?Member {
+    wgsl := this*.wgsl;
+    i := skip(wgsl, this*.at);
+    if i >= wgsl.len or wgsl[i]* == '}' {
+        return null;
+    }
+    // attributes: @align(N), @size(N), others (@location...) left alone
+    alignment_given: ?u64 = null;
+    size_given: ?u64 = null;
+    while i < wgsl.len and wgsl[i]* == '@' {
+        start := i + 1;
+        i = start;
+        while i < wgsl.len and is_word(wgsl[i]*) { i += 1 }
+        attribute := wgsl.part(start, i);
+        i = skip(wgsl, i);
+        if i < wgsl.len and wgsl[i]* == '(' {
+            close := i + (wgsl.part(i, wgsl.len).index_of(")"&)? orelse return null);
+            value := u64.parse(wgsl.part(i + 1, close).trim(" \t\r\nu"&)).ok orelse 0;
+            if attribute.eq("align"&) {
+                alignment_given = value;
+            } else if attribute.eq("size"&) {
+                size_given = value;
+            }
+            i = close + 1;
+        }
+        i = skip(wgsl, i);
+    }
+    start := i;
+    while i < wgsl.len and is_word(wgsl[i]*) { i += 1 }
+    name := wgsl.part(start, i);
+    i = skip(wgsl, i);
+    if i >= wgsl.len or wgsl[i]* != ':' {
+        return null;
+    }
+    i += 1;
+    // the type: up to the `,` or `}` outside `<...>`
+    type_start := i;
+    depth: u32 = 0;
+    while i < wgsl.len {
+        c := wgsl[i]*;
+        if c == '<' {
+            depth += 1;
+        } else if c == '>' and depth > 0 {
+            depth -= 1;
+        } else if (c == ',' or c == '}') and depth == 0 {
+            break;
+        }
+        i += 1;
+    }
+    type_text := wgsl.part(type_start, i).trim(" \t\r\n"&);
+    this*.at = i + 1 if i < wgsl.len and wgsl[i]* == ',' else i;
+    m := Member{ .name = name, .type_text = type_text };
+    known := wgsl_type_layout(wgsl, type_text);
+    if known == null {
+        m.problem = .unknown_type;
+        return m;
+    }
+    l := known?;
+    alignment := alignment_given? orelse l.alignment;
+    size := size_given? orelse l.size;
+    m.offset = round_up(this*.end, alignment);
+    m.layout = .{ .alignment = alignment, .size = size, .runtime = l.runtime };
+    this*.end = m.offset + size;
+    this*.layout.alignment = std.math.max(this*.layout.alignment, alignment);
+    this*.layout.size = round_up(this*.end, this*.layout.alignment);
+    this*.layout.runtime = l.runtime;
+    return m;
+};

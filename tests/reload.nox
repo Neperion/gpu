@@ -1,0 +1,99 @@
+// Shaders reloaded while the program runs: a shader file is watched, its
+// pipeline run; the file changes and the new module comes (and computes
+// the new thing); a broken change gives nothing and the old module stays;
+// a fixed one comes again. (The desktop's: a page has no files.)
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+SHADER := "@group(0) @binding(0) var<storage, read_write> data: array<u32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3u) {\n    data[id.x] = id.x * FACTOR;\n}\n";
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+// Runs the module's pipeline over 64 numbers: the 10th's result.
+run := proc(s: std.Stream, device: gpu.Device, module: gpu.ShaderModule) -> Result(gpu.Error, u32) {
+    data := device.buffer(.{ .size = 256, .usage = .{ .storage = true, .copy_src = true } });
+    defer data.drop();
+    back := device.buffer(.{ .size = 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer back.drop();
+    pipeline := try device.compute_pipeline_start(.{ .module = module }).await(s);
+    defer pipeline.drop();
+    group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+    defer group.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group);
+    pass.dispatch(1);
+    pass.end();
+    encoder.copy_buffer_to_buffer(data, 0, back, 0, 256);
+    device.queue.submit([encoder.finish()]&);
+    try back.map(s, .read);
+    got: [64]u32 = undefined;
+    back.read(0, std.mem.bytes_of(got mut&[..]));
+    back.unmap();
+    return got[10];
+};
+
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    a := std.heap.allocator;
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ .label = "reload"& });
+    defer device.drop();
+
+    dir := std.fs.TempDir.create(s, a).ok;
+    defer dir mut&.drop(s, a);
+    factor_path := (*str).from(dir&.join(a, "factor.wgsl"&).ok);
+    main_path := (*str).from(dir&.join(a, "main.wgsl"&).ok);
+    _ = std.fs.write_file(s, factor_path, "const FACTOR = 2u;\n"&);
+    _ = std.fs.write_file(s, main_path, SHADER&);
+
+    watch := gpu.ShaderWatch.new("factor"&, [factor_path, main_path]&);
+    watch.every = 0;
+    module := watch mut&.load(s, a, device)? orelse return fail("the first load"&);
+    if try run(s, device, module) != 20 {
+        return fail("times 2"&);
+    }
+    if watch mut&.reload(s, a, device) != null {
+        return fail("a reload without a change"&);
+    }
+    // changed: the new module computes times 3
+    _ = s.sleep(10_000_000);
+    _ = std.fs.write_file(s, factor_path, "const FACTOR = 3u;\n"&);
+    fresh := watch mut&.reload(s, a, device)? orelse return fail("the reload"&);
+    module.drop();
+    module = fresh;
+    if try run(s, device, module) != 30 {
+        return fail("times 3"&);
+    }
+    // broken: nothing comes (the error is printed), the old module stays
+    _ = s.sleep(10_000_000);
+    _ = std.fs.write_file(s, factor_path, "const FACTOR = 3u +;\n"&);
+    if watch mut&.reload(s, a, device)? => wrong: {
+        wrong.drop();
+        return fail("a broken shader came"&);
+    }
+    if try run(s, device, module) != 30 {
+        return fail("the old module after a broken change"&);
+    }
+    // fixed
+    _ = s.sleep(10_000_000);
+    _ = std.fs.write_file(s, factor_path, "const FACTOR = 4u;\n"&);
+    fixed := watch mut&.reload(s, a, device)? orelse return fail("the fixed reload"&);
+    module.drop();
+    module = fixed;
+    if try run(s, device, module) != 40 {
+        return fail("times 4"&);
+    }
+    module.drop();
+    println(f"reload test passed, errors: {device.errors()}");
+    return .ok;
+};

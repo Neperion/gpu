@@ -1,0 +1,69 @@
+// Struct layouts checked between Nox and WGSL: at compile time for the
+// structs that agree, and at run time (`layout_difference`) for ones that
+// don't, each difference named.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+builtin := import("builtin");
+
+WGSL := builtin.read_file("layout.wgsl");
+
+Light := struct.ordered { position: [3]f32, power: f32, color: [4]f32 };
+Frame := struct.ordered {
+    view: [4][4]f32,
+    sun: [3]f32,
+    time: f32,
+    lights: [2]Light,
+    tint: [2]f32,
+    count: u32,
+    _pad: u32,
+};
+Voxels := struct.ordered { size: [3]u32, _pad: u32 };
+
+gpu.check_layout(Light, WGSL, "Light");
+gpu.check_layout(Frame, WGSL, "Frame");
+gpu.check_layout(Voxels, WGSL, "Voxels");
+
+// what differs
+Short := struct.ordered { position: [3]f32, power: f32, color: [3]f32 };           // color 12 bytes, not 16
+Moved := struct.ordered { power: f32, position: [3]f32, color: [4]f32 };           // power at 0
+Lacking := struct.ordered { position: [3]f32, color: [4]f32 };                     // no power (and color at 12)
+Extra := struct.ordered { position: [3]f32, power: f32, color: [4]f32, more: u32, _a: u32, _b: u32, _c: u32 };
+NoPad := struct.ordered { view: [4][4]f32, sun: [3]f32, time: f32, lights: [2]Light, tint: [2]f32, count: u32 };
+InnerShort := struct.ordered { position: [3]f32, power: f32, color: [2]f32, _p: [2]f32 };
+FrameInner := struct.ordered { view: [4][4]f32, sun: [3]f32, time: f32, lights: [2]InnerShort, tint: [2]f32, count: u32, _pad: u32 };
+
+expect := proc(T: type, name: *str, problem: gpu.LayoutProblem, member: *str) -> bool {
+    found := gpu.layout_difference(T, WGSL&, name);
+    if found == null {
+        println(f"{T.name}: no difference found");
+        return false;
+    }
+    d := found?;
+    println(f"{T.name}: {d.name}.{d.member}: {d.problem.tag_name()} ({d.wgsl} in WGSL, {d.nox} in Nox)");
+    return d.problem == problem and d.member.eq(member);
+};
+
+main := proc() -> u8 {
+    ok := true;
+    ok = expect(Short, "Light"&, .size, "color"&) and ok;
+    ok = expect(Moved, "Light"&, .offset, "position"&) and ok;
+    ok = expect(Lacking, "Light"&, .missing, "power"&) and ok;
+    ok = expect(Extra, "Light"&, .extra, "more"&) and ok;
+    whole: gpu.LayoutProblem = .total_size;
+    ok = expect(NoPad, "Frame"&, whole, ""&) and ok;
+    ok = expect(FrameInner, "Frame"&, .size, "color"&) and ok;
+    ok = expect(Light, "Nothing"&, .no_struct, ""&) and ok;
+    if gpu.layout_difference(Frame, WGSL&, "Frame"&) != null {
+        ok = false;
+    }
+    l := gpu.wgsl_type_layout(WGSL&, "array<mat3x3f, 3>"&)?;
+    println(f"array<mat3x3f, 3>: alignment {l.alignment}, size {l.size}");
+    ok = ok and l.alignment == 16 and l.size == 144;
+    if !ok {
+        println("FAILED");
+        return 1;
+    }
+    println("layout test passed");
+    return 0;
+};
