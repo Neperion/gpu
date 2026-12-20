@@ -41,6 +41,7 @@ builtin := import("builtin");
 web := builtin.target.arch == .wasm32 and builtin.target.os == .freestanding;
 impl := import("web.nox") if web else import("native.nox");
 layout := import("layout.nox");
+upload := import("upload.nox");
 
 export {
     Error,
@@ -79,6 +80,9 @@ export {
     ShaderMessages,
     MessageKind,
     ShaderWatch,
+    Mipmaps,
+    Block,
+    mip_levels,
     AdapterInfo,
     AdapterKind,
     Report,
@@ -187,6 +191,9 @@ LayoutDifference := layout.LayoutDifference;
 LayoutProblem := layout.LayoutProblem;
 WgslLayout := layout.WgslLayout;
 wgsl_type_layout := layout.wgsl_type_layout;
+Mipmaps := upload.Mipmaps;
+Block := upload.Block;
+mip_levels := upload.mip_levels;
 
 // ------------------------------------------------------------ errors
 
@@ -811,6 +818,12 @@ BufferDescriptor := struct {
 
 Buffer := struct { raw: impl.Buffer };
 
+// A buffer made with `bytes` in it (its size rounded up to 4), without a
+// copy through the queue: `device.buffer_with("vertices"&, .{ .vertex = true }, std.mem.as_bytes(corners&))`.
+Device.buffer_with := proc(self: Self, label: *str, usage: BufferUsage, bytes: *[]u8) -> Buffer {
+    return upload.buffer_with(self, label, usage, bytes);
+};
+
 Device.buffer := proc(self: Self, d: BufferDescriptor) -> Buffer {
     return .{ .raw = impl.device_buffer(self.raw, d&) };
 };
@@ -926,6 +939,29 @@ Texture.height := proc(self: Self) -> u32 {
 
 Texture.format := proc(self: Self) -> TextureFormat {
     return impl.texture_format(self.raw);
+};
+
+// Its depth (a 3D texture) or its array layers.
+Texture.layers := proc(self: Self) -> u32 {
+    return impl.texture_size(self.raw).depth;
+};
+
+Texture.mip_levels := proc(self: Self) -> u32 {
+    return impl.texture_mip_levels(self.raw);
+};
+
+// A texture with its texels: every array layer (or depth slice) of mip
+// level 0, rows packed (each row as many bytes as its texels take: no
+// 256-byte padding), compressed formats in blocks. `copy_dst` is added
+// to the usage. With `mip_levels` above 1, `gpu.Mipmaps` draws the rest.
+Device.texture_with := proc(self: Self, d: TextureDescriptor, texels: *[]u8) -> Texture {
+    return upload.texture_with(self, d, texels);
+};
+
+// Bytes, rows and size of a format's texel blocks (1 x 1 texels except
+// compressed formats; `bytes` 0 for depth and stencil).
+TextureFormat.block := proc(self: Self) -> Block {
+    return upload.block_of(self);
 };
 
 TextureViewDescriptor := struct {

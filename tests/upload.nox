@@ -1,0 +1,109 @@
+// Data onto the GPU in one call: a buffer made with its bytes, a texture
+// of two layers made with its texels, its mipmaps drawn by the GPU and
+// the smallest level read back; texel blocks and mip counts.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ .label = "upload"& });
+    defer device.drop();
+
+    // counts and blocks
+    if gpu.mip_levels(1, 1) != 1 or gpu.mip_levels(256, 100) != 9 or gpu.mip_levels(5, 3) != 3 {
+        return fail("mip_levels"&);
+    }
+    bc1 := gpu.TextureFormat{ .bc1_rgba_unorm }.block();
+    astc := gpu.TextureFormat{ .astc_10x8_unorm_srgb }.block();
+    wide := gpu.TextureFormat{ .rgba32float }.block();
+    depth := gpu.TextureFormat{ .depth24plus }.block();
+    if bc1.bytes != 8 or bc1.width != 4 or astc.bytes != 16 or astc.width != 10 or astc.height != 8 or wide.bytes != 16 or depth.bytes != 0 {
+        return fail("blocks"&);
+    }
+
+    // a buffer made with 6 bytes in it (8 long)
+    bytes := [u8.from(1), 2, 3, 4, 5, 6];
+    made := device.buffer_with("made"&, .{ .copy_src = true, .vertex = true }, bytes&[..]);
+    defer made.drop();
+    if made.size() != 8 {
+        return fail("buffer size"&);
+    }
+    back := device.buffer(.{ .size = 8, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer back.drop();
+    {
+        encoder := device.encoder();
+        encoder.copy_buffer_to_buffer(made, 0, back, 0, 8);
+        device.queue.submit([encoder.finish()]&);
+    }
+    try back.map(s, .read);
+    got: [8]u8 = undefined;
+    back.read(0, got mut&[..]);
+    back.unmap();
+    if got[0] != 1 or got[5] != 6 or got[6] != 0 or got[7] != 0 {
+        return fail("buffer bytes"&);
+    }
+
+    // 4 x 4, two layers: a black and white checkerboard, and red; three levels
+    texels: [2 * 4 * 4 * 4]u8 = undefined;
+    for y: usize in 0..4 {
+        for x: usize in 0..4 {
+            at := (y * 4 + x) * 4;
+            v: u8 = 255 if (x + y) % 2 == 0 else 0;
+            texels[at] = v;
+            texels[at + 1] = v;
+            texels[at + 2] = v;
+            texels[at + 3] = 255;
+            red := 64 + at;
+            texels[red] = 255;
+            texels[red + 1] = 0;
+            texels[red + 2] = 0;
+            texels[red + 3] = 255;
+        }
+    }
+    picture := device.texture_with(.{
+        .label = "picture"&,
+        .size = .{ .width = 4, .height = 4, .depth = 2 },
+        .format = .rgba8unorm,
+        .mip_levels = gpu.mip_levels(4, 4),
+        .usage = .{ .texture_binding = true, .render_attachment = true, .copy_src = true },
+    }, texels&[..]);
+    defer picture.drop();
+    if picture.mip_levels() != 3 or picture.layers() != 2 {
+        return fail("texture counts"&);
+    }
+    mipmaps := gpu.Mipmaps.new(device);
+    defer mipmaps mut&.drop();
+    mipmaps mut&.make(picture);
+
+    // the 1 x 1 level of each layer: grey, then red
+    smallest := device.buffer(.{ .size = 512, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer smallest.drop();
+    {
+        encoder := device.encoder();
+        encoder.copy_texture_to_buffer(.{ .texture = picture, .mip = 2 }, .{ .buffer = smallest, .bytes_per_row = 256, .rows_per_image = 1 }, .{ .width = 1, .height = 1, .depth = 2 });
+        device.queue.submit([encoder.finish()]&);
+    }
+    try smallest.map(s, .read);
+    level: [512]u8 = undefined;
+    smallest.read(0, level mut&[..]);
+    smallest.unmap();
+    println(f"level 2: {level[0]} {level[1]} {level[2]} {level[3]}, {level[256]} {level[257]} {level[258]} {level[259]}");
+    near := proc(v: u8, want: i32) -> bool {
+        return std.math.abs(i32.from(v) - want) <= 2;
+    };
+    if !near(level[0], 128) or !near(level[1], 128) or !near(level[3], 255) or level[256] != 255 or level[257] != 0 or level[259] != 255 {
+        return fail("mipmaps"&);
+    }
+    println(f"upload test passed, errors: {device.errors()}");
+    return .ok;
+};

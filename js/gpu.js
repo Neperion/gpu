@@ -365,6 +365,7 @@ export class Gpu {
                 },
                 texture_extent: (texture) => texture,       // (its width, height and depthOrArrayLayers)
                 texture_format_name: (texture, name) => give(texture.format, name),
+                mip_level_count: (texture) => texture.mipLevelCount,
                 finish_commands: (encoder) => encoder.finish(),
                 copy_buffer_to_buffer: (encoder, source, sourceOffset, dest, destOffset, size) => encoder.copyBufferToBuffer(source, sourceOffset, dest, destOffset, size),
                 copy_buffer_to_texture: (encoder, source, dest, size) => encoder.copyBufferToTexture(source, dest, size),
