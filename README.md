@@ -244,6 +244,48 @@ off by default. `instance.report()` counts the objects wgpu holds, to find
 leaks, and `adapter.info(buffer)` gives the adapter's vendor, architecture,
 name, driver, PCI ids, kind and subgroup sizes.
 
+### Look work: reloading shaders, checked struct layouts
+
+`gpu.ShaderWatch` watches a module's files and gives a new module once
+one changed and the WGSL compiles, so a change shows in a moment instead
+of after a restart (the desktop's; a page has no files). A change is
+found by the files' text, not their times, so two saves within a second
+both count (Windows keeps file times in whole seconds):
+
+```nox
+watch := gpu.ShaderWatch.new("world"&, ["shaders/common.wgsl"&, "shaders/lighting.wgsl"&]&);
+world := watch mut&.load(s, a, device)? orelse return .no_shader;
+// each frame (it looks at the files every quarter of a second):
+if watch mut&.reload(s, a, device)? => fresh: {
+    lighting_coming = device.compute_pipeline_start(.{ .module = fresh, .entry = "light"& });
+    ...                                    // swap when it comes, then drop the old ones
+}
+```
+
+A broken change is printed (by file and line) and gives nothing: the
+program keeps drawing with what it has.
+
+`gpu.check_layout(T, WGSL, "Name")` checks, while the program compiles,
+that the Nox struct `T` has each member of the WGSL struct `Name` at the
+same byte and of the same size (WGSL's layout rules: a `vec3f` aligned to
+16, arrays strided by their element's alignment, `@align` and `@size`),
+and stops the build at the first that differs:
+
+```nox
+SHADER := builtin.read_file("shaders/frame.wgsl");
+Frame := struct.ordered { view: [4][4]f32, sun: [3]f32, time: f32, lights: [2]Light };
+gpu.check_layout(Frame, SHADER, "Frame");     // at the top level: runs while compiling
+```
+
+```
+error: gpu.check_layout: Light.color: 16 bytes in WGSL but 12 in Nox
+```
+
+Fields are matched by name; a field named `_...` is padding; a struct
+field or an array of structs is checked against its member's struct; a
+runtime-sized array at the end needs no field. `gpu.layout_difference`
+is the same check as a value, for a shader read at run time.
+
 ### GPU timers
 
 ```nox
@@ -328,6 +370,8 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, a render pipeline, one that fails; `-- --backend NAME` |
+| `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
+| `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe

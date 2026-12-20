@@ -40,6 +40,7 @@ builtin := import("builtin");
 // The backend: a page's WebGPU, or wgpu-native.
 web := builtin.target.arch == .wasm32 and builtin.target.os == .freestanding;
 impl := import("web.nox") if web else import("native.nox");
+layout := import("layout.nox");
 
 export {
     Error,
@@ -77,9 +78,17 @@ export {
     ShaderMessage,
     ShaderMessages,
     MessageKind,
+    ShaderWatch,
     AdapterInfo,
     AdapterKind,
     Report,
+    // struct layouts checked against WGSL's
+    check_layout,
+    layout_difference,
+    LayoutDifference,
+    LayoutProblem,
+    WgslLayout,
+    wgsl_type_layout,
     // descriptors and the values in them
     InstanceOptions,
     Backend,
@@ -169,6 +178,12 @@ export {
 
 backend := impl;
 is_web := web;
+check_layout := layout.check_layout;
+layout_difference := layout.layout_difference;
+LayoutDifference := layout.LayoutDifference;
+LayoutProblem := layout.LayoutProblem;
+WgslLayout := layout.WgslLayout;
+wgsl_type_layout := layout.wgsl_type_layout;
 
 // ------------------------------------------------------------ errors
 
@@ -977,6 +992,138 @@ ShaderModule.drop := proc(self: Self) {
     if self.source? => source: {
         source.free();
     }
+};
+
+// ------------------------------------------------------------ shaders reloaded while the program runs
+
+// Shader files watched for changes, so that look work shows in a moment
+// instead of after a restart (the desktop's: a page has no files). `load`
+// makes the module of the files as they are; each frame, `reload` looks
+// (at most every `every` nanoseconds) whether one of them changed, and
+// gives the new module once they did and it compiles; the program then
+// makes its pipelines again (`compute_pipeline_start` keeps the frames
+// coming meanwhile) and drops the old ones. A module with an error is
+// printed as usual and dropped: the program keeps the one it has.
+//
+//   watch := gpu.ShaderWatch.new("world"&, ["shaders/common.wgsl"&, "shaders/lighting.wgsl"&]&);
+//   world := watch mut&.load(s, a, device)? orelse return .no_shader;
+//   ...each frame:
+//   if watch mut&.reload(s, a, device)? => fresh: {
+//       light_coming = device.compute_pipeline_start(.{ .module = fresh, .entry = "light"& });
+//       ...
+//   }
+//
+// The paths (and the label) must live as long as the watch.
+WATCHED := 32;
+
+ShaderWatch := struct {
+    label: *str,
+    paths: *[]*str,
+    every: u64 = 250_000_000,            // how often `reload` looks at the files, in nanoseconds
+    // each file's text, hashed: what tells a change (a file's time can't:
+    // Windows gives it in whole seconds)
+    hashes: [WATCHED]u64 = [0].repeat(WATCHED),
+    checked: ?i64 = null,
+};
+
+ShaderWatch.new := proc(label: *str, paths: *[]*str) -> Self {
+    if paths.len > WATCHED {
+        std.panic("gpu: ShaderWatch watches at most 32 files");
+    }
+    return .{ .label = label, .paths = paths };
+};
+
+// Whether a file's text changed since it was last looked at (noting how
+// it is now). A file that can't be read counts as unchanged.
+ShaderWatch.changed := proc(this: *mut Self, s: std.Stream, a: std.mem.Allocator) -> bool {
+    changed := false;
+    for path: in this*.paths, i: usize in 0.. {
+        switch std.fs.read_file(s, a, path*) {
+            .ok => bytes: do {
+                h := std.hash.bytes(bytes);
+                a.free(bytes);
+                if h != this*.hashes[i] {
+                    this*.hashes[i] = h;
+                    changed = true;
+                }
+            }
+            .err do { }
+        }
+    }
+    return changed;
+};
+
+// The module of the files as they are now, or null when one can't be read
+// or the WGSL has an error (both are printed).
+ShaderWatch.load := proc(this: *mut Self, s: std.Stream, a: std.mem.Allocator, device: Device) -> ?ShaderModule {
+    if !std.os.has_files {
+        return null;
+    }
+    _ = this.changed(s, a);
+    this*.checked = s.now(.monotonic);
+    parts: [WATCHED]ShaderPart = undefined;
+    raw: [WATCHED]*mut []u8 = undefined;
+    n: usize = 0;
+    ok := true;
+    for path: in this*.paths {
+        switch std.fs.read_file(s, a, path*) {
+            .ok => bytes: do {
+                switch (*str).parse(bytes) {
+                    .ok => text: do {
+                        parts[n] = .{ .name = path*, .wgsl = text };
+                        raw[n] = bytes;
+                        n += 1;
+                    }
+                    .err do {
+                        eprintln(f"gpu: {path*}: not UTF-8 text");
+                        a.free(bytes);
+                        ok = false;
+                    }
+                }
+            }
+            .err => e: do {
+                eprintln(f"gpu: can't read {path*}: {e.describe()}");
+                ok = false;
+            }
+        }
+    }
+    module: ?ShaderModule = null;
+    if ok {
+        module = device.shader_parts(this*.label, parts&[0..n]);
+    }
+    for bytes: in raw&[0..n] {
+        a.free(bytes*);
+    }
+    made := module? orelse return null;
+    found := made.messages(s, a).ok orelse return made;
+    defer found mut&.drop(a);
+    for m: in found.items {
+        if m*.kind == .error {
+            made.drop();
+            return null;
+        }
+    }
+    return made;
+};
+
+// A new module once a watched file has changed and its WGSL compiles,
+// else null: call it each frame (it looks at the files at most every
+// `every` nanoseconds).
+ShaderWatch.reload := proc(this: *mut Self, s: std.Stream, a: std.mem.Allocator, device: Device) -> ?ShaderModule {
+    if !std.os.has_files {
+        return null;
+    }
+    now := s.now(.monotonic);
+    if this*.checked? => then: {
+        if now - then < i64.from(this*.every) {
+            return null;
+        }
+    }
+    this*.checked = now;
+    if !this.changed(s, a) {
+        return null;
+    }
+    return this.load(s, a, device);
 };
 
 MessageKind := union { error:, warning:, info: };
