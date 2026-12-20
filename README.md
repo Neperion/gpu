@@ -339,6 +339,41 @@ mipmaps mut&.make(picture);             // or .record(encoder, picture)
 compressed). gpu has no staging ring of its own: `queue.write` and
 `queue.write_texture` already copy through wgpu's and the browser's.
 
+### Render bundles, multi-draw, pipeline statistics
+
+```nox
+// recorded once, played each frame
+recorder := device.bundle_encoder(.{ .colors = [gpu.TextureFormat{ .bgra8unorm }]&, .depth_stencil = .depth24plus });
+recorder.set_pipeline(terrain);
+recorder.set_bind_group(0, world);
+recorder.set_vertex_buffer(0, chunks);
+recorder.draw(vertices);
+scene := recorder.finish("scene"&);
+pass.execute_bundles([scene]&);
+
+pass.multi_draw_indirect(args, 0, 64);                        // 64 draws, 16 bytes each
+pass.multi_draw_indirect_count(args, 0, counts, 0, 64);       // as many as a compute pass wrote
+
+// how many invocations a pass ran (the desktop: `.pipeline_statistics`)
+set := device.query_set(.{ .kind = .pipeline_statistics, .count = 1,
+    .statistics = [gpu.PipelineStatistic{ .fragment_shader_invocations }]& });
+pass.begin_statistics(set, 0); ... pass.end_statistics();
+encoder.resolve_query_set(set, 0, 1, resolved, 0);           // a u64 per statistic
+```
+
+A page draws `multi_draw_indirect`'s draws one by one; the count buffer
+and statistics are wgpu-native's alone (`Device.has` says).
+
+### Checking WGSL before running
+
+```sh
+nox run tools/wgsl_check.nox -- shaders/common.wgsl+shaders/lighting.wgsl shaders/gen.wgsl
+```
+
+Each argument is a module (`+` joins files, as `shader_parts`). Errors
+name their file and line; the exit code is 1 when there are any, so a
+build script or CI can stop on them.
+
 ### GPU timers
 
 ```nox
@@ -427,6 +462,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a transient depth attachment (each where the engine has it) |
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
+| `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
@@ -453,10 +489,12 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - `build.nox`: wgpu-native, a release for each desktop system.
 - `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
+- `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
 
 ## Not yet
 
-- Render bundles, external (video) textures. A cache of compiled
-  pipelines kept between runs (wgpu-native's C API has none yet; for now
-  the driver's own cache keeps them).
+- External (video) textures and pictures copied straight from a page's
+  images.
+- A cache of compiled pipelines kept between runs (wgpu-native's C API
+  has none yet; for now the driver's own cache keeps them).
 - GPU code written in Nox instead of WGSL.
