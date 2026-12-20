@@ -50,10 +50,23 @@ WIDE := "@group(0) @binding(0) var<storage, read_write> out: array<u32, 4>;\n@co
 
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
-    instance := gpu.Instance.new();
+    // `-- dx12` (or vulkan, ...): that backend only
+    options: gpu.InstanceOptions = .{ };
+    args := std.process.args();
+    if args.len > 1 {
+        for v: in gpu.Backend.variants {
+            if (*str).from(args[1]*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
     defer instance.drop();
     adapter := try instance.adapter(s, .{ });
     defer adapter.drop();
+    println(f"backend: {adapter.backend().tag_name()}");
     textures := adapter.has(.texture_binding_array) and adapter.has(.sampled_texture_and_storage_buffer_array_non_uniform_indexing);
     buffers := adapter.has(.buffer_binding_array) and adapter.has(.storage_resource_binding_array);
     wide := adapter.has(.shader_int64) and adapter.has(.shader_f64);
