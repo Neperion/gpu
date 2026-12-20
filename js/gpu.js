@@ -158,6 +158,25 @@ export class Gpu {
                     if (desc.fragment) stage(desc.fragment);
                     return device.createRenderPipeline(desc);
                 },
+                create_compute_pipeline_async(device, desc, word, out) {
+                    stage(desc.compute);
+                    device.createComputePipelineAsync(desc).then(
+                        (pipeline) => self.answer(word, DONE, out, pipeline),
+                        (e) => {
+                            self.log(`gpu: pipeline ${desc.label}: ${e.message ?? e}`);
+                            self.answer(word, FAILED);
+                        });
+                },
+                create_render_pipeline_async(device, desc, word, out) {
+                    stage(desc.vertex);
+                    if (desc.fragment) stage(desc.fragment);
+                    device.createRenderPipelineAsync(desc).then(
+                        (pipeline) => self.answer(word, DONE, out, pipeline),
+                        (e) => {
+                            self.log(`gpu: pipeline ${desc.label}: ${e.message ?? e}`);
+                            self.answer(word, FAILED);
+                        });
+                },
                 create_query_set: (device, desc) => device.createQuerySet(desc),
                 create_command_encoder: (device, label) => device.createCommandEncoder({ label }),
                 layout_of: (pipeline, index) => pipeline.getBindGroupLayout(index),
