@@ -750,10 +750,11 @@ DeviceError := struct { kind: ErrorKind, message: *str };
 //   message: [512]u8 = undefined;
 //   if try device.pop_error_scope(s, message mut&[..]) => e: { ...smaller... }
 //
-// On the desktop the scopes belong to the device, not to the thread: a
-// pipeline made in the background meanwhile (`compute_pipeline_start`)
-// reports into them too. wgpu-native makes no `.internal` errors, so such
-// a scope catches nothing there.
+// On the desktop the scopes belong to the thread that pushed them: they
+// catch only its own calls' errors, not other threads' (nor those of a
+// pipeline made in the background, `compute_pipeline_start`, on a thread
+// of its own). wgpu-native makes no `.internal` errors, so such a scope
+// catches nothing there.
 Device.push_error_scope := proc(self: Self, kind: ErrorKind) {
     impl.device_push_scope(self.raw, kind);
 };
