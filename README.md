@@ -248,7 +248,9 @@ name, driver, PCI ids, kind and subgroup sizes.
 
 `gpu.ShaderWatch` watches a module's files and gives a new module once
 one changed and the WGSL compiles, so a change shows in a moment instead
-of after a restart (the desktop's; a page has no files):
+of after a restart (the desktop's; a page has no files). A change is
+found by the files' text, not their times, so two saves within a second
+both count (Windows keeps file times in whole seconds):
 
 ```nox
 watch := gpu.ShaderWatch.new("world"&, ["shaders/common.wgsl"&, "shaders/lighting.wgsl"&]&);
