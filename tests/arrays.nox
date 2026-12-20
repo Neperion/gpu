@@ -1,0 +1,147 @@
+// Binding arrays and the wider number types, each where the adapter has
+// them (the desktop's; a page has none and says so):
+// - four textures in one `binding_array`, picked per invocation,
+// - two storage buffers in one `binding_array`,
+// - i64 and f64 sums in a compute shader.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+// Runs `entry` of `source` over 4 invocations with `layout` and `group`'s
+// entries, and gives what it wrote to the 4 u32s at binding 0 of group 0.
+run := proc(s: std.Stream, device: gpu.Device, source: *str, entries: *[]gpu.LayoutEntry, binds: *[]gpu.BindGroupEntry, out: gpu.Buffer) -> Result(gpu.Error, [4]u32) {
+    module := device.shader("arrays"&, source);
+    defer module.drop();
+    layout := device.bind_group_layout("arrays"&, entries);
+    defer layout.drop();
+    pipeline_layout := device.pipeline_layout("arrays"&, [layout]&);
+    defer pipeline_layout.drop();
+    pipeline := device.compute_pipeline(.{ .label = "arrays"&, .layout = pipeline_layout, .module = module });
+    defer pipeline.drop();
+    group := device.bind_group("arrays"&, layout, binds);
+    defer group.drop();
+    readback := device.buffer(.{ .size = 16, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer readback.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass(.{ });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group);
+    pass.dispatch(1, 1, 1);
+    pass.end();
+    encoder.copy_buffer_to_buffer(out, 0, readback, 0, 16);
+    device.queue.submit([encoder.finish()]&);
+    try readback.map(s, .read);
+    got: [4]u32 = undefined;
+    readback.read(0, std.mem.bytes_of(got mut&[..]));
+    readback.unmap();
+    return got;
+};
+
+TEXTURES := "@group(0) @binding(0) var<storage, read_write> out: array<u32, 4>;\n@group(0) @binding(1) var pictures: binding_array<texture_2d<f32>, 4>;\n@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {\n    // reversed, so each invocation reads another texture than its own index\n    let t = textureLoad(pictures[3u - i], vec2u(0u, 0u), 0);\n    out[i] = u32(round(t.r * 255.0));\n}\n";
+
+BUFFERS := "@group(0) @binding(0) var<storage, read_write> out: array<u32, 4>;\nstruct Part { v: array<u32, 4> }\n@group(0) @binding(1) var<storage, read> parts: binding_array<Part, 2>;\n@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {\n    out[i] = parts[0].v[i] * 100u + parts[1].v[i];\n}\n";
+
+WIDE := "@group(0) @binding(0) var<storage, read_write> out: array<u32, 4>;\n@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {\n    // 2^40 + i, an i64 sum that doesn't fit 32 bits, halved back\n    let big: i64 = (i64(1) << 40) + i64(i);\n    out[i] = u32((big - (i64(1) << 40)) * 2);\n    if (i == 3u) {\n        let x: f64 = f64(1.0) / f64(3.0);\n        // 1/3 to 15 digits: f32 would give 333333343\n        out[3] = u32(x * f64(1000000000.0));\n    }\n}\n";
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    textures := adapter.has(.texture_binding_array) and adapter.has(.sampled_texture_and_storage_buffer_array_non_uniform_indexing);
+    buffers := adapter.has(.buffer_binding_array) and adapter.has(.storage_resource_binding_array);
+    wide := adapter.has(.shader_int64) and adapter.has(.shader_f64);
+    wanted: [7]gpu.Feature = undefined;
+    n: usize = 0;
+    if textures {
+        wanted[n] = .texture_binding_array; n += 1;
+        wanted[n] = .sampled_texture_and_storage_buffer_array_non_uniform_indexing; n += 1;
+    }
+    if buffers {
+        wanted[n] = .buffer_binding_array; n += 1;
+        wanted[n] = .storage_resource_binding_array; n += 1;
+    }
+    if wide {
+        wanted[n] = .shader_int64; n += 1;
+        wanted[n] = .shader_f64; n += 1;
+    }
+    // binding arrays need room for their slots: the adapter's limit
+    limits := gpu.Limits{ };
+    limits.max_binding_array_elements_per_shader_stage = adapter.limits().max_binding_array_elements_per_shader_stage;
+    device := try adapter.device(s, .{ .label = "arrays"&, .features = wanted&[0..n], .limits = limits });
+    defer device.drop();
+    out := device.buffer(.{ .size = 16, .usage = .{ .storage = true, .copy_src = true } });
+    defer out.drop();
+    stages: gpu.ShaderStages = .{ .compute = true };
+    passed: usize = 0;
+
+    if textures {
+        pictures: [4]gpu.Texture = undefined;
+        views: [4]gpu.TextureView = undefined;
+        for p: in pictures mut&[..], v: in views mut&[..], k: usize in 0.. {
+            value: u8 = u8.from(10 * (k + 1));
+            texel := [value, 0, 0, 255];
+            p* = device.texture_with(.{ .size = .{ .width = 1, .height = 1 }, .format = .rgba8unorm, .usage = .{ .texture_binding = true } }, texel&[..]);
+            v* = p*.view();
+        }
+        got := try run(s, device, TEXTURES&, [
+            gpu.LayoutEntry.buffer(0, stages, .storage),
+            gpu.LayoutEntry{ .binding = 1, .visibility = stages, .resource = .{ .texture = .{ } }, .count = 4 },
+        ]&, [gpu.BindGroupEntry.buffer(0, out), gpu.BindGroupEntry.views(1, views&[..])]&, out);
+        for v: in views&[..] { v*.drop() }
+        for p: in pictures&[..] { p*.drop() }
+        if got[0] != 40 or got[1] != 30 or got[2] != 20 or got[3] != 10 {
+            println(f"got {got[0]} {got[1]} {got[2]} {got[3]}");
+            return fail("texture binding array"&);
+        }
+        println("texture binding array: 4 textures, each read by another invocation");
+        passed += 1;
+    } else {
+        println("texture binding arrays: not on this adapter (skipped)");
+    }
+
+    if buffers {
+        first := [u32.from(1), 2, 3, 4];
+        second := [u32.from(5), 6, 7, 8];
+        a := device.buffer_with("first"&, .{ .storage = true }, std.mem.as_bytes(first&));
+        defer a.drop();
+        b := device.buffer_with("second"&, .{ .storage = true }, std.mem.as_bytes(second&));
+        defer b.drop();
+        parts := [a, b];
+        got := try run(s, device, BUFFERS&, [
+            gpu.LayoutEntry.buffer(0, stages, .storage),
+            gpu.LayoutEntry{ .binding = 1, .visibility = stages, .resource = .{ .buffer = .{ .kind = .read_only_storage } }, .count = 2 },
+        ]&, [gpu.BindGroupEntry.buffer(0, out), gpu.BindGroupEntry.buffers(1, parts&[..])]&, out);
+        if got[0] != 105 or got[1] != 206 or got[2] != 307 or got[3] != 408 {
+            println(f"got {got[0]} {got[1]} {got[2]} {got[3]}");
+            return fail("buffer binding array"&);
+        }
+        println("buffer binding array: 2 storage buffers in one binding");
+        passed += 1;
+    } else {
+        println("buffer binding arrays: not on this adapter (skipped)");
+    }
+
+    if wide {
+        got := try run(s, device, WIDE&, [gpu.LayoutEntry.buffer(0, stages, .storage)]&, [gpu.BindGroupEntry.buffer(0, out)]&, out);
+        if got[0] != 0 or got[1] != 2 or got[2] != 4 or got[3] != 333333333 {
+            println(f"got {got[0]} {got[1]} {got[2]} {got[3]}");
+            return fail("i64 and f64"&);
+        }
+        println("i64 and f64: 2^40 sums and 1/3 to 9 digits");
+        passed += 1;
+    } else {
+        println("i64/f64: not on this adapter (skipped)");
+    }
+    if device.errors() != 0 {
+        return fail("errors on the device"&);
+    }
+    println(f"arrays test passed ({passed} of 3 parts ran), errors: 0");
+    return .ok;
+};

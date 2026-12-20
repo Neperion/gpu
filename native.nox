@@ -626,10 +626,10 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
         limits = limits_to(l&);
         native.chain.sType = w.WGPUSType_NativeLimits;
         native.maxImmediateSize = l.max_immediate_size;
-        // the others "undefined", so wgpu keeps its defaults: a zero here
+        // this one "undefined", so wgpu keeps its default: a zero here
         // gave Direct3D 12 a descriptor heap of no views, and a crash
         native.maxNonSamplerBindings = u32.max;
-        native.maxBindingArrayElementsPerShaderStage = u32.max;
+        native.maxBindingArrayElementsPerShaderStage = l.max_binding_array_elements_per_shader_stage;
         limits.nextInChain = native.chain mut&;
         desc.requiredLimits = limits&;
     }
@@ -835,6 +835,7 @@ limits_from := proc(l: *w.WGPULimits, native: *w.WGPUNativeLimits) -> gpu.Limits
         .max_compute_workgroup_size_z = l*.maxComputeWorkgroupSizeZ,
         .max_compute_workgroups_per_dimension = l*.maxComputeWorkgroupsPerDimension,
         .max_immediate_size = native*.maxImmediateSize,
+        .max_binding_array_elements_per_shader_stage = native*.maxBindingArrayElementsPerShaderStage,
     };
 };
 
@@ -1121,13 +1122,21 @@ ENTRIES := 64;
 
 device_bind_group_layout := proc(d: Device, label: *str, entries: *[]gpu.LayoutEntry) -> BindGroupLayout {
     out: [ENTRIES]w.WGPUBindGroupLayoutEntry;
+    counts: [ENTRIES]w.WGPUBindGroupLayoutEntryExtras;
     if entries.len > ENTRIES {
         std.panic("gpu: more than 64 entries in a bind group layout");
     }
-    for e: in entries, o: in out mut&[0..entries.len] {
+    for e: in entries, o: in out mut&[0..entries.len], c: in counts mut&[0..entries.len] {
         o* = std.mem.zeroes(w.WGPUBindGroupLayoutEntry);
         o*.binding = e*.binding;
         o*.visibility = e*.visibility.bits();
+        if e*.count > 0 {
+            // a binding array: wgpu-native's own count
+            c* = std.mem.zeroes(w.WGPUBindGroupLayoutEntryExtras);
+            c*.chain.sType = w.WGPUSType.from(w.WGPUSType_BindGroupLayoutEntryExtras);
+            c*.count = e*.count;
+            o*.nextInChain = c*.chain mut&;
+        }
         switch e*.resource {
             .buffer => b: do {
                 o*.buffer.@"type" = BUFFER_BINDING_TYPE[gpu.BufferBindingType.tag_of(b.kind)];
@@ -1179,12 +1188,29 @@ pipeline_layout_drop := proc(l: PipelineLayout) {
 
 device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entries: *[]gpu.BindGroupEntry) -> BindGroup {
     out: [ENTRIES]w.WGPUBindGroupEntry;
+    arrays: [ENTRIES]w.WGPUBindGroupEntryExtras;
     if entries.len > ENTRIES {
         std.panic("gpu: more than 64 entries in a bind group");
     }
-    for e: in entries, o: in out mut&[0..entries.len] {
+    // the raw handles of binding arrays, all in one list
+    a := std.heap.allocator;
+    total: usize = 0;
+    for e: in entries {
+        switch e*.resource {
+            .buffers => list: do { total += list.len }
+            .samplers => list: do { total += list.len }
+            .views => list: do { total += list.len }
+            else { }
+        }
+    }
+    handles := a.alloc(usize, total).ok orelse std.panic("gpu: no memory for a bind group's arrays");
+    defer a.free(handles);
+    at: usize = 0;
+    for e: in entries, o: in out mut&[0..entries.len], x: in arrays mut&[0..entries.len] {
         o* = std.mem.zeroes(w.WGPUBindGroupEntry);
         o*.binding = e*.binding;
+        x* = std.mem.zeroes(w.WGPUBindGroupEntryExtras);
+        x*.chain.sType = w.WGPUSType.from(w.WGPUSType_BindGroupEntryExtras);
         switch e*.resource {
             .buffer => r: do {
                 o*.buffer = r.buffer.raw;
@@ -1193,6 +1219,28 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
             }
             .sampler => s: do { o*.sampler = s.raw }
             .view => v: do { o*.textureView = v.raw }
+            .buffers => list: do {
+                for b: in list, i: usize in 0.. { handles[at + i]* = usize.from(b*.raw) }
+                x*.buffers = ([*]w.WGPUBuffer).from(handles[at..].ptr);
+                x*.bufferCount = list.len;
+                o*.size = 0;                 // (each whole: wgpu-native's 0, not WHOLE_SIZE)
+                o*.nextInChain = x*.chain mut&;
+                at += list.len;
+            }
+            .samplers => list: do {
+                for s: in list, i: usize in 0.. { handles[at + i]* = usize.from(s*.raw) }
+                x*.samplers = ([*]w.WGPUSampler).from(handles[at..].ptr);
+                x*.samplerCount = list.len;
+                o*.nextInChain = x*.chain mut&;
+                at += list.len;
+            }
+            .views => list: do {
+                for v: in list, i: usize in 0.. { handles[at + i]* = usize.from(v*.raw) }
+                x*.textureViews = ([*]w.WGPUTextureView).from(handles[at..].ptr);
+                x*.textureViewCount = list.len;
+                o*.nextInChain = x*.chain mut&;
+                at += list.len;
+            }
         }
     }
     return w.wgpuDeviceCreateBindGroup(d, w.WGPUBindGroupDescriptor{ .nextInChain = null, .label = view(label), .layout = layout, .entryCount = entries.len, .entries = out[&] }&);
@@ -2210,6 +2258,14 @@ FEATURE := [
     w.WGPUFeatureName.from(w.WGPUNativeFeature_Immediates),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineStatisticsQuery),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_MultiDrawIndirectCount),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_TextureBindingArray),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_BufferBindingArray),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_StorageResourceBindingArray),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_PartiallyBoundBindingArray),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_SampledTextureAndStorageBufferArrayNonUniformIndexing),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_UniformBufferAndStorageTextureArrayNonUniformIndexing),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_ShaderF64),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_ShaderInt64),
 ];
 NO_FEATURE := w.WGPUFeatureName.from(0);
 COMPONENT := [

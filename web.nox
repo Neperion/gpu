@@ -1079,6 +1079,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
             }
             .sampler => s: do { resource = .{ .sampler = s.raw } }
             .view => v: do { resource = .{ .view = v.raw } }
+            else { std.panic("gpu: binding arrays are the desktop's (a page has none)") }
         }
         out* = .{ .binding = e*.binding, .resource = resource };
     }
@@ -1937,4 +1938,12 @@ FEATURE := [
     "immediates"&,                       // not a WebGPU feature: gpu.js answers from WGSL's immediate_address_space
     ""&,                                 // pipeline statistics: the desktop's
     ""&,                                 // multi-draw with a count buffer: the desktop's
+    ""&,                                 // texture binding arrays: the desktop's
+    ""&,                                 // buffer binding arrays: the desktop's
+    ""&,                                 // storage binding arrays: the desktop's
+    ""&,                                 // partly bound arrays: the desktop's
+    ""&,                                 // non-uniform indexing: the desktop's
+    ""&,                                 // non-uniform indexing: the desktop's
+    ""&,                                 // f64: the desktop's
+    ""&,                                 // i64/u64: the desktop's
 ];

@@ -379,6 +379,33 @@ encoder.resolve_query_set(set, 0, 1, resolved, 0);           // a u64 per statis
 A page draws `multi_draw_indirect`'s draws one by one; the count buffer
 and statistics are wgpu-native's alone (`Device.has` says).
 
+### Binding arrays, f64 and 64-bit ints
+
+On the desktop a binding can hold an array of textures, buffers or samplers
+(`binding_array<texture_2d<f32>, 64>` in WGSL): give its `LayoutEntry` a
+`.count`, and its `BindGroupEntry` the list (`BindGroupEntry.views`,
+`.buffers`, `.samplers`; buffers are bound whole).
+
+```nox
+layout := device.bind_group_layout("materials"&, [
+    gpu.LayoutEntry{ .binding = 0, .visibility = .{ .fragment = true }, .resource = .{ .texture = .{ } }, .count = 64 },
+]&);
+group := device.bind_group("materials"&, layout, [gpu.BindGroupEntry.views(0, views&[..])]&);
+```
+
+The device needs `.texture_binding_array` (or `.buffer_binding_array`;
+`.storage_resource_binding_array` too for storage ones),
+`.sampled_texture_and_storage_buffer_array_non_uniform_indexing` to pick
+a slot per pixel or invocation, and room for the slots:
+`Limits.max_binding_array_elements_per_shader_stage` (0 unless asked for;
+`adapter.limits()` has the most). `.partially_bound_binding_array` lets a
+group leave slots no shader reads unset.
+
+`.shader_f64` and `.shader_int64` give WGSL `f64`, `i64` and `u64`
+(arithmetic, not 64-bit atomics: wgpu-native v29 has no
+`atomicMin/Max` on them). Pages have none of these: browsers' WebGPU has
+no binding arrays or 64-bit types yet.
+
 ### Checking WGSL before running
 
 ```sh
@@ -478,6 +505,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a transient depth attachment (each where the engine has it) |
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
+| `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
@@ -515,4 +543,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   driver's cache keeps them on Vulkan (a warm start of Roamstead's 21
   pipelines: about 0.1 s on an RTX 4070 SUPER); Direct3D 12 compiles
   again at every start. See docs/pipeline-cache/ for the route.
+- Ray queries: wgpu-native v29 has the feature, but no calls to build the
+  acceleration structures they search.
+- 64-bit atomic min and max (not in wgpu-native v29).
 - GPU code written in Nox instead of WGSL.
