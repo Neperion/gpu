@@ -631,6 +631,10 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
         limits = limits_to(l&);
         native.chain.sType = w.WGPUSType_NativeLimits;
         native.maxImmediateSize = l.max_immediate_size;
+        // the others "undefined", so wgpu keeps its defaults: a zero here
+        // gave Direct3D 12 a descriptor heap of no views, and a crash
+        native.maxNonSamplerBindings = u32.max;
+        native.maxBindingArrayElementsPerShaderStage = u32.max;
         limits.nextInChain = native.chain mut&;
         desc.requiredLimits = limits&;
     }
