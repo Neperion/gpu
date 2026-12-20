@@ -61,8 +61,6 @@ export {
     PipelineLayout,
     BindGroup,
     ComputePipeline,
-    PipelineCache,
-    PipelineCacheDescriptor,
     RenderPipeline,
     CommandEncoder,
     CommandBuffer,
@@ -450,7 +448,6 @@ Feature := union {
     // the desktop's own (wgpu-native), never in a page
     pipeline_statistics:,                // QueryType.pipeline_statistics
     multi_draw_indirect_count:,          // `RenderPass.multi_draw_indirect_count`
-    pipeline_cache:,                     // `Device.pipeline_cache`: compiled pipelines kept between runs
 };
 
 // What an adapter must be able to do: `.core` is all of WebGPU;
@@ -1614,86 +1611,9 @@ ComputePipelineDescriptor := struct {
     module: ShaderModule,
     entry: ?*str = null,                 // null: the module's only compute entry point
     constants: *[]Constant = std.mem.empty(Constant),
-    cache: ?PipelineCache = null,        // reads and adds to it (`Device.pipeline_cache`)
 };
 
 ComputePipeline := struct { raw: impl.ComputePipeline };
-
-// ------------------------------------------------------------ pipeline cache
-
-// Compiled pipelines kept between runs, so the next start skips the
-// compiling. Vulkan keeps the driver's pipeline cache; Direct3D 12 the
-// compiled shaders (DXIL), which spares DXC its rerun, the slow part of a
-// warm start there. Give a pipeline the cache in its descriptor's `.cache`,
-// and save `data` when the pipelines are made; next time start from it:
-//
-//   cache := device.pipeline_cache_file(s, a, "pipelines.bin"&);   // null: none here
-//   p := device.compute_pipeline(.{ .module = m, .cache = cache });
-//   if cache? => c: { _ = c.save(s, a, "pipelines.bin"&); }
-//
-// Needs `Feature.pipeline_cache` on the device: the desktop's, with
-// gpu's own build of wgpu-native (see README). Not on Metal or GL. A page
-// has none (the browser keeps its own). Data from another GPU, driver or
-// wgpu-native version is passed over (`fallback`), never an error.
-PipelineCacheDescriptor := struct {
-    label: *str = ""&,
-    data: *[]u8 = std.mem.empty(u8),     // an earlier `PipelineCache.data`, or none
-    fallback: bool = true,               // data that doesn't fit: start empty (false: an error)
-};
-
-PipelineCache := struct { raw: impl.PipelineCache };
-
-// null where there is no cache: a page, a device without `Feature.pipeline_cache`.
-Device.pipeline_cache := proc(self: Self, d: PipelineCacheDescriptor) -> ?PipelineCache {
-    if !self.has(.pipeline_cache) {
-        return null;
-    }
-    raw := impl.device_pipeline_cache(self.raw, d&)? orelse return null;
-    return PipelineCache{ .raw = raw };
-};
-
-// `pipeline_cache` from a file `save` wrote; a missing file starts empty.
-Device.pipeline_cache_file := proc(self: Self, s: std.Stream, a: std.mem.Allocator, path: *[]u8) -> ?PipelineCache {
-    if !self.has(.pipeline_cache) {
-        return null;
-    }
-    if std.os.has_files {
-        switch std.fs.read_file(s, a, path) {
-            .ok => bytes: do {
-                c := self.pipeline_cache(.{ .label = "pipeline cache"&, .data = bytes });
-                a.free(bytes);
-                return c;
-            }
-            .err do { }
-        }
-    }
-    return self.pipeline_cache(.{ .label = "pipeline cache"& });
-};
-
-// What the cache holds now (allocated with `a`; empty when nothing yet).
-PipelineCache.data := proc(self: Self, a: std.mem.Allocator) -> *mut []u8 {
-    return impl.pipeline_cache_data(self.raw, a);
-};
-
-// Writes `data` to the file; false when it can't be written.
-PipelineCache.save := proc(self: Self, s: std.Stream, a: std.mem.Allocator, path: *[]u8) -> bool {
-    if !std.os.has_files {
-        return false;
-    }
-    bytes := self.data(a);
-    defer a.free(bytes);
-    if bytes.len == 0 {
-        return false;
-    }
-    switch std.fs.write_file(s, path, bytes) {
-        .ok do { return true; }
-        .err do { return false; }
-    }
-};
-
-PipelineCache.drop := proc(self: Self) {
-    impl.pipeline_cache_drop(self.raw);
-};
 
 Device.compute_pipeline := proc(self: Self, d: ComputePipelineDescriptor) -> ComputePipeline {
     return .{ .raw = impl.device_compute_pipeline(self.raw, d&) };
@@ -1797,7 +1717,6 @@ RenderPipelineDescriptor := struct {
     depth_stencil: ?DepthStencilState = null,
     multisample: MultisampleState = .{ },
     fragment: ?FragmentState = null,
-    cache: ?PipelineCache = null,        // as ComputePipelineDescriptor's
 };
 
 RenderPipeline := struct { raw: impl.RenderPipeline };

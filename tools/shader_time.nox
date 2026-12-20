@@ -1,7 +1,7 @@
 // shader_time: how long a program's WGSL takes to become pipelines, the
 // part of loading that happens again at every start.
 //
-//   nox run tools/shader_time.nox -- [--backend NAME] [--parallel] [--fresh] [--only NAME,...] [--cache FILE] MODULE...
+//   nox run tools/shader_time.nox -- [--backend NAME] [--parallel] [--fresh] [--only NAME,...] MODULE...
 //
 // Each MODULE is one shader module: a .wgsl file, or files joined with
 // `+`, read and put together in that order (as a program that glues its
@@ -9,8 +9,6 @@
 // those whose names start with one of the NAMEs. Pipelines are made one
 // after another, or with `--parallel` all at once in the background
 // (`compute_pipeline_start`). `--backend` is vulkan, dx12, metal or gl.
-// `--cache FILE` makes them with a pipeline cache read from FILE (when
-// there) and saves it there after: a second run shows the warm start.
 //
 // The driver keeps its own cache of what it compiled, so the first run
 // after a shader changes is the slow one; run twice to see both.
@@ -108,7 +106,6 @@ main := proc() -> Result(gpu.Error) {
     parallel := false;
     fresh := false;
     only: *str = ""&;
-    cache_path: *str = ""&;
     sources: List(*str) = .{ };
     labels: List(*str) = .{ };
     args := std.process.args();
@@ -129,9 +126,6 @@ main := proc() -> Result(gpu.Error) {
         } else if arg.eq("--only"&) and i + 1 < args.len {
             i += 1;
             only = (*str).from(args[i]*);
-        } else if arg.eq("--cache"&) and i + 1 < args.len {
-            i += 1;
-            cache_path = (*str).from(args[i]*);
         } else {
             text: List(u8) = .{ };
             parts := arg.split("+"&);
@@ -153,7 +147,7 @@ main := proc() -> Result(gpu.Error) {
         i += 1;
     }
     if sources.elems.len == 0 {
-        println("shader_time [--backend vulkan|dx12|metal|gl] [--parallel] [--fresh] [--only NAME,...] [--cache FILE] FILE.wgsl[+MORE.wgsl]...");
+        println("shader_time [--backend vulkan|dx12|metal|gl] [--parallel] [--fresh] [--only NAME,...] FILE.wgsl[+MORE.wgsl]...");
         return .ok;
     }
 
@@ -163,22 +157,8 @@ main := proc() -> Result(gpu.Error) {
     defer adapter.drop();
     name: [256]u8 = undefined;
     println(f"{adapter.name(name mut&[..])} ({adapter.backend().tag_name()}), {"at once"& if parallel else "one after another"&}");
-    want_cache := cache_path.len > 0 and adapter.has(.pipeline_cache);
-    if cache_path.len > 0 and !want_cache {
-        println("no pipeline cache here (needs gpu's wgpu-native build; not Metal or GL): made without one");
-    }
-    features: [1]gpu.Feature = [.pipeline_cache];
-    device := try adapter.device(s, .{ .label = "shader_time"&, .limits = adapter.limits(), .features = features&[0..(1 if want_cache else 0)] });
+    device := try adapter.device(s, .{ .label = "shader_time"&, .limits = adapter.limits() });
     defer device.drop();
-    cache: ?gpu.PipelineCache = null;
-    if want_cache {
-        cache = device.pipeline_cache_file(s, a, cache_path);
-        if cache? => c: {
-            held := c.data(a);
-            println(f"pipeline cache {cache_path}: {held.len} bytes at the start");
-            a.free(held);
-        }
-    }
     stamp: [32]u8 = undefined;
     suffix: *str = ""&;
     if fresh {
@@ -213,7 +193,7 @@ main := proc() -> Result(gpu.Error) {
     if parallel {
         coming: [PIPELINES]gpu.PendingCompute = undefined;
         for e: in entries.elems, c: in coming mut&[0..entries.elems.len] {
-            c* = device.compute_pipeline_start(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name, .cache = cache });
+            c* = device.compute_pipeline_start(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name });
         }
         // in the order they come
         left := entries.elems.len;
@@ -231,7 +211,7 @@ main := proc() -> Result(gpu.Error) {
         }
     } else {
         for e: in entries.elems, p: in pipelines mut&[0..entries.elems.len] {
-            p* = device.compute_pipeline(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name, .cache = cache });
+            p* = device.compute_pipeline(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name });
             e*.made = clock mut&.lap(s);
         }
     }
@@ -250,13 +230,6 @@ main := proc() -> Result(gpu.Error) {
         pipelines_took = sum;
     }
     println(f"{entries.elems.len} pipelines in {ms(pipelines_took)#.0} ms, modules in {ms(modules_took)#.0} ms: {ms(pipelines_took + modules_took)#.0} ms in all, GPU errors: {device.errors()}");
-    if cache? => c: {
-        held := c.data(a);
-        saved := c.save(s, a, cache_path);
-        println(f"pipeline cache {cache_path}: {held.len} bytes{" saved"& if saved else ", NOT saved"&}");
-        a.free(held);
-        c.drop();
-    }
     for p: in pipelines&[0..entries.elems.len] {
         if p*? => x: { x.drop() }
     }
