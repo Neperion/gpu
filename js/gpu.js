@@ -401,6 +401,8 @@ export class Gpu {
                 end_occlusion_query: (pass) => pass.endOcclusionQuery(),
                 submit: (queue, commands) => queue.submit(commands),
                 write_buffer: (queue, buffer, offset, data) => queue.writeBuffer(buffer, offset, data),
+                import_external_texture: (device, desc) => device.importExternalTexture(desc),
+                copy_external_image: (queue, source, dest, size) => queue.copyExternalImageToTexture(source, dest, size),
                 write_texture: (queue, dest, data, layout, size) => queue.writeTexture(dest, data, layout, size),
                 work_done(queue, word) {
                     queue.onSubmittedWorkDone().then(

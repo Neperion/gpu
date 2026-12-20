@@ -1,0 +1,13 @@
+// The page's pictures for tests/external.nox (tests/page/chrome.mjs gives
+// the module "test"): a 4x4 canvas whose texel (x, y) is
+// (60x, 60y, 200, 255), and a VideoFrame of it.
+std := import("std.nox");
+js := std.js;
+
+export { picture, video_frame, close_frame, drop }
+
+extern "test" picture: proc() -> js.Object;
+extern "test" video_frame: proc() -> js.Object;
+extern "test" close_frame: proc(frame: js.Object);
+
+drop := proc(o: js.Object) { o.drop() };

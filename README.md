@@ -379,6 +379,37 @@ encoder.resolve_query_set(set, 0, 1, resolved, 0);           // a u64 per statis
 A page draws `multi_draw_indirect`'s draws one by one; the count buffer
 and statistics are wgpu-native's alone (`Device.has` says).
 
+### A page's video and pictures
+
+In a page (`gpu.has_external`), a picture the page has goes to the GPU
+without the program decoding it. The page hands the program the
+JavaScript object, through an `extern` of its own that returns a
+`std.js.Object`:
+
+```nox
+extern "page" video: proc() -> std.js.Object;     // the page's <video>
+
+// a frame of the video, read by a shader as `texture_external` (no copy)
+frame := device.external_texture(.{ .source = video() });
+group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.external(0, frame)]&);
+
+// an image, canvas, ImageBitmap or video frame copied into a texture
+device.queue.copy_external_image(.{ .source = picture, .flip_y = true }, .{ .texture = texture }, .{ .width = w, .height = h });
+```
+
+In WGSL, an external texture is `texture_external`, read with
+`textureSampleBaseClampToEdge(t, sampler, uv)` or `textureLoad(t, xy)`;
+a layout made by hand names it `.external_texture`. Import it again each
+frame. From a video element, it holds only until the page's current task
+ends, which is when the program waits or a frame is drawn. From a
+VideoFrame, it holds until that frame is closed. `copy_external_image`
+needs a texture with `.copy_dst` and `.render_attachment`, in a format of
+8, 16 or 32-bit unorm or float channels.
+
+The desktop has neither, because it has no page. A desktop program
+decodes its pictures itself (`media.image`) and uploads the texels
+(`upload.texture_with`).
+
 ### Binding arrays, f64 and 64-bit ints
 
 On the desktop a binding can hold an array of textures, buffers or samplers
@@ -506,6 +537,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
+| `tests/external.nox` | a page's canvas copied into a texture (as it is and flipped), and a VideoFrame of it read by a shader as an external texture (headless Chrome only: it needs the page's pictures from `tests/page/chrome.mjs`) |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
@@ -536,8 +568,6 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 
 ## Not yet
 
-- External (video) textures and pictures copied straight from a page's
-  images.
 - A cache of compiled pipelines kept between runs. wgpu-native's C API
   has none, and wgpu's own is Vulkan only (empty on Direct3D 12). The
   driver's cache keeps them on Vulkan (a warm start of Roamstead's 21

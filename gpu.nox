@@ -145,6 +145,12 @@ export {
     QuerySetDescriptor,
     TexelCopyBuffer,
     TexelCopyTexture,
+    has_external,
+    PredefinedColorSpace,
+    ExternalTextureDescriptor,
+    ExternalTexture,
+    ExternalImage,
+    ExternalImageDest,
     TexelLayout,
     SurfaceConfiguration,
     PresentMode,
@@ -1062,6 +1068,63 @@ SamplerDescriptor := struct {
 
 Sampler := struct { raw: impl.Sampler };
 
+// ------------------------------------------------------------ a page's video and pictures
+
+// Whether `external_texture` and `copy_external_image` are here: in a
+// page, yes; the desktop has neither (it has no video elements or
+// pictures of a page; `upload.texture_with` takes decoded texels).
+has_external := web;
+
+// The colours an external picture's texels are given in.
+PredefinedColorSpace := union { srgb:, display_p3: };
+
+ExternalTextureDescriptor := struct {
+    label: *str = ""&,
+    // an HTMLVideoElement or a VideoFrame, which the page gave the
+    // program (its own `extern` returning a `std.js.Object`)
+    source: std.js.Object,
+    color_space: PredefinedColorSpace = .srgb,
+};
+
+// A frame of a page's video as a texture, without a copy (WebGPU's
+// importExternalTexture): WGSL's `texture_external`, read with
+// `textureSampleBaseClampToEdge` or `textureLoad`, bound with
+// `BindGroupEntry.external` (a layout entry `.external_texture`). Made
+// again for each frame: from a video element it holds only until the
+// page's current task ends (the program waits, a frame is drawn), from
+// a VideoFrame until that frame is closed. A page's only.
+ExternalTexture := struct { raw: impl.ExternalTexture };
+
+Device.external_texture := proc(self: Self, desc: ExternalTextureDescriptor) -> ExternalTexture {
+    return .{ .raw = impl.device_external_texture(self.raw, desc&) };
+};
+
+ExternalTexture.drop := proc(self: Self) {
+    impl.external_texture_drop(self.raw);
+};
+
+// A page's picture for `queue.copy_external_image`: an ImageBitmap,
+// ImageData, HTMLImageElement, HTMLVideoElement, VideoFrame,
+// HTMLCanvasElement or OffscreenCanvas; `origin`, its corner copied from;
+// `flip_y`, its rows bottom to top.
+ExternalImage := struct {
+    source: std.js.Object,
+    origin_x: u32 = 0,
+    origin_y: u32 = 0,
+    flip_y: bool = false,
+};
+
+// Where `queue.copy_external_image` puts it: as `TexelCopyTexture`, with
+// the colours it is given in and whether its alpha is multiplied in.
+ExternalImageDest := struct {
+    texture: Texture,
+    mip: u32 = 0,
+    origin: Origin3D = .{ },
+    aspect: TextureAspect = .all,
+    color_space: PredefinedColorSpace = .srgb,
+    premultiplied_alpha: bool = false,
+};
+
 Device.sampler := proc(self: Self, d: SamplerDescriptor = .{ }) -> Sampler {
     return .{ .raw = impl.device_sampler(self.raw, d&) };
 };
@@ -1536,6 +1599,7 @@ BindingLayout := union {
     sampler: SamplerBindingType,
     texture: TextureLayout,
     storage_texture: StorageTextureLayout,
+    external_texture:,               // WGSL's `texture_external` (a page's: `ExternalTexture`)
 };
 
 LayoutEntry := struct {
@@ -1589,6 +1653,7 @@ Resource := union {
     buffers: *[]Buffer,
     samplers: *[]Sampler,
     views: *[]TextureView,
+    external: ExternalTexture,       // a page's video frame (`texture_external`)
 };
 
 BindGroupEntry := struct {
@@ -1621,6 +1686,10 @@ BindGroupEntry.buffers := proc(binding: u32, buffers: *[]Buffer) -> Self {
 
 BindGroupEntry.samplers := proc(binding: u32, samplers: *[]Sampler) -> Self {
     return .{ .binding = binding, .resource = .{ .samplers = samplers } };
+};
+
+BindGroupEntry.external := proc(binding: u32, texture: ExternalTexture) -> Self {
+    return .{ .binding = binding, .resource = .{ .external = texture } };
 };
 
 BindGroup := struct { raw: impl.BindGroup };
@@ -2194,6 +2263,15 @@ with T: type {
 
 Queue.write_texture := proc(self: Self, dest: TexelCopyTexture, data: *[]u8, layout: TexelLayout, size: Extent3D) {
     impl.queue_write_texture(self.raw, dest&, data, layout&, size);
+};
+
+// Copies a page's picture (an image, a canvas, a video's frame) into a
+// texture, decoded by the browser: WebGPU's copyExternalImageToTexture.
+// The texture needs `.copy_dst` and `.render_attachment`, and a format of
+// 8, 16 or 32-bit float or unorm channels (`rgba8unorm`, `bgra8unorm`,
+// `rgba16float`, ...). A page's only (`gpu.has_external`).
+Queue.copy_external_image := proc(self: Self, source: ExternalImage, dest: ExternalImageDest, size: Extent3D) {
+    impl.queue_copy_external_image(self.raw, source&, dest&, size);
 };
 
 // Waits until the GPU has done everything submitted so far.

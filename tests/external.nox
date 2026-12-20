@@ -1,0 +1,120 @@
+// A page's pictures on the GPU: a canvas copied into a texture
+// (`queue.copy_external_image`, also flipped), and a VideoFrame of it
+// read as an external texture by a compute shader (`texture_external`).
+// The page's pictures come from tests/page/chrome.mjs; elsewhere (the
+// desktop, Deno) it is skipped.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+page := import("external_page.nox") if gpu.has_external else import("external_none.nox");
+
+SHADER := "@group(0) @binding(0) var picture: texture_external;\n@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n@compute @workgroup_size(4, 4)\nfn main(@builtin(global_invocation_id) id: vec3u) {\n    out[id.y * 4u + id.x] = pack4x8unorm(textureLoad(picture, id.xy));\n}\n";
+
+// The canvas's texel (x, y), packed as rgba8unorm bytes (r lowest).
+expected := proc(x: u32, y: u32) -> u32 {
+    return (60 * x) | ((60 * y) << 8) | (200 << 16) | (255 << 24);
+};
+
+// Whether each channel is within 2 of the expected one (a video frame
+// may go through the browser's colour conversion).
+near := proc(got: u32, want: u32) -> bool {
+    for k: u32 in 0..4 {
+        a := i32.from((got >> (8 * k)) & 0xff);
+        b := i32.from((want >> (8 * k)) & 0xff);
+        if a - b > 2 or b - a > 2 {
+            return false;
+        }
+    }
+    return true;
+};
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+main := proc() -> Result(gpu.Error) {
+    if !gpu.has_external {
+        println("no page here: skipped");
+        return .ok;
+    }
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ .label = "external"& });
+    defer device.drop();
+    picture := page.picture();
+    defer page.drop(picture);
+
+    // the canvas into a texture, as it is and flipped
+    for flip: in [false, true] {
+        texture := device.texture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8unorm, .usage = .{ .copy_dst = true, .copy_src = true, .render_attachment = true } });
+        defer texture.drop();
+        device.queue.copy_external_image(.{ .source = picture, .flip_y = flip }, .{ .texture = texture }, .{ .width = 4, .height = 4 });
+        back := device.buffer(.{ .size = 256 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer back.drop();
+        encoder := device.encoder();
+        encoder.copy_texture_to_buffer(.{ .texture = texture }, .{ .buffer = back, .bytes_per_row = 256 }, .{ .width = 4, .height = 4 });
+        device.queue.submit([encoder.finish()]&);
+        try back.map(s, .read);
+        rows: [256]u32 = undefined;
+        back.read(0, std.mem.bytes_of(rows mut&[..]));
+        back.unmap();
+        for y: u32 in 0..4 {
+            for x: u32 in 0..4 {
+                source_y := 3 - y if flip else y;
+                got := rows[usize.from(y) * 64 + usize.from(x)];
+                if got != expected(x, source_y) {
+                    println(f"texel ({x}, {y}): {got#x}, not {expected(x, source_y)#x}");
+                    return fail("a copied texel"&);
+                }
+            }
+        }
+    }
+    println("canvas copied into a texture, as it is and flipped");
+
+    // a VideoFrame of it, read by a shader as an external texture
+    frame := page.video_frame();
+    defer page.drop(frame);
+    defer page.close_frame(frame);
+    module := device.shader("external"&, SHADER&);
+    defer module.drop();
+    pipeline := device.compute_pipeline(.{ .module = module });
+    defer pipeline.drop();
+    out := device.buffer(.{ .size = 64, .usage = .{ .storage = true, .copy_src = true } });
+    defer out.drop();
+    back := device.buffer(.{ .size = 64, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer back.drop();
+    external := device.external_texture(.{ .label = "frame"&, .source = frame });
+    defer external.drop();
+    group := device.bind_group(""&, pipeline.bind_group_layout(0), [
+        gpu.BindGroupEntry.external(0, external),
+        gpu.BindGroupEntry.buffer(1, out),
+    ]&);
+    defer group.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group);
+    pass.dispatch(1);
+    pass.end();
+    encoder.copy_buffer_to_buffer(out, 0, back, 0, 64);
+    device.queue.submit([encoder.finish()]&);
+    try back.map(s, .read);
+    texels: [16]u32 = undefined;
+    back.read(0, std.mem.bytes_of(texels mut&[..]));
+    back.unmap();
+    for t: in texels&[..], i: u32 in 0.. {
+        if !near(t*, expected(i % 4, i / 4)) {
+            println(f"frame texel {i}: {t*#x}, not {expected(i % 4, i / 4)#x}");
+            return fail("an external texel"&);
+        }
+    }
+    println(f"a video frame read as an external texture, errors: {device.errors()}");
+    if device.errors() != 0 {
+        return fail("errors"&);
+    }
+    return .ok;
+};
