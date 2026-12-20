@@ -448,6 +448,16 @@ Feature := union {
     // the desktop's own (wgpu-native), never in a page
     pipeline_statistics:,                // QueryType.pipeline_statistics
     multi_draw_indirect_count:,          // `RenderPass.multi_draw_indirect_count`
+    // binding arrays (`LayoutEntry.count`, `BindGroupEntry.views` ...)
+    texture_binding_array:,              // binding_array<texture_...> (sampled textures)
+    buffer_binding_array:,               // binding_array of uniform or storage buffers
+    storage_resource_binding_array:,     // ... of storage buffers and storage textures (with the two above)
+    partially_bound_binding_array:,      // a group may leave slots past the ones a shader reads unset
+    sampled_texture_and_storage_buffer_array_non_uniform_indexing:,   // index those arrays per invocation
+    uniform_buffer_and_storage_texture_array_non_uniform_indexing:,   // ... and these
+    // more number types in WGSL
+    shader_f64:,                         // f64
+    shader_int64:,                       // i64, u64 (not their atomics)
 };
 
 // What an adapter must be able to do: `.core` is all of WebGPU;
@@ -688,6 +698,7 @@ Limits := struct {
     // bytes of `var<immediate>` data: 0 asks for none (a page's devices
     // all have some; the desktop's need `.immediates`)
     max_immediate_size: u32 = 0,
+    max_binding_array_elements_per_shader_stage: u32 = 0,   // the desktop's: slots of all binding arrays a stage sees (0: none)
 };
 
 Limits.default := proc() -> Self {
@@ -1531,6 +1542,10 @@ LayoutEntry := struct {
     binding: u32,
     visibility: ShaderStages,
     resource: BindingLayout,
+    // 0: one resource. n: `binding_array<T, n>` of them (the desktop's;
+    // needs `.texture_binding_array` or `.buffer_binding_array`, and
+    // `.storage_resource_binding_array` for storage ones). Samplers too.
+    count: u32 = 0,
 };
 
 // A buffer binding seen by `stages`, of `kind`: the common case.
@@ -1570,6 +1585,10 @@ Resource := union {
     buffer: BufferRange,
     sampler: Sampler,
     view: TextureView,
+    // a binding array (`LayoutEntry.count`): one per slot, in order (whole buffers)
+    buffers: *[]Buffer,
+    samplers: *[]Sampler,
+    views: *[]TextureView,
 };
 
 BindGroupEntry := struct {
@@ -1588,6 +1607,20 @@ BindGroupEntry.sampler := proc(binding: u32, sampler: Sampler) -> Self {
 
 BindGroupEntry.view := proc(binding: u32, view: TextureView) -> Self {
     return .{ .binding = binding, .resource = .{ .view = view } };
+};
+
+// A binding array of texture views at `binding` (`binding_array<texture_2d<f32>, N>`).
+// The slice must live until `bind_group` returns.
+BindGroupEntry.views := proc(binding: u32, views: *[]TextureView) -> Self {
+    return .{ .binding = binding, .resource = .{ .views = views } };
+};
+
+BindGroupEntry.buffers := proc(binding: u32, buffers: *[]Buffer) -> Self {
+    return .{ .binding = binding, .resource = .{ .buffers = buffers } };
+};
+
+BindGroupEntry.samplers := proc(binding: u32, samplers: *[]Sampler) -> Self {
+    return .{ .binding = binding, .resource = .{ .samplers = samplers } };
 };
 
 BindGroup := struct { raw: impl.BindGroup };
