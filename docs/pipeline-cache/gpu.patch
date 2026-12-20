@@ -1,0 +1,577 @@
+diff --git a/.github/workflows/wgpu-native.yml b/.github/workflows/wgpu-native.yml
+new file mode 100644
+index 0000000..9bac772
+--- /dev/null
++++ b/.github/workflows/wgpu-native.yml
+@@ -0,0 +1,64 @@
++# gpu's wgpu-native: the v29.0.0.0 release with wgpu-native/*.patch,
++# built for every desktop target and published as a release of this
++# repository. Push a branch `release/wgpu-native-v29.0.0.0-N` (or run it by
++# hand with that tag name): the release is tagged `wgpu-native-v29.0.0.0-N`
++# at that commit, and build.nox can name its zips.
++name: wgpu-native
++on:
++  push:
++    branches: ["release/wgpu-native-*"]
++  workflow_dispatch:
++    inputs:
++      tag:
++        description: "Release tag (wgpu-native-v29.0.0.0-N)"
++        required: true
++
++permissions:
++  contents: write
++
++jobs:
++  build:
++    strategy:
++      fail-fast: false
++      matrix:
++        include:
++          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, zip: wgpu-linux-x86_64-release.zip }
++          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, zip: wgpu-linux-aarch64-release.zip }
++          - { os: ubuntu-22.04, target: x86_64-pc-windows-gnu, zip: wgpu-windows-x86_64-gnu-release.zip }
++          - { os: macos-latest, target: aarch64-apple-darwin, zip: wgpu-macos-aarch64-release.zip }
++          - { os: macos-latest, target: x86_64-apple-darwin, zip: wgpu-macos-x86_64-release.zip }
++    runs-on: ${{ matrix.os }}
++    steps:
++      - uses: actions/checkout@v4
++      - name: Tools
++        run: |
++          rustup target add ${{ matrix.target }}
++          if [ "${{ matrix.target }}" = x86_64-pc-windows-gnu ]; then
++            sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
++          fi
++      - name: Build
++        run: sh wgpu-native/build.sh ${{ matrix.target }} ${{ matrix.zip }}
++      - uses: actions/upload-artifact@v4
++        with:
++          name: ${{ matrix.zip }}
++          path: ${{ matrix.zip }}
++
++  release:
++    needs: build
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/download-artifact@v4
++        with:
++          path: zips
++          merge-multiple: true
++      - name: Publish
++        env:
++          GH_TOKEN: ${{ github.token }}
++          TAG: ${{ inputs.tag || github.ref_name }}
++        run: |
++          TAG=${TAG#release/}
++          cd zips
++          sha256sum *.zip > SHA256SUMS
++          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" \
++            --notes "wgpu-native v29.0.0.0 with gpu's patches (wgpu-native/ in this repository): pipeline caches on Vulkan and Direct3D 12." \
++            *.zip SHA256SUMS
+diff --git a/build.nox b/build.nox
+index 322e891..65f5029 100644
+--- a/build.nox
++++ b/build.nox
+@@ -1,5 +1,7 @@
+ // gpu's own packages: wgpu-native, the desktop's WebGPU, one release
+ // for each system (a page uses the browser's WebGPU and needs none).
++// It is gpu's build of v29, with the patches in wgpu-native/ (pipeline
++// caches), from this repository's releases.
+ // Its C header is `webgpu/wgpu.h` under `include`, its library
+ // `wgpu_native` under `lib`. Windows: the MinGW build (the DLL goes next
+ // to the program, or on the PATH).
+@@ -9,11 +11,11 @@ deps := .{
+         .lib = "lib",
+         .link = "wgpu_native",
+         .targets = .{
+-            .@"x86_64-linux" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-x86_64-release.zip", .hash = "sha256-cf614af80f23c6364a13f6569e7ae4ca7367ebf6062e3d3d6e80e205264636b4" },
+-            .@"aarch64-linux" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-aarch64-release.zip", .hash = "sha256-d763c855a15ab77d43638769514e4cb24b2ab025928160ffbd8b791b1d5a083f" },
+-            .@"x86_64-windows" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-windows-x86_64-gnu-release.zip", .hash = "sha256-a42357359100682b195550d6a7d2fad44415e1f4770b22ef1acb73e7b2039ae5" },
+-            .@"x86_64-macos" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-macos-x86_64-release.zip", .hash = "sha256-8201b3b9c05c395b9d3c8bb37d965c0c47c5e53a2e251cf6af04356f01e6c81a" },
+-            .@"aarch64-macos" = .{ .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-macos-aarch64-release.zip", .hash = "sha256-e3e3f6144f9b197b8199681e956391631cfc6d1cef057a1e8c5a1c6aedef5054" },
++            .@"x86_64-linux" = .{ .url = "https://github.com/Neperion/gpu/releases/download/wgpu-native-v29.0.0.0-1/wgpu-linux-x86_64-release.zip", .hash = "sha256-812745f690fa675b47f355f252c9f8633b4e163c15755569474d9cd72cfea6a8" },
++            .@"aarch64-linux" = .{ .url = "https://github.com/Neperion/gpu/releases/download/wgpu-native-v29.0.0.0-1/wgpu-linux-aarch64-release.zip", .hash = "sha256-29fd99b7e5658f8136670917521bd697f9c237177c1f67235b515d82e20e748b" },
++            .@"x86_64-windows" = .{ .url = "https://github.com/Neperion/gpu/releases/download/wgpu-native-v29.0.0.0-1/wgpu-windows-x86_64-gnu-release.zip", .hash = "sha256-3efb5c259d3b94e27b186c2e62faa3509dd1fd19315ce3b81c46b6d36bf9ef39" },
++            .@"x86_64-macos" = .{ .url = "https://github.com/Neperion/gpu/releases/download/wgpu-native-v29.0.0.0-1/wgpu-macos-x86_64-release.zip", .hash = "sha256-3a448ba3a8c8c6db1d9e4673f0c9d4bb1ee1cbed23b4585811f62c805dfada35" },
++            .@"aarch64-macos" = .{ .url = "https://github.com/Neperion/gpu/releases/download/wgpu-native-v29.0.0.0-1/wgpu-macos-aarch64-release.zip", .hash = "sha256-e4ff32fa33c64c4716d7cb4f7b7f2f8952ebc7e8f30f322444846cb9dd0a24d1" },
+         },
+     },
+ };
+diff --git a/gpu.nox b/gpu.nox
+index c87f737..da5bdfc 100644
+--- a/gpu.nox
++++ b/gpu.nox
+@@ -61,6 +61,8 @@ export {
+     PipelineLayout,
+     BindGroup,
+     ComputePipeline,
++    PipelineCache,
++    PipelineCacheDescriptor,
+     RenderPipeline,
+     CommandEncoder,
+     CommandBuffer,
+@@ -448,6 +450,7 @@ Feature := union {
+     // the desktop's own (wgpu-native), never in a page
+     pipeline_statistics:,                // QueryType.pipeline_statistics
+     multi_draw_indirect_count:,          // `RenderPass.multi_draw_indirect_count`
++    pipeline_cache:,                     // `Device.pipeline_cache`: compiled pipelines kept between runs
+ };
+ 
+ // What an adapter must be able to do: `.core` is all of WebGPU;
+@@ -1611,10 +1614,87 @@ ComputePipelineDescriptor := struct {
+     module: ShaderModule,
+     entry: ?*str = null,                 // null: the module's only compute entry point
+     constants: *[]Constant = std.mem.empty(Constant),
++    cache: ?PipelineCache = null,        // reads and adds to it (`Device.pipeline_cache`)
+ };
+ 
+ ComputePipeline := struct { raw: impl.ComputePipeline };
+ 
++// ------------------------------------------------------------ pipeline cache
++
++// Compiled pipelines kept between runs, so the next start skips the
++// compiling. Vulkan keeps the driver's pipeline cache; Direct3D 12 the
++// compiled shaders (DXIL), which spares DXC its rerun, the slow part of a
++// warm start there. Give a pipeline the cache in its descriptor's `.cache`,
++// and save `data` when the pipelines are made; next time start from it:
++//
++//   cache := device.pipeline_cache_file(s, a, "pipelines.bin"&);   // null: none here
++//   p := device.compute_pipeline(.{ .module = m, .cache = cache });
++//   if cache? => c: { _ = c.save(s, a, "pipelines.bin"&); }
++//
++// Needs `Feature.pipeline_cache` on the device: the desktop's, with
++// gpu's own build of wgpu-native (see README). Not on Metal or GL. A page
++// has none (the browser keeps its own). Data from another GPU, driver or
++// wgpu-native version is passed over (`fallback`), never an error.
++PipelineCacheDescriptor := struct {
++    label: *str = ""&,
++    data: *[]u8 = std.mem.empty(u8),     // an earlier `PipelineCache.data`, or none
++    fallback: bool = true,               // data that doesn't fit: start empty (false: an error)
++};
++
++PipelineCache := struct { raw: impl.PipelineCache };
++
++// null where there is no cache: a page, a device without `Feature.pipeline_cache`.
++Device.pipeline_cache := proc(self: Self, d: PipelineCacheDescriptor) -> ?PipelineCache {
++    if !self.has(.pipeline_cache) {
++        return null;
++    }
++    raw := impl.device_pipeline_cache(self.raw, d&)? orelse return null;
++    return PipelineCache{ .raw = raw };
++};
++
++// `pipeline_cache` from a file `save` wrote; a missing file starts empty.
++Device.pipeline_cache_file := proc(self: Self, s: std.Stream, a: std.mem.Allocator, path: *[]u8) -> ?PipelineCache {
++    if !self.has(.pipeline_cache) {
++        return null;
++    }
++    if std.os.has_files {
++        switch std.fs.read_file(s, a, path) {
++            .ok => bytes: do {
++                c := self.pipeline_cache(.{ .label = "pipeline cache"&, .data = bytes });
++                a.free(bytes);
++                return c;
++            }
++            .err do { }
++        }
++    }
++    return self.pipeline_cache(.{ .label = "pipeline cache"& });
++};
++
++// What the cache holds now (allocated with `a`; empty when nothing yet).
++PipelineCache.data := proc(self: Self, a: std.mem.Allocator) -> *mut []u8 {
++    return impl.pipeline_cache_data(self.raw, a);
++};
++
++// Writes `data` to the file; false when it can't be written.
++PipelineCache.save := proc(self: Self, s: std.Stream, a: std.mem.Allocator, path: *[]u8) -> bool {
++    if !std.os.has_files {
++        return false;
++    }
++    bytes := self.data(a);
++    defer a.free(bytes);
++    if bytes.len == 0 {
++        return false;
++    }
++    switch std.fs.write_file(s, path, bytes) {
++        .ok do { return true; }
++        .err do { return false; }
++    }
++};
++
++PipelineCache.drop := proc(self: Self) {
++    impl.pipeline_cache_drop(self.raw);
++};
++
+ Device.compute_pipeline := proc(self: Self, d: ComputePipelineDescriptor) -> ComputePipeline {
+     return .{ .raw = impl.device_compute_pipeline(self.raw, d&) };
+ };
+@@ -1717,6 +1797,7 @@ RenderPipelineDescriptor := struct {
+     depth_stencil: ?DepthStencilState = null,
+     multisample: MultisampleState = .{ },
+     fragment: ?FragmentState = null,
++    cache: ?PipelineCache = null,        // as ComputePipelineDescriptor's
+ };
+ 
+ RenderPipeline := struct { raw: impl.RenderPipeline };
+diff --git a/native.nox b/native.nox
+index e026bab..d7d6589 100644
+--- a/native.nox
++++ b/native.nox
+@@ -38,7 +38,11 @@ export {
+     QuerySet,
+     RenderBundleEncoder,
+     RenderBundle,
++    PipelineCache,
+     Surface,
++    device_pipeline_cache,
++    pipeline_cache_data,
++    pipeline_cache_drop,
+     instance_new,
+     instance_has_wgsl,
+     compute_statistics_begin,
+@@ -191,6 +195,7 @@ RenderPass := w.WGPURenderPassEncoder;
+ RenderBundleEncoder := w.WGPURenderBundleEncoder;
+ RenderBundle := w.WGPURenderBundle;
+ QuerySet := w.WGPUQuerySet;
++PipelineCache := w.WGPUPipelineCache;
+ Surface := w.WGPUSurface;
+ 
+ // webgpu.h's "not given" values
+@@ -1224,9 +1229,51 @@ device_compute_pipeline := proc(d: Device, desc: *gpu.ComputePipelineDescriptor)
+     p.compute.entryPoint = maybe_view(desc*.entry);
+     p.compute.constantCount = desc*.constants.len;
+     p.compute.constants = constants[&];
++    extras := cache_extras(desc*.cache);
++    if desc*.cache != null {
++        p.nextInChain = extras.chain mut&;
++    }
+     return w.wgpuDeviceCreateComputePipeline(d, p&);
+ };
+ 
++// The chained struct that gives a pipeline its cache (gpu's wgpu-native build).
++cache_extras := proc(cache: ?gpu.PipelineCache) -> w.WGPUPipelineCacheExtras {
++    e := std.mem.zeroes(w.WGPUPipelineCacheExtras);
++    e.chain.sType = w.WGPUSType.from(w.WGPUSType_PipelineCacheExtras);
++    if cache? => c: {
++        e.cache = c.raw;
++    }
++    return e;
++};
++
++device_pipeline_cache := proc(d: Device, desc: *gpu.PipelineCacheDescriptor) -> ?PipelineCache {
++    c := std.mem.zeroes(w.WGPUPipelineCacheDescriptor);
++    c.label = view(desc*.label);
++    if desc*.data.len > 0 {
++        c.data = desc*.data.ptr;
++        c.dataSize = desc*.data.len;
++    }
++    c.fallback = 1 if desc*.fallback else 0;
++    raw := w.wgpuDeviceCreatePipelineCache(d, c&);
++    if raw == null {
++        return null;
++    }
++    return raw;
++};
++
++pipeline_cache_data := proc(c: PipelineCache, a: std.mem.Allocator) -> *mut []u8 {
++    size := w.wgpuPipelineCacheGetData(c, null, 0);
++    bytes := a.alloc(u8, size).ok orelse std.panic("gpu: no memory for a pipeline cache's data");
++    if size > 0 {
++        _ = w.wgpuPipelineCacheGetData(c, bytes.ptr, size);
++    }
++    return bytes;
++};
++
++pipeline_cache_drop := proc(c: PipelineCache) {
++    w.wgpuPipelineCacheRelease(c);
++};
++
+ compute_pipeline_drop := proc(p: ComputePipeline) {
+     w.wgpuComputePipelineRelease(p);
+ };
+@@ -1383,6 +1430,10 @@ device_render_pipeline := proc(d: Device, desc: *gpu.RenderPipelineDescriptor) -
+         fragment.targets = targets[&];
+         p.fragment = fragment&;
+     }
++    extras := cache_extras(desc*.cache);
++    if desc*.cache != null {
++        p.nextInChain = extras.chain mut&;
++    }
+     return w.wgpuDeviceCreateRenderPipeline(d, p&);
+ };
+ 
+@@ -2206,6 +2257,7 @@ FEATURE := [
+     w.WGPUFeatureName.from(w.WGPUNativeFeature_Immediates),
+     w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineStatisticsQuery),
+     w.WGPUFeatureName.from(w.WGPUNativeFeature_MultiDrawIndirectCount),
++    w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineCache),
+ ];
+ NO_FEATURE := w.WGPUFeatureName.from(0);
+ COMPONENT := [
+diff --git a/tests/cache.nox b/tests/cache.nox
+new file mode 100644
+index 0000000..9ed2d00
+--- /dev/null
++++ b/tests/cache.nox
+@@ -0,0 +1,116 @@
++// The pipeline cache: pipelines made with one, its data saved to a file,
++// and a second cache started from that file that holds the same.
++// Where the device has no pipeline cache (stock wgpu-native, Metal, GL,
++// a page) it says so and passes.
++std := import("std.nox");
++using std.prelude;
++gpu := import("../gpu.nox");
++
++SHADER := "@group(0) @binding(0) var<storage, read_write> data: array<u32>;\n@compute @workgroup_size(64) fn fill(@builtin(global_invocation_id) id: vec3u) {\n    data[id.x] = id.x * 3u;\n}\n@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n    return vec4f(p[i], 0.0, 1.0);\n}\n@fragment fn green() -> @location(0) vec4f {\n    return vec4f(0.0, 1.0, 0.0, 1.0);\n}\n";
++
++fail := proc(what: *str) -> Result(gpu.Error) {
++    println(f"FAILED: {what}");
++    return .map_failed;
++};
++
++// The compute pipeline made with `cache` works: it fills a buffer.
++fills := proc(s: std.Stream, device: gpu.Device, module: gpu.ShaderModule, cache: ?gpu.PipelineCache) -> Result(gpu.Error, bool) {
++    pipeline := device.compute_pipeline(.{ .label = "fill"&, .module = module, .cache = cache });
++    defer pipeline.drop();
++    data := device.buffer(.{ .size = 256, .usage = .{ .storage = true, .copy_src = true } });
++    defer data.drop();
++    readback := device.buffer(.{ .size = 256, .usage = .{ .map_read = true, .copy_dst = true } });
++    defer readback.drop();
++    group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
++    defer group.drop();
++    encoder := device.encoder();
++    pass := encoder.compute_pass(.{ });
++    pass.set_pipeline(pipeline);
++    pass.set_bind_group(0, group);
++    pass.dispatch(1, 1, 1);
++    pass.end();
++    encoder.copy_buffer_to_buffer(data, 0, readback, 0, 256);
++    device.queue.submit([encoder.finish()]&);
++    try readback.map(s, .read);
++    got: [64]u32 = undefined;
++    readback.read(0, std.mem.bytes_of(got mut&[..]));
++    readback.unmap();
++    return got[10] == 30 and got[63] == 189;
++};
++
++main := proc() -> Result(gpu.Error) {
++    s := std.Stream.blocking();
++    a := std.heap.allocator;
++    // `-- dx12` (or vulkan, ...): that backend only
++    options: gpu.InstanceOptions = .{ };
++    args := std.process.args();
++    if args.len > 1 {
++        for v: in gpu.Backend.variants {
++            if (*str).from(args[1]*).eq(v.name&) {
++                out: gpu.Backend;
++                v.set(out mut&, ());
++                options.backend = out;
++            }
++        }
++    }
++    instance := gpu.Instance.new(options);
++    defer instance.drop();
++    adapter := try instance.adapter(s, .{ });
++    defer adapter.drop();
++    if !adapter.has(.pipeline_cache) {
++        println("cache: no pipeline cache on this adapter or build (skipped)");
++        return .ok;
++    }
++    device := try adapter.device(s, .{ .label = "cache"&, .features = [gpu.Feature{ .pipeline_cache }]& });
++    defer device.drop();
++    module := device.shader("cache"&, SHADER&);
++    defer module.drop();
++
++    // made from nothing, filled by two pipelines
++    first := device.pipeline_cache(.{ .label = "first"& })? orelse return fail("no cache with the feature on"&);
++    defer first.drop();
++    if !(try fills(s, device, module, first)) {
++        return fail("compute with a cache"&);
++    }
++    render := device.render_pipeline(.{
++        .label = "corner"&,
++        .vertex = .{ .module = module, .entry = "corner"& },
++        .fragment = .{ .module = module, .entry = "green"&, .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& },
++        .cache = first,
++    });
++    render.drop();
++    bytes := first.data(a);
++    defer a.free(bytes);
++    if bytes.len == 0 {
++        return fail("the cache's data is empty after two pipelines"&);
++    }
++
++    // saved, read back, and used again
++    parts: [2]*[]u8 = [std.fs.temp_dir(), "/gpu-cache-test.bin"&];
++    path := (parts&[..]).concat(a).ok orelse return fail("no memory"&);
++    defer a.free(path);
++    if !first.save(s, a, path) {
++        return fail("save"&);
++    }
++    second := device.pipeline_cache_file(s, a, path)? orelse return fail("cache from the file"&);
++    defer second.drop();
++    _ = std.fs.delete_file(s, path);
++    if !(try fills(s, device, module, second)) {
++        return fail("compute with the cache from the file"&);
++    }
++    again := second.data(a);
++    defer a.free(again);
++    if again.len < bytes.len / 2 {
++        println(f"({again.len} of {bytes.len} bytes)");
++        return fail("the file's cache lost its pipelines"&);
++    }
++
++    // data that isn't a cache: passed over, an empty cache
++    junk := device.pipeline_cache(.{ .data = "not a pipeline cache"& })? orelse return fail("junk data with fallback"&);
++    junk.drop();
++    if device.errors() != 0 {
++        return fail("errors on the device"&);
++    }
++    println(f"cache ({adapter.backend().tag_name()}): {bytes.len} bytes after 2 pipelines, {again.len} from the file (passed)");
++    return .ok;
++};
+diff --git a/tools/shader_time.nox b/tools/shader_time.nox
+index 1b9f165..a6164f0 100644
+--- a/tools/shader_time.nox
++++ b/tools/shader_time.nox
+@@ -1,7 +1,7 @@
+ // shader_time: how long a program's WGSL takes to become pipelines, the
+ // part of loading that happens again at every start.
+ //
+-//   nox run tools/shader_time.nox -- [--backend NAME] [--parallel] [--fresh] [--only NAME,...] MODULE...
++//   nox run tools/shader_time.nox -- [--backend NAME] [--parallel] [--fresh] [--only NAME,...] [--cache FILE] MODULE...
+ //
+ // Each MODULE is one shader module: a .wgsl file, or files joined with
+ // `+`, read and put together in that order (as a program that glues its
+@@ -9,6 +9,8 @@
+ // those whose names start with one of the NAMEs. Pipelines are made one
+ // after another, or with `--parallel` all at once in the background
+ // (`compute_pipeline_start`). `--backend` is vulkan, dx12, metal or gl.
++// `--cache FILE` makes them with a pipeline cache read from FILE (when
++// there) and saves it there after: a second run shows the warm start.
+ //
+ // The driver keeps its own cache of what it compiled, so the first run
+ // after a shader changes is the slow one; run twice to see both.
+@@ -106,6 +108,7 @@ main := proc() -> Result(gpu.Error) {
+     parallel := false;
+     fresh := false;
+     only: *str = ""&;
++    cache_path: *str = ""&;
+     sources: List(*str) = .{ };
+     labels: List(*str) = .{ };
+     args := std.process.args();
+@@ -126,6 +129,9 @@ main := proc() -> Result(gpu.Error) {
+         } else if arg.eq("--only"&) and i + 1 < args.len {
+             i += 1;
+             only = (*str).from(args[i]*);
++        } else if arg.eq("--cache"&) and i + 1 < args.len {
++            i += 1;
++            cache_path = (*str).from(args[i]*);
+         } else {
+             text: List(u8) = .{ };
+             parts := arg.split("+"&);
+@@ -147,7 +153,7 @@ main := proc() -> Result(gpu.Error) {
+         i += 1;
+     }
+     if sources.elems.len == 0 {
+-        println("shader_time [--backend vulkan|dx12|metal|gl] [--parallel] [--fresh] [--only NAME,...] FILE.wgsl[+MORE.wgsl]...");
++        println("shader_time [--backend vulkan|dx12|metal|gl] [--parallel] [--fresh] [--only NAME,...] [--cache FILE] FILE.wgsl[+MORE.wgsl]...");
+         return .ok;
+     }
+ 
+@@ -157,8 +163,22 @@ main := proc() -> Result(gpu.Error) {
+     defer adapter.drop();
+     name: [256]u8 = undefined;
+     println(f"{adapter.name(name mut&[..])} ({adapter.backend().tag_name()}), {"at once"& if parallel else "one after another"&}");
+-    device := try adapter.device(s, .{ .label = "shader_time"&, .limits = adapter.limits() });
++    want_cache := cache_path.len > 0 and adapter.has(.pipeline_cache);
++    if cache_path.len > 0 and !want_cache {
++        println("no pipeline cache here (needs gpu's wgpu-native build; not Metal or GL): made without one");
++    }
++    features: [1]gpu.Feature = [.pipeline_cache];
++    device := try adapter.device(s, .{ .label = "shader_time"&, .limits = adapter.limits(), .features = features&[0..(1 if want_cache else 0)] });
+     defer device.drop();
++    cache: ?gpu.PipelineCache = null;
++    if want_cache {
++        cache = device.pipeline_cache_file(s, a, cache_path);
++        if cache? => c: {
++            held := c.data(a);
++            println(f"pipeline cache {cache_path}: {held.len} bytes at the start");
++            a.free(held);
++        }
++    }
+     stamp: [32]u8 = undefined;
+     suffix: *str = ""&;
+     if fresh {
+@@ -193,7 +213,7 @@ main := proc() -> Result(gpu.Error) {
+     if parallel {
+         coming: [PIPELINES]gpu.PendingCompute = undefined;
+         for e: in entries.elems, c: in coming mut&[0..entries.elems.len] {
+-            c* = device.compute_pipeline_start(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name });
++            c* = device.compute_pipeline_start(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name, .cache = cache });
+         }
+         // in the order they come
+         left := entries.elems.len;
+@@ -211,7 +231,7 @@ main := proc() -> Result(gpu.Error) {
+         }
+     } else {
+         for e: in entries.elems, p: in pipelines mut&[0..entries.elems.len] {
+-            p* = device.compute_pipeline(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name });
++            p* = device.compute_pipeline(.{ .label = e*.name, .module = modules.elems[e*.module]*, .entry = e*.name, .cache = cache });
+             e*.made = clock mut&.lap(s);
+         }
+     }
+@@ -230,6 +250,13 @@ main := proc() -> Result(gpu.Error) {
+         pipelines_took = sum;
+     }
+     println(f"{entries.elems.len} pipelines in {ms(pipelines_took)#.0} ms, modules in {ms(modules_took)#.0} ms: {ms(pipelines_took + modules_took)#.0} ms in all, GPU errors: {device.errors()}");
++    if cache? => c: {
++        held := c.data(a);
++        saved := c.save(s, a, cache_path);
++        println(f"pipeline cache {cache_path}: {held.len} bytes{" saved"& if saved else ", NOT saved"&}");
++        a.free(held);
++        c.drop();
++    }
+     for p: in pipelines&[0..entries.elems.len] {
+         if p*? => x: { x.drop() }
+     }
+diff --git a/web.nox b/web.nox
+index 646c5e6..01618db 100644
+--- a/web.nox
++++ b/web.nox
+@@ -39,6 +39,10 @@ export {
+     QuerySet,
+     RenderBundleEncoder,
+     RenderBundle,
++    PipelineCache,
++    device_pipeline_cache,
++    pipeline_cache_data,
++    pipeline_cache_drop,
+     Surface,
+     instance_new,
+     adapter_backend,
+@@ -192,6 +196,17 @@ RenderPass := Object;
+ RenderBundleEncoder := Object;
+ RenderBundle := Object;
+ QuerySet := Object;
++PipelineCache := u32;                    // a page has none: the browser keeps its own
++
++device_pipeline_cache := proc(d: Device, desc: *gpu.PipelineCacheDescriptor) -> ?PipelineCache {
++    return null;
++};
++
++pipeline_cache_data := proc(c: PipelineCache, a: std.mem.Allocator) -> *mut []u8 {
++    return a.alloc(u8, 0).ok orelse std.panic("gpu: no memory");
++};
++
++pipeline_cache_drop := proc(c: PipelineCache) { };
+ Surface := Object;                       // a canvas and its "webgpu" context
+ 
+ // ------------------------------------------------------------ WebGPU's dictionaries
+@@ -1937,4 +1952,5 @@ FEATURE := [
+     "immediates"&,                       // not a WebGPU feature: gpu.js answers from WGSL's immediate_address_space
+     ""&,                                 // pipeline statistics: the desktop's
+     ""&,                                 // multi-draw with a count buffer: the desktop's
++    ""&,                                 // pipeline cache: the desktop's (a browser keeps its own)
+ ];

@@ -171,6 +171,8 @@ start takes about 0.1 s on Vulkan and 14 s on Direct3D 12 one after
 another (making them at once helps). So prefer Vulkan, the default on
 Windows, and keep Direct3D 12 as a fallback for machines without a working
 Vulkan driver.
+What a cache would take, and what it gave when built and measured, is in
+[docs/pipeline-cache/](docs/pipeline-cache/README.md).
 
 ### Windows
 
@@ -512,5 +514,5 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   has none, and wgpu's own is Vulkan only (empty on Direct3D 12). The
   driver's cache keeps them on Vulkan (a warm start of Roamstead's 21
   pipelines: about 0.1 s on an RTX 4070 SUPER); Direct3D 12 compiles
-  again at every start.
+  again at every start. See docs/pipeline-cache/ for the route.
 - GPU code written in Nox instead of WGSL.
