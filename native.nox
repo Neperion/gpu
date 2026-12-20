@@ -2356,6 +2356,7 @@ FEATURE := [
     w.WGPUFeatureName_TextureComponentSwizzle,
     NO_FEATURE,                          // subgroup size control: not in wgpu-native v29
     w.WGPUFeatureName.from(w.WGPUNativeFeature_Immediates),
+    NO_FEATURE,                          // unaligned compressed textures: not in wgpu-native v29
     w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineStatisticsQuery),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_MultiDrawIndirectCount),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_TextureBindingArray),

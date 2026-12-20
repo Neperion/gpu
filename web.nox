@@ -1978,6 +1978,7 @@ FEATURE := [
     "texture-component-swizzle"&,
     "subgroup-size-control"&,
     "immediates"&,                       // not a WebGPU feature: gpu.js answers from WGSL's immediate_address_space
+    "texture-compression-unaligned"&,
     ""&,                                 // pipeline statistics: the desktop's
     ""&,                                 // multi-draw with a count buffer: the desktop's
     ""&,                                 // texture binding arrays: the desktop's

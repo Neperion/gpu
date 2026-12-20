@@ -10,11 +10,50 @@ IMMEDIATE := "struct Push { add: u32, times: u32 }\nvar<immediate> push: Push;\n
 // The four channels of a view, as the shader sees them.
 SWIZZLED := "@group(0) @binding(0) var picture: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> out: array<f32, 4>;\n@compute @workgroup_size(1)\nfn main() {\n    let c = textureLoad(picture, vec2u(0, 0), 0);\n    out = array<f32, 4>(c.r, c.g, c.b, c.a);\n}\n";
 // Draws nothing but a depth only the pass itself sees.
+// the last texel of a BC1 texture
+CORNER := "override last: u32;\n@group(0) @binding(0) var picture: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> out: array<f32, 4>;\n@compute @workgroup_size(1)\nfn main() {\n    let c = textureLoad(picture, vec2u(last, last), 0);\n    out = array<f32, 4>(c.r, c.g, c.b, c.a);\n}\n";
 FLAT := "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n    return vec4f(p[i], 0.5, 1.0);\n}\n@fragment fn fs() -> @location(0) vec4f {\n    return vec4f(0.0, 1.0, 0.0, 1.0);\n}\n";
 
 fail := proc(what: *str) -> Result(gpu.Error) {
     println(f"FAILED: {what}");
     return .map_failed;
+};
+
+// The last texel of a `size` x `size` BC1 texture, all red.
+corner := proc(device: gpu.Device, s: std.Stream, size: u32) -> Result(gpu.Error, [4]f32) {
+    block := [u8.from(0x00), 0xf8, 0x00, 0xf8, 0, 0, 0, 0];
+    blocks: [32]u8 = undefined;
+    for b: in blocks mut&[..], i: usize in 0.. {
+        b* = block[i % 8];
+    }
+    picture := device.texture_with(.{ .size = .{ .width = size, .height = size }, .format = .bc1_rgba_unorm, .usage = .{ .texture_binding = true } }, blocks&[..]);
+    defer picture.drop();
+    module := device.shader("corner"&, CORNER&);
+    defer module.drop();
+    constants := [gpu.Constant{ .key = "last"&, .value = f64.from(size - 1) }];
+    pipeline := device.compute_pipeline(.{ .label = "corner"&, .module = module, .constants = constants&[..] });
+    defer pipeline.drop();
+    result := device.buffer(.{ .size = 16, .usage = .{ .storage = true, .copy_src = true } });
+    defer result.drop();
+    out := device.buffer(.{ .size = 16, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer out.drop();
+    view := picture.view();
+    defer view.drop();
+    group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.view(0, view), gpu.BindGroupEntry.buffer(1, result)]&);
+    defer group.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group);
+    pass.dispatch(1);
+    pass.end();
+    encoder.copy_buffer_to_buffer(result, 0, out, 0, 16);
+    device.queue.submit([encoder.finish()]&);
+    try out.map(s, .read);
+    c: [4]f32 = undefined;
+    out.read(0, std.mem.bytes_of(c mut&[..]));
+    out.unmap();
+    return c;
 };
 
 main := proc() -> Result(gpu.Error) {
@@ -62,7 +101,7 @@ main := proc() -> Result(gpu.Error) {
     print("has:");
     wanted: [8]gpu.Feature = undefined;
     n: usize = 0;
-    newer: [6]gpu.Feature = .{ .core_features_and_limits, .texture_formats_tier1, .texture_formats_tier2, .texture_component_swizzle, .subgroup_size_control, .immediates };
+    newer: [7]gpu.Feature = .{ .core_features_and_limits, .texture_formats_tier1, .texture_formats_tier2, .texture_component_swizzle, .subgroup_size_control, .immediates, .texture_compression_unaligned };
     for f: in newer& {
         if adapter.has(f*) {
             print(f" {f*.tag_name()}");
@@ -71,6 +110,11 @@ main := proc() -> Result(gpu.Error) {
         }
     }
     println("");
+    // (BC for the unaligned texture below)
+    if adapter.has(.texture_compression_unaligned) and adapter.has(.texture_compression_bc) {
+        wanted[n] = .texture_compression_bc;
+        n += 1;
+    }
     limits := gpu.Limits.default();
     limits.max_immediate_size = adapter.limits().max_immediate_size;
     if adapter.has(.immediates) and limits.max_immediate_size < 8 {
@@ -170,6 +214,31 @@ main := proc() -> Result(gpu.Error) {
         println("swizzle: rrr1 reads grey");
     } else {
         println("swizzle: not here");
+    }
+
+    // a compressed texture of 5x5 texels: 2x2 BC1 blocks, all red. (Its
+    // last texel is checked when an 8x8 one reads right: SwiftShader in
+    // Chrome reads every BC texel as 0.)
+    if device.has(.texture_compression_unaligned) and device.has(.texture_compression_bc) {
+        message: [512]u8 = undefined;
+        device.push_error_scope(.validation);
+        odd := try corner(device, s, 5);
+        caught := try device.pop_error_scope(s, message mut&[..]);
+        if caught? => e: {
+            println(f"unaligned: {e.message}");
+            return fail("a 5x5 BC1 texture"&);
+        }
+        control := try corner(device, s, 8);
+        if control[0] == 0.0 {
+            println("unaligned compressed texture: 5x5 BC1 made and written (this engine reads no BC texels)");
+        } else if odd[0] != 1.0 or odd[1] != 0.0 or odd[2] != 0.0 or odd[3] != 1.0 {
+            println(f"unaligned: {odd[0]} {odd[1]} {odd[2]} {odd[3]}");
+            return fail("the unaligned texture's corner"&);
+        } else {
+            println("unaligned compressed texture: 5x5 BC1, its corner red");
+        }
+    } else {
+        println("unaligned compressed textures: not here");
     }
 
     // a transient depth attachment: used within the pass, never stored

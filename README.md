@@ -342,11 +342,15 @@ depth := device.texture(.{ ..., .usage = .{ .render_attachment = true, .transien
 
 New features: `.core_features_and_limits`, `.texture_formats_tier1`,
 `.texture_formats_tier2`, `.texture_component_swizzle`,
-`.subgroup_size_control`, `.immediates`. On the desktop (wgpu-native
+`.subgroup_size_control`, `.immediates`, and
+`.texture_compression_unaligned`, which allows compressed textures of any
+size, not only whole blocks: a 5x5 BC1 picture without padding it to 8x8.
+`device.texture_with` writes such a texture up to its blocks' edge. On the desktop (wgpu-native
 v29) immediates need the feature and a `max_immediate_size`; a page has
 them wherever WGSL has `immediate_address_space`, and the same shader
 works in both without `requires`. wgpu-native has no swizzles, no
-subgroup size control, and makes transient textures ordinary ones;
+subgroup size control, no unaligned compressed textures, and makes
+transient textures ordinary ones;
 `has_wgsl` there answers from the list naga takes.
 
 ### Uploads
@@ -551,7 +555,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
-| `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a transient depth attachment (each where the engine has it) |
+| `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a 5x5 BC1 texture, a transient depth attachment (each where the engine has it) |
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
