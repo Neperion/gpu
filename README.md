@@ -152,34 +152,6 @@ start with the given ones (comma-separated). With several modules, each
 line names its module, which makes it easy to time versions of one shader
 side by side.
 
-### Pipeline cache
-
-Most of a warm start on Direct3D 12 goes to DXC compiling the shaders
-again: D3D12 keeps nothing between runs. A `gpu.PipelineCache` keeps the
-compiled pipelines: the compiled shaders (DXIL) on Direct3D 12, the
-driver's pipeline cache on Vulkan. Save its data after the pipelines are
-made, and start from it next time:
-
-```nox
-features := [gpu.Feature{ .pipeline_cache }];
-device := try adapter.device(s, .{ .features = features&[0..(1 if adapter.has(.pipeline_cache) else 0)] });
-cache := device.pipeline_cache_file(s, a, "pipelines.bin"&);    // null: no cache here
-light := device.compute_pipeline(.{ .module = world, .entry = "light"&, .cache = cache });
-// ... the other pipelines, also `_start` ones
-if cache? => c: { _ = c.save(s, a, "pipelines.bin"&); c.drop(); }
-```
-
-`device.pipeline_cache(.{ .data = bytes })` and `cache.data(a)` do the same
-without files. Data from another GPU, driver or wgpu-native build is passed
-over and the cache starts empty (`.fallback = false` makes that an error).
-A changed shader only misses: entries are keyed by the shader itself.
-
-Stock wgpu-native has no pipeline cache in its C API, and wgpu's Direct3D 12
-cache is empty, so gpu uses its own build of wgpu-native v29 (see
-Building). Metal, OpenGL and pages have none: `Device.pipeline_cache` gives
-null there (a browser keeps its own). `shader_time --cache FILE` shows the
-warm start.
-
 ### Backends
 
 `gpu.Instance.new(.{ .backend = .dx12 })` asks for one backend of the
@@ -188,6 +160,19 @@ wgpu's own choice: Vulkan, Metal or Direct3D 12, then OpenGL).
 `adapter.backend()` says which one an adapter runs on (`.webgpu` in a page).
 On Direct3D 12 shaders are compiled by DXC when dxcompiler.dll is beside the
 program or on the PATH, and otherwise by the older, much slower FXC.
+
+**Direct3D 12 compiles every shader again at every start.** gpu keeps no
+pipeline cache: wgpu-native's C API has none, and wgpu's own cache works
+on Vulkan only (on Direct3D 12 it holds nothing). On Vulkan the driver
+keeps its own cache, so only the first start after a shader or driver
+change pays. On Direct3D 12 there is no such cache, and every start pays
+the full time. For Roamstead's 21 pipelines on an RTX 4070 SUPER, a warm
+start takes about 0.1 s on Vulkan and 14 s on Direct3D 12 one after
+another (making them at once helps). So prefer Vulkan, the default on
+Windows, and keep Direct3D 12 as a fallback for machines without a working
+Vulkan driver.
+What a cache would take, and what it gave when built and measured, is in
+[docs/pipeline-cache/](docs/pipeline-cache/README.md).
 
 ### Windows
 
@@ -428,13 +413,9 @@ The device must be asked for it: `adapter.device(s, .{ .features = [gpu.Feature{
 
 ### Desktop
 
-wgpu-native is gpu's own build of
-[its v29 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.0.0)
-with the patches in `wgpu-native/` (pipeline caches, above), published
-as this repository's `wgpu-native-v29.0.0.0-N` releases by the
-`wgpu-native` workflow (push a branch `release/wgpu-native-v29.0.0.0-N`).
-`wgpu-native/build.sh TARGET OUT.zip` builds one by hand. gpu's
-`build.nox` names it for x86_64 and aarch64 Linux, x86_64 Windows (the
+wgpu-native comes from
+[its releases](https://github.com/gfx-rs/wgpu-native/releases): gpu's
+`build.nox` names v29 for x86_64 and aarch64 Linux, x86_64 Windows (the
 MinGW build) and x86_64 and aarch64 macOS, each with its SHA-256. The
 first build for a system downloads it into the compiler's cache; every
 build then adds its header folder, its library and the run-time path by
@@ -497,7 +478,6 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a transient depth attachment (each where the engine has it) |
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
-| `tests/cache.nox` | pipelines made with a pipeline cache, its data saved to a file and read back, junk data passed over; `-- dx12` for one backend (skipped without a cache) |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
@@ -522,7 +502,6 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   commands one function each.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
 - `build.nox`: wgpu-native, a release for each desktop system.
-- `wgpu-native/`: the patches and build script of gpu's wgpu-native.
 - `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
@@ -531,5 +510,9 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 
 - External (video) textures and pictures copied straight from a page's
   images.
-- A pipeline cache on Metal (wgpu has none there yet).
+- A cache of compiled pipelines kept between runs. wgpu-native's C API
+  has none, and wgpu's own is Vulkan only (empty on Direct3D 12). The
+  driver's cache keeps them on Vulkan (a warm start of Roamstead's 21
+  pipelines: about 0.1 s on an RTX 4070 SUPER); Direct3D 12 compiles
+  again at every start. See docs/pipeline-cache/ for the route.
 - GPU code written in Nox instead of WGSL.

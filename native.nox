@@ -38,11 +38,7 @@ export {
     QuerySet,
     RenderBundleEncoder,
     RenderBundle,
-    PipelineCache,
     Surface,
-    device_pipeline_cache,
-    pipeline_cache_data,
-    pipeline_cache_drop,
     instance_new,
     instance_has_wgsl,
     compute_statistics_begin,
@@ -195,7 +191,6 @@ RenderPass := w.WGPURenderPassEncoder;
 RenderBundleEncoder := w.WGPURenderBundleEncoder;
 RenderBundle := w.WGPURenderBundle;
 QuerySet := w.WGPUQuerySet;
-PipelineCache := w.WGPUPipelineCache;
 Surface := w.WGPUSurface;
 
 // webgpu.h's "not given" values
@@ -1233,49 +1228,7 @@ device_compute_pipeline := proc(d: Device, desc: *gpu.ComputePipelineDescriptor)
     p.compute.entryPoint = maybe_view(desc*.entry);
     p.compute.constantCount = desc*.constants.len;
     p.compute.constants = constants[&];
-    extras := cache_extras(desc*.cache);
-    if desc*.cache != null {
-        p.nextInChain = extras.chain mut&;
-    }
     return w.wgpuDeviceCreateComputePipeline(d, p&);
-};
-
-// The chained struct that gives a pipeline its cache (gpu's wgpu-native build).
-cache_extras := proc(cache: ?gpu.PipelineCache) -> w.WGPUPipelineCacheExtras {
-    e := std.mem.zeroes(w.WGPUPipelineCacheExtras);
-    e.chain.sType = w.WGPUSType.from(w.WGPUSType_PipelineCacheExtras);
-    if cache? => c: {
-        e.cache = c.raw;
-    }
-    return e;
-};
-
-device_pipeline_cache := proc(d: Device, desc: *gpu.PipelineCacheDescriptor) -> ?PipelineCache {
-    c := std.mem.zeroes(w.WGPUPipelineCacheDescriptor);
-    c.label = view(desc*.label);
-    if desc*.data.len > 0 {
-        c.data = desc*.data.ptr;
-        c.dataSize = desc*.data.len;
-    }
-    c.fallback = 1 if desc*.fallback else 0;
-    raw := w.wgpuDeviceCreatePipelineCache(d, c&);
-    if raw == null {
-        return null;
-    }
-    return raw;
-};
-
-pipeline_cache_data := proc(c: PipelineCache, a: std.mem.Allocator) -> *mut []u8 {
-    size := w.wgpuPipelineCacheGetData(c, null, 0);
-    bytes := a.alloc(u8, size).ok orelse std.panic("gpu: no memory for a pipeline cache's data");
-    if size > 0 {
-        _ = w.wgpuPipelineCacheGetData(c, bytes.ptr, size);
-    }
-    return bytes;
-};
-
-pipeline_cache_drop := proc(c: PipelineCache) {
-    w.wgpuPipelineCacheRelease(c);
 };
 
 compute_pipeline_drop := proc(p: ComputePipeline) {
@@ -1433,10 +1386,6 @@ device_render_pipeline := proc(d: Device, desc: *gpu.RenderPipelineDescriptor) -
         fragment.targetCount = f.targets.len;
         fragment.targets = targets[&];
         p.fragment = fragment&;
-    }
-    extras := cache_extras(desc*.cache);
-    if desc*.cache != null {
-        p.nextInChain = extras.chain mut&;
     }
     return w.wgpuDeviceCreateRenderPipeline(d, p&);
 };
@@ -2261,7 +2210,6 @@ FEATURE := [
     w.WGPUFeatureName.from(w.WGPUNativeFeature_Immediates),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineStatisticsQuery),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_MultiDrawIndirectCount),
-    w.WGPUFeatureName.from(w.WGPUNativeFeature_PipelineCache),
 ];
 NO_FEATURE := w.WGPUFeatureName.from(0);
 COMPONENT := [

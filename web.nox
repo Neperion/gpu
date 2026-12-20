@@ -39,10 +39,6 @@ export {
     QuerySet,
     RenderBundleEncoder,
     RenderBundle,
-    PipelineCache,
-    device_pipeline_cache,
-    pipeline_cache_data,
-    pipeline_cache_drop,
     Surface,
     instance_new,
     adapter_backend,
@@ -196,17 +192,6 @@ RenderPass := Object;
 RenderBundleEncoder := Object;
 RenderBundle := Object;
 QuerySet := Object;
-PipelineCache := u32;                    // a page has none: the browser keeps its own
-
-device_pipeline_cache := proc(d: Device, desc: *gpu.PipelineCacheDescriptor) -> ?PipelineCache {
-    return null;
-};
-
-pipeline_cache_data := proc(c: PipelineCache, a: std.mem.Allocator) -> *mut []u8 {
-    return a.alloc(u8, 0).ok orelse std.panic("gpu: no memory");
-};
-
-pipeline_cache_drop := proc(c: PipelineCache) { };
 Surface := Object;                       // a canvas and its "webgpu" context
 
 // ------------------------------------------------------------ WebGPU's dictionaries
@@ -1952,5 +1937,4 @@ FEATURE := [
     "immediates"&,                       // not a WebGPU feature: gpu.js answers from WGSL's immediate_address_space
     ""&,                                 // pipeline statistics: the desktop's
     ""&,                                 // multi-draw with a count buffer: the desktop's
-    ""&,                                 // pipeline cache: the desktop's (a browser keeps its own)
 ];

@@ -3,8 +3,8 @@
 # (pipeline caches: Vulkan's exposed, Direct3D 12's made), zipped in the
 # release's own layout (include/webgpu, lib, wgpu-native-meta).
 #
-#   wgpu-native/build.sh RUST-TARGET OUT.zip
-#   e.g. wgpu-native/build.sh x86_64-pc-windows-gnu /tmp/wgpu-windows-x86_64-gnu-release.zip
+#   docs/pipeline-cache/build.sh RUST-TARGET OUT.zip
+#   e.g. docs/pipeline-cache/build.sh x86_64-pc-windows-gnu /tmp/wgpu-windows-x86_64-gnu-release.zip
 #
 # Needs git, cargo with the target added (`rustup target add ...`),
 # clang (for bindgen), zip, and for Windows MinGW's gcc.
