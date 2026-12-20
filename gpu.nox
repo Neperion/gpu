@@ -168,6 +168,9 @@ export {
     QueryType,
     AlphaMode,
     Feature,
+    FeatureLevel,
+    Component,
+    Swizzle,
     DebugCall,
     ShaderSource,
     WholeMessage,
@@ -424,7 +427,21 @@ Feature := union {
     dual_source_blending:,
     subgroups:,
     primitive_index:,
+    // newer ones (2025-2026)
+    core_features_and_limits:,           // the device is a full WebGPU one, not a compatibility-mode one
+    texture_formats_tier1:,              // r16unorm and kin, more render/storage formats
+    texture_formats_tier2:,              // read-write storage on more formats (gives tier1)
+    texture_component_swizzle:,          // `TextureViewDescriptor.swizzle`
+    subgroup_size_control:,              // WGSL `@subgroup_size(n)` (pages only so far)
+    immediates:,                         // `var<immediate>`, `set_immediates` (see below)
 };
+
+// What an adapter must be able to do: `.core` is all of WebGPU;
+// `.compatibility` also allows older GPUs (OpenGL ES 3.1, Direct3D 11
+// class) whose devices lack some of it, unless they have
+// `.core_features_and_limits`. wgpu-native gives the same adapters
+// either way.
+FeatureLevel := union { core:, compatibility: };
 // How a window shows its pictures (the desktop's; a page has its own).
 PresentMode := union { fifo:, fifo_relaxed:, immediate:, mailbox: };
 
@@ -464,6 +481,9 @@ TextureUsage := struct {
     texture_binding: bool = false,
     storage_binding: bool = false,
     render_attachment: bool = false,
+    // only drawn into within one render pass, never stored: tile GPUs keep
+    // it on chip (render_attachment only, store_op .discard)
+    transient_attachment: bool = false,
 };
 
 TextureUsage.bits := proc(self: Self) -> u64 {
@@ -523,10 +543,19 @@ Instance.drop := proc(self: Self) {
     impl.instance_drop(self.raw);
 };
 
+// Whether WGSL here has a language extension, by WGSL's name for it
+// ("pointer_composite_access", "immediate_address_space"): what a shader
+// may name in `requires ...;`. A page asks the browser; on the desktop it
+// is the list of what wgpu-native's naga takes, checked by tests/newer.nox.
+Instance.has_wgsl := proc(self: Self, name: *str) -> bool {
+    return impl.instance_has_wgsl(self.raw, name);
+};
+
 AdapterOptions := struct {
     power: ?PowerPreference = null,
     fallback: bool = false,              // the software adapter, if there is one
     surface: ?Surface = null,            // one that can draw to it (the desktop's choice)
+    feature_level: FeatureLevel = .core,
 };
 
 // The best adapter for `options`, or `.no_adapter`.
@@ -642,6 +671,9 @@ Limits := struct {
     max_compute_workgroup_size_y: u32 = 256,
     max_compute_workgroup_size_z: u32 = 64,
     max_compute_workgroups_per_dimension: u32 = 65535,
+    // bytes of `var<immediate>` data: 0 asks for none (a page's devices
+    // all have some; the desktop's need `.immediates`)
+    max_immediate_size: u32 = 0,
 };
 
 Limits.default := proc() -> Self {
@@ -905,6 +937,49 @@ TextureViewDescriptor := struct {
     mip_count: ?u32 = null,              // null: the rest
     base_layer: u32 = 0,
     layer_count: ?u32 = null,
+    swizzle: ?Swizzle = null,            // needs `.texture_component_swizzle`
+};
+
+// Where each channel a shader reads from a view comes from: a channel of
+// the texture, or 0 or 1. `Swizzle.of("rrr1")` shows a one-channel
+// texture as grey, as WebGPU spells it.
+Component := union { zero:, one:, r:, g:, b:, a: };
+Swizzle := struct {
+    r: Component = .r,
+    g: Component = .g,
+    b: Component = .b,
+    a: Component = .a,
+};
+
+// Four of r g b a 0 1, as in WebGPU's `swizzle: "rrr1"`; null for anything else.
+Swizzle.of := proc(text: *str) -> ?Self {
+    if text.len != 4 {
+        return null;
+    }
+    parts: [4]Component = undefined;
+    for part: in parts mut&[..], i: usize in 0.. {
+        switch text[i]* {
+            '0' do { part* = .zero }
+            '1' do { part* = .one }
+            'r' do { part* = .r }
+            'g' do { part* = .g }
+            'b' do { part* = .b }
+            'a' do { part* = .a }
+            else { return null }
+        }
+    }
+    return .{ .r = parts[0], .g = parts[1], .b = parts[2], .a = parts[3] };
+};
+
+// As WebGPU writes it ("rrr1").
+Swizzle.text := proc(self: Self) -> [4]u8 {
+    LETTERS := "01rgba";
+    return .{
+        LETTERS[Component.tag_of(self.r)],
+        LETTERS[Component.tag_of(self.g)],
+        LETTERS[Component.tag_of(self.b)],
+        LETTERS[Component.tag_of(self.a)],
+    };
 };
 
 TextureView := struct { raw: impl.TextureView };
@@ -1427,8 +1502,10 @@ BindGroupLayout.drop := proc(self: Self) {
 
 PipelineLayout := struct { raw: impl.PipelineLayout };
 
-Device.pipeline_layout := proc(self: Self, label: *str, groups: *[]BindGroupLayout) -> PipelineLayout {
-    return .{ .raw = impl.device_pipeline_layout(self.raw, label, groups) };
+// `immediate_size`: the bytes of `var<immediate>` data its shaders use
+// (a multiple of 4; a pipeline made with `layout = null` counts its own).
+Device.pipeline_layout := proc(self: Self, label: *str, groups: *[]BindGroupLayout, immediate_size: u32 = 0) -> PipelineLayout {
+    return .{ .raw = impl.device_pipeline_layout(self.raw, label, groups, immediate_size) };
 };
 
 PipelineLayout.drop := proc(self: Self) {
@@ -1813,6 +1890,14 @@ ComputePass.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dyn
     impl.compute_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
 };
 
+// Sets the pipeline's `var<immediate>` data from `offset` on (both
+// multiples of 4): the fastest way to give a shader a few numbers that
+// change at every dispatch or draw. Needs `.immediates` on the desktop;
+// in a page, WGSL's `requires immediate_address_space;`.
+ComputePass.set_immediates := proc(self: Self, offset: u32, bytes: *[]u8) {
+    impl.compute_set_immediates(self.raw, offset, bytes);
+};
+
 ComputePass.dispatch := proc(self: Self, x: u32, y: u32 = 1, z: u32 = 1) {
     impl.compute_dispatch(self.raw, x, y, z);
 };
@@ -1881,6 +1966,11 @@ RenderPass.set_pipeline := proc(self: Self, pipeline: RenderPipeline) {
 
 RenderPass.set_bind_group := proc(self: Self, index: u32, group: BindGroup, dynamic_offsets: *[]u32 = std.mem.empty(u32)) {
     impl.render_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
+};
+
+// As `ComputePass.set_immediates`.
+RenderPass.set_immediates := proc(self: Self, offset: u32, bytes: *[]u8) {
+    impl.render_set_immediates(self.raw, offset, bytes);
 };
 
 RenderPass.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {

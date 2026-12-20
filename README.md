@@ -284,6 +284,38 @@ field or an array of structs is checked against its member's struct; a
 runtime-sized array at the end needs no field. `gpu.layout_difference`
 is the same check as a value, for a shader read at run time.
 
+### Newer WebGPU
+
+What WebGPU gained in 2025 and 2026, where the engine has it:
+
+```nox
+adapter := try instance.adapter(s, .{ .feature_level = .compatibility });   // older GPUs too
+if instance.has_wgsl("pointer_composite_access"&) { ... }                   // WGSL's `requires` names
+
+// immediates: a few bytes a shader reads as `var<immediate> push: Push;`,
+// set per dispatch or draw, without a buffer
+limits := gpu.Limits.default();
+limits.max_immediate_size = adapter.limits().max_immediate_size;
+device := try adapter.device(s, .{ .features = [gpu.Feature.immediates]&, .limits = limits });
+layout := device.pipeline_layout("push"&, groups&, 8);                     // 8 bytes of immediates
+pass.set_immediates(0, std.mem.as_bytes(numbers&));
+
+// a one-channel texture seen as grey (`.texture_component_swizzle`)
+view := texture.view(.{ .swizzle = gpu.Swizzle.of("rrr1"&) });
+
+// a depth buffer that never leaves the pass (kept on chip on tile GPUs)
+depth := device.texture(.{ ..., .usage = .{ .render_attachment = true, .transient_attachment = true } });
+```
+
+New features: `.core_features_and_limits`, `.texture_formats_tier1`,
+`.texture_formats_tier2`, `.texture_component_swizzle`,
+`.subgroup_size_control`, `.immediates`. On the desktop (wgpu-native
+v29) immediates need the feature and a `max_immediate_size`; a page has
+them wherever WGSL has `immediate_address_space`, and the same shader
+works in both without `requires`. wgpu-native has no swizzles, no
+subgroup size control, and makes transient textures ordinary ones;
+`has_wgsl` there answers from the list naga takes.
+
 ### GPU timers
 
 ```nox
@@ -370,6 +402,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
+| `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a transient depth attachment (each where the engine has it) |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
