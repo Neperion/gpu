@@ -1,0 +1,197 @@
+// One device used from several threads at once: each makes its own
+// buffers, records and submits its own commands with a pipeline they all
+// share, and reads its numbers back; each has its own error scopes, which
+// catch only that thread's errors (thread 1 makes a bad buffer every
+// round, the others never do); one thread makes a broken shader, whose
+// error lands in that shader only. Then two threads make devices and
+// drop them at once. `-- ROUNDS` (default 20).
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+thread := std.thread;
+atomic := std.atomic;
+
+builtin := import("builtin");
+SHADER := builtin.read_file("compute.wgsl");
+BROKEN := "@compute @workgroup_size(1)\nfn main() {\n    let n: u32 = 1.5;\n}\n";
+
+THREADS := 4;
+N := 4096;
+
+Shared := struct {
+    device: gpu.Device,
+    pipeline: gpu.ComputePipeline,
+    rounds: usize,
+    failures: atomic.Value(u32),
+};
+
+fail := proc(sh: *mut Shared, id: usize, what: *str) {
+    println(f"FAILED (thread {id}): {what}");
+    _ = sh*.failures mut&.fetch_add(1, .relaxed);
+};
+
+// Whether the innermost scope caught an error.
+caught := proc(device: gpu.Device, s: std.Stream, text: *mut []u8) -> bool {
+    switch device.pop_error_scope(s, text) {
+        .ok => e: do { return e != null }
+        .err do { return true }
+    }
+};
+
+work := proc(sh: *mut Shared, id: usize) {
+    s := std.Stream.blocking();
+    device := sh*.device;
+    values: [N]u32 = undefined;
+    got: [N]u32 = undefined;
+    text: [1024]u8 = undefined;
+    for round: in 0..sh*.rounds {
+        device.push_error_scope(.validation);
+        device.push_error_scope(.out_of_memory);
+        if id == 1 {
+            bad := device.buffer(.{ .label = "bad"&, .size = 64, .usage = .{ .map_read = true, .storage = true } });
+            bad.drop();
+        }
+        if id == 2 and round == 0 {
+            broken := device.shader("broken"&, BROKEN&);
+            got_messages := broken.messages(s, std.heap.allocator).ok orelse null;
+            if got_messages == null {
+                fail(sh, id, "no messages"&);
+                return;
+            }
+            messages := got_messages?;
+            errors: usize = 0;
+            for m: in messages.items {
+                if m*.kind == .error { errors += 1 }
+            }
+            messages mut&.drop(std.heap.allocator);
+            broken.drop();
+            if errors == 0 {
+                fail(sh, id, "the broken shader has no error"&);
+            }
+        }
+        // its own numbers through the shared pipeline: v * 2 + 1
+        base := u32.from(id * 1_000_000 + round * 10_000);
+        for v: in values mut&[..], i: u32 in 0.. {
+            v* = base + i;
+        }
+        data := device.buffer(.{ .label = "data"&, .size = N * 4, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+        out := device.buffer(.{ .label = "out"&, .size = N * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+        device.queue.write(data, 0, values[..]&);
+        group := device.bind_group(""&, sh*.pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.set_pipeline(sh*.pipeline);
+        pass.set_bind_group(0, group);
+        pass.dispatch(u32.from(N / 64));
+        pass.end();
+        encoder.copy_buffer_to_buffer(data, 0, out, 0, N * 4);
+        device.queue.submit([encoder.finish()]&);
+        if out.map(s, .read) == .err {
+            fail(sh, id, "map"&);
+            return;
+        }
+        out.read(0, std.mem.bytes_of(got mut&[..]));
+        out.unmap();
+        group.drop();
+        data.drop();
+        out.drop();
+        for g: in got&[..], i: u32 in 0.. {
+            if g* != (base + i) * 2 + 1 {
+                fail(sh, id, "wrong numbers"&);
+                break;
+            }
+        }
+        // the scopes: only thread 1's validation scope caught anything
+        memory := caught(device, s, text mut&[..]);
+        validation := caught(device, s, text mut&[..]);
+        if memory {
+            fail(sh, id, "an out-of-memory error"&);
+        }
+        if id == 1 and !validation {
+            fail(sh, id, "its bad buffer wasn't caught"&);
+        }
+        if id != 1 and validation {
+            fail(sh, id, "caught another thread's error"&);
+        }
+    }
+};
+
+no_device := proc(failures: *mut atomic.Value(u32)) {
+    println("FAILED: no device");
+    _ = failures.fetch_add(1, .relaxed);
+};
+
+// Makes a device, uses it a little, drops it: `times` over.
+devices := proc(adapter: gpu.Adapter, times: usize, failures: *mut atomic.Value(u32)) {
+    s := std.Stream.blocking();
+    for _ in 0..times {
+        made := adapter.device(s, .{ .label = "short"& }).ok orelse null;
+        if made == null {
+            no_device(failures);
+            return;
+        }
+        device := made?;
+        b := device.buffer(.{ .size = 256, .usage = .{ .storage = true } });
+        b.drop();
+        device.drop();
+    }
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    rounds: usize = 20;
+    args := std.process.args();
+    if args.len > 1 {
+        rounds = usize.parse(args[1]*).ok orelse 20;
+    }
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])}");
+    device := try adapter.device(s, .{ .label = "threads"& });
+    defer device.drop();
+    module := device.shader("double"&, SHADER&);
+    defer module.drop();
+    pipeline := device.compute_pipeline(.{ .label = "double"&, .module = module });
+    defer pipeline.drop();
+
+    sh := Shared{ .device = device, .pipeline = pipeline, .rounds = rounds, .failures = .{ .raw = 0 } };
+    threads: [THREADS]thread.Thread = undefined;
+    for t: in threads mut&[..], i: usize in 0.. {
+        t* = thread.Thread.spawn(std.heap.allocator, work, (sh mut&, i)).ok orelse std.panic("no thread");
+    }
+    // meanwhile this thread's own scope sees none of theirs
+    text: [1024]u8 = undefined;
+    device.push_error_scope(.validation);
+    for t: in threads mut&[..] {
+        t*.join();
+    }
+    if try device.pop_error_scope(s, text mut&[..]) != null {
+        println("FAILED (main): caught another thread's error");
+        _ = sh.failures mut&.fetch_add(1, .relaxed);
+    }
+    // (counted: thread 1's bad buffers were caught, the broken shader wasn't)
+    if device.errors() != 1 {
+        println(f"FAILED: {device.errors()} errors counted, not 1");
+        _ = sh.failures mut&.fetch_add(1, .relaxed);
+    }
+
+    // devices made and dropped on two threads at once
+    makers: [2]thread.Thread = undefined;
+    for t: in makers mut&[..] {
+        t* = thread.Thread.spawn(std.heap.allocator, devices, (adapter, usize.from(8), sh.failures mut&)).ok orelse std.panic("no thread");
+    }
+    for t: in makers mut&[..] {
+        t*.join();
+    }
+
+    failures := sh.failures&.load(.acquire);
+    if failures != 0 {
+        println(f"threads test FAILED: {failures} failures");
+        return .map_failed;
+    }
+    println(f"threads test passed: {THREADS} threads x {rounds} rounds on one device, errors: {device.errors()}");
+    return .ok;
+};
