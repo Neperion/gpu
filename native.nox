@@ -256,7 +256,7 @@ take_wait := proc() -> u32 {
             free = t*.taken mut&.cmpxchg(ABANDONED, 1, .acquire, .relaxed) == null;
         }
         if free {
-            if t*.value != 0 {                   // (a pipeline that came after it was abandoned)
+            if t*.value != 0 { // (a pipeline that came after it was abandoned)
                 switch t*.kind {
                     .plain do { }
                     .compute do { w.wgpuComputePipelineRelease(ComputePipeline.from(t*.value)) }
@@ -1944,8 +1944,7 @@ device_external_texture := proc(d: Device, desc: *gpu.ExternalTextureDescriptor)
     std.panic("gpu: external textures are a page's (the desktop has no video elements)");
 };
 
-external_texture_drop := proc(t: ExternalTexture) {
-};
+external_texture_drop := proc(t: ExternalTexture) { };
 
 queue_copy_external_image := proc(q: Queue, source: *gpu.ExternalImage, dest: *gpu.ExternalImageDest, size: gpu.Extent3D) {
     std.panic("gpu: copy_external_image is a page's (the desktop has no pictures of a page)");

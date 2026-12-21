@@ -112,7 +112,7 @@ difference_at := proc(T: type, wgsl: *str, name: *str) -> ?LayoutDifference {
                 }
             }
         }
-        if !found and !m.layout.runtime {           // (an array without a length can follow the struct)
+        if !found and !m.layout.runtime { // (an array without a length can follow the struct)
             return LayoutDifference{ .name = name, .member = m.name, .problem = .missing, .wgsl = m.offset };
         }
         whole = r.layout;

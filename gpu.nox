@@ -2357,7 +2357,7 @@ Timer := struct {
     resolved: Buffer,
     readback: [TIMER_FRAMES]Buffer,
     mapping: [TIMER_FRAMES]?Pending = [null].repeat(TIMER_FRAMES),   // a read-back under way
-    labels: [TIMER_FRAMES][TIMER_SPANS]* str = undefined,
+    labels: [TIMER_FRAMES][TIMER_SPANS]*str = undefined,
     counts: [TIMER_FRAMES]u32 = [0].repeat(TIMER_FRAMES),
     frame: usize = 0,
     names: [TIMER_SPANS]*str = undefined,

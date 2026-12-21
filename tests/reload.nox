@@ -38,7 +38,6 @@ run := proc(s: std.Stream, device: gpu.Device, module: gpu.ShaderModule) -> Resu
     return got[10];
 };
 
-
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
     a := std.heap.allocator;
