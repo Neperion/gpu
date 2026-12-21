@@ -60,7 +60,7 @@ main := proc() -> Result(gpu.Error) {
         device.queue.submit([encoder.finish()]&);
         try back.map(s, .read);
         rows: [256]u32 = undefined;
-        back.read(0, std.mem.bytes_of(rows mut&[..]));
+        back.read(0, std.mem.mut_bytes_of(rows mut&[..]));
         back.unmap();
         for y: u32 in 0..4 {
             for x: u32 in 0..4 {
@@ -104,7 +104,7 @@ main := proc() -> Result(gpu.Error) {
     device.queue.submit([encoder.finish()]&);
     try back.map(s, .read);
     texels: [16]u32 = undefined;
-    back.read(0, std.mem.bytes_of(texels mut&[..]));
+    back.read(0, std.mem.mut_bytes_of(texels mut&[..]));
     back.unmap();
     for t: in texels&[..], i: u32 in 0.. {
         if !near(t*, expected(i % 4, i / 4)) {

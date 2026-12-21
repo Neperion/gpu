@@ -33,7 +33,7 @@ run := proc(s: std.Stream, device: gpu.Device, module: gpu.ShaderModule) -> Resu
     device.queue.submit([encoder.finish()]&);
     try back.map(s, .read);
     got: [64]u32 = undefined;
-    back.read(0, std.mem.bytes_of(got mut&[..]));
+    back.read(0, std.mem.mut_bytes_of(got mut&[..]));
     back.unmap();
     return got[10];
 };

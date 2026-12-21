@@ -90,7 +90,7 @@ work := proc(sh: *mut Shared, id: usize) {
             fail(sh, id, "map"&);
             return;
         }
-        out.read(0, std.mem.bytes_of(got mut&[..]));
+        out.read(0, std.mem.mut_bytes_of(got mut&[..]));
         out.unmap();
         group.drop();
         data.drop();

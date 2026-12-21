@@ -139,7 +139,7 @@ main := proc() -> Result(gpu.Error) {
         device.queue.submit([encoder.finish()]&);
         try out.map(s, .read);
         got: [1]u64 = undefined;
-        out.read(0, std.mem.bytes_of(got mut&[..]));
+        out.read(0, std.mem.mut_bytes_of(got mut&[..]));
         out.unmap();
         println(f"statistics: {got[0]} compute invocations");
         if got[0] != 256 {

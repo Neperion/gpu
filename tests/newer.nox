@@ -51,7 +51,7 @@ corner := proc(device: gpu.Device, s: std.Stream, size: u32) -> Result(gpu.Error
     device.queue.submit([encoder.finish()]&);
     try out.map(s, .read);
     c: [4]f32 = undefined;
-    out.read(0, std.mem.bytes_of(c mut&[..]));
+    out.read(0, std.mem.mut_bytes_of(c mut&[..]));
     out.unmap();
     return c;
 };
@@ -164,7 +164,7 @@ main := proc() -> Result(gpu.Error) {
         device.queue.submit([encoder.finish()]&);
         try out.map(s, .read);
         got: [100]u32 = undefined;
-        out.read(0, std.mem.bytes_of(got mut&[..]));
+        out.read(0, std.mem.mut_bytes_of(got mut&[..]));
         out.unmap();
         for g: in got&[..], i: u32 in 0.. {
             if g* != i * 4 + 11 {
@@ -205,7 +205,7 @@ main := proc() -> Result(gpu.Error) {
         device.queue.submit([encoder.finish()]&);
         try out.map(s, .read);
         c: [4]f32 = undefined;
-        out.read(0, std.mem.bytes_of(c mut&[..]));
+        out.read(0, std.mem.mut_bytes_of(c mut&[..]));
         out.unmap();
         if std.math.abs(c[0] - 0.2) > 0.01 or c[1] != c[0] or c[2] != c[0] or c[3] != 1.0 {
             println(f"swizzle: {c[0]} {c[1]} {c[2]} {c[3]}");

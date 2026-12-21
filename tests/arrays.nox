@@ -37,7 +37,7 @@ run := proc(s: std.Stream, device: gpu.Device, source: *str, entries: *[]gpu.Lay
     device.queue.submit([encoder.finish()]&);
     try readback.map(s, .read);
     got: [4]u32 = undefined;
-    readback.read(0, std.mem.bytes_of(got mut&[..]));
+    readback.read(0, std.mem.mut_bytes_of(got mut&[..]));
     readback.unmap();
     return got;
 };
