@@ -1,0 +1,239 @@
+// Kernels: compute shaders written in Nox (`proc.kernel(64)(...)`), which
+// the compiler writes as WGSL (`builtin.gpu.kernel(k)`). gpu.nox's
+// methods (`Device.kernel`, `ComputePass.run`, `Device.kernel_fault`) are
+// these.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("gpu.nox");
+
+export {
+    Kernel,
+    kernel,
+    KernelFault,
+    fault,
+    forget,
+}
+
+// How many buffers a kernel of type `K` takes: its parameters but the ids.
+buffers_of := proc(K: type) -> compl usize {
+    n: usize = 0;
+    for P: in K.params {
+        if P != builtin.gpu.Ids {
+            n += 1;
+        }
+    }
+    return n;
+};
+
+// A kernel ready to run: its pipeline, and the layout of its buffers.
+Kernel := proc(K: type) -> type {
+    return struct {
+        device: gpu.Device,
+        pipeline: gpu.ComputePipeline,
+        layout: gpu.BindGroupLayout,
+        size: [3]u32,                    // of a workgroup
+        checks: bool,                    // whether it has run-time checks
+    };
+};
+
+with K: type {
+    Kernel(K).drop := proc(self: Self) {
+        self.pipeline.drop();
+        self.layout.drop();
+    };
+
+    // Its buffers, in the order of its parameters (the ids are not one).
+    Kernel(K).bind := proc(self: Self, buffers: *[buffers_of(K)]gpu.Buffer) -> gpu.BindGroup {
+        ranges: [buffers_of(K)]gpu.BufferRange = undefined;
+        for r: in ranges mut&, b: in buffers {
+            r* = .{ .buffer = b* };
+        }
+        return self.bind_ranges(ranges&);
+    };
+
+    // The same, each a part of a buffer.
+    Kernel(K).bind_ranges := proc(self: Self, ranges: *[buffers_of(K)]gpu.BufferRange) -> gpu.BindGroup {
+        entries: [buffers_of(K) + 1]gpu.BindGroupEntry = undefined;
+        for e: in entries mut&, r: in ranges, k: u32 in 0.. {
+            e* = .{ .binding = k, .resource = .{ .buffer = r* } };
+        }
+        n := buffers_of(K);
+        if self.checks {
+            entries[n] = gpu.BindGroupEntry.buffer(u32.from(n), record(self.device));
+            n += 1;
+        }
+        return self.device.bind_group(""&, self.layout, entries&[..n]);
+    };
+
+    // How many workgroups `n` items take, one item an invocation (along x).
+    Kernel(K).groups := proc(self: Self, n: usize) -> u32 {
+        return u32.from((n + self.size[0] - 1) / self.size[0]);
+    };
+}
+
+// `k`, a `proc.kernel(...)`, compiled for `device`.
+kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
+    made := builtin.gpu.kernel(k);
+    static known: Known = .{ };
+    number := know(known mut&, made.name, made.checks);
+    entries: [buffers_of(k.type) + 1]gpu.LayoutEntry = undefined;
+    n: u32 = 0;
+    for P: in k.type.params {
+        if P != builtin.gpu.Ids {
+            entries[n] = gpu.LayoutEntry.buffer(n, .{ .compute = true }, .storage if P.mutable else .read_only_storage);
+            n += 1;
+        }
+    }
+    checks := made.checks.len > 0;
+    if checks {
+        entries[n] = gpu.LayoutEntry.buffer(n, .{ .compute = true }, .storage);
+        n += 1;
+    }
+    layout := device.bind_group_layout(made.name, entries&[..n]);
+    whole := device.pipeline_layout(made.name, [layout]&);
+    defer whole.drop();
+    module := device.shader(made.name, made.wgsl);
+    defer module.drop();
+    constants := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(number) }];
+    pipeline := device.compute_pipeline(.{
+        .label = made.name,
+        .layout = whole,
+        .module = module,
+        .constants = constants&[..] if checks else std.mem.empty(gpu.Constant),
+    });
+    return .{ .device = device, .pipeline = pipeline, .layout = layout, .size = made.size, .checks = checks };
+};
+
+// ------------------------------------------------------------ faults
+
+// The kernels of the program, by number (1 the first `kernel` made): a
+// fault record names one.
+Known := struct { number: u32 = 0, name: *str = ""&, checks: *str = ""&, next: ?*mut Known = null };
+static kernels: ?*mut Known = null;
+static kernel_count: u32 = 0;
+
+// Each device's fault record, made for its first kernel with checks.
+Record := struct { device: gpu.Device, buffer: gpu.Buffer };
+static records: [32]?Record = [null].repeat(32);
+static tables: std.atomic.SpinLock = .{ };
+
+RECORD_BYTES := 24;                      // builtin.gpu.Kernel's six `u32`s
+
+lock := proc() {
+    if builtin.target.os != .freestanding {
+        tables mut&.lock();
+    }
+};
+
+unlock := proc() {
+    if builtin.target.os != .freestanding {
+        tables mut&.unlock();
+    }
+};
+
+know := proc(known: *mut Known, name: *str, checks: *str) -> u32 {
+    lock();
+    defer unlock();
+    if known*.number == 0 {
+        kernel_count += 1;
+        known* = .{ .number = kernel_count, .name = name, .checks = checks, .next = kernels };
+        kernels = known;
+    }
+    return known*.number;
+};
+
+record := proc(device: gpu.Device) -> gpu.Buffer {
+    lock();
+    defer unlock();
+    for r: in records mut& {
+        if r*? => found: and found.device.raw == device.raw {
+            return found.buffer;
+        }
+    }
+    for r: in records mut& {
+        if r* == null {
+            buffer := device.buffer(.{ .label = "kernel faults"&, .size = RECORD_BYTES, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+            r* = Record{ .device = device, .buffer = buffer };
+            return buffer;
+        }
+    }
+    panic("gpu: more than 32 devices with kernels");
+};
+
+record_of := proc(device: gpu.Device) -> ?gpu.Buffer {
+    lock();
+    defer unlock();
+    for r: in records& {
+        if r*? => found: and found.device.raw == device.raw {
+            return found.buffer;
+        }
+    }
+    return null;
+};
+
+// (a device dropped: its record too)
+forget := proc(device: gpu.Device) {
+    lock();
+    defer unlock();
+    for r: in records mut& {
+        if r*? => found: and found.device.raw == device.raw {
+            found.buffer.drop();
+            r* = null;
+        }
+    }
+};
+
+// A check that failed in a kernel: the first one since the last look.
+KernelFault := struct {
+    kernel: *str,                        // the kernel's name
+    place: *str,                         // of the check in the source: "src/sim.nox:12:9"
+    what: *str,                          // "index out of bounds"
+    id: Vec(3, u32),                     // the invocation (`at.global`)
+    count: u32,                          // how many invocations failed a check
+};
+
+KernelFault.format := proc(this: *Self, out: *mut Formatter) {
+    others := this*.count - 1;
+    out.print(f"{this*.place}: {this*.what} in kernel '{this*.kernel}' (invocation {this*.id.x}, {this*.id.y}, {this*.id.z}");
+    if others > 0 {
+        out.print(f"; {others} more failed");
+    }
+    out.print(")");
+};
+
+fault := proc(device: gpu.Device, s: std.Stream) -> Result(gpu.Error, ?KernelFault) {
+    buffer := record_of(device)? orelse return null;
+    out := device.buffer(.{ .label = "kernel faults, read"&, .size = RECORD_BYTES, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer out.drop();
+    encoder := device.encoder("kernel faults"&);
+    encoder.copy_buffer_to_buffer(buffer, 0, out, 0, RECORD_BYTES);
+    encoder.clear_buffer(buffer);
+    device.queue.submit([encoder.finish()]&);
+    try out.map(s, .read);
+    words: [6]u32 = undefined;
+    out.read(0, std.mem.mut_bytes_of(words mut&[..]));
+    out.unmap();
+    if words[0] == 0 {
+        return null;
+    }
+    found := KernelFault{ .kernel = ""&, .place = ""&, .what = ""&, .id = [words[3], words[4], words[5]], .count = words[0] };
+    lock();
+    defer unlock();
+    at := kernels;
+    while at? => k: {
+        if k*.number == words[1] {
+            found.kernel = k*.name;
+            lines := k*.checks.split("\n"&);
+            for _ in 1..words[2] {
+                _ = lines mut&.next();
+            }
+            line := lines mut&.next()? orelse ""&;
+            parts := line.split(": "&);
+            found.place = parts mut&.next()? orelse ""&;
+            found.what = parts&.remaining();
+        }
+        at = k*.next;
+    }
+    return found;
+};

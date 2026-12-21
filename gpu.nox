@@ -42,6 +42,7 @@ web := builtin.target.arch == .wasm32 and builtin.target.os == .freestanding;
 impl := import("web.nox") if web else import("native.nox");
 layout := import("layout.nox");
 upload := import("upload.nox");
+kernels := import("kernel.nox");
 
 export {
     Error,
@@ -90,6 +91,12 @@ export {
     AdapterInfo,
     AdapterKind,
     Report,
+    // kernels: compute shaders written in Nox
+    Kernel,
+    KernelFault,
+    Ids,
+    barrier,
+    storage_barrier,
     // struct layouts checked against WGSL's
     check_layout,
     layout_difference,
@@ -204,6 +211,12 @@ wgsl_type_layout := layout.wgsl_type_layout;
 Mipmaps := upload.Mipmaps;
 Block := upload.Block;
 mip_levels := upload.mip_levels;
+
+Kernel := kernels.Kernel;
+KernelFault := kernels.KernelFault;
+Ids := builtin.gpu.Ids;
+barrier := builtin.gpu.barrier;
+storage_barrier := builtin.gpu.storage_barrier;
 
 // ------------------------------------------------------------ errors
 
@@ -718,6 +731,7 @@ Device := struct {
 };
 
 Device.drop := proc(self: Self) {
+    kernels.forget(self);
     impl.queue_drop(self.queue.raw);
     impl.device_drop(self.raw);
 };
@@ -1704,6 +1718,35 @@ BindGroup.drop := proc(self: Self) {
     impl.bind_group_drop(self.raw);
 };
 
+// ------------------------------------------------------------ kernels
+
+// A kernel, a compute shader written in Nox, ready to run on this device:
+//
+//   double := proc.kernel(64)(data: *mut []u32, at: gpu.Ids) {
+//       if at.global.x < data.len {
+//           data[at.global.x]* *= 2;
+//       }
+//   };
+//
+//   twice := device.kernel(double);
+//   group := twice.bind([data]&);              // its buffers, in order
+//   pass.run(twice, group, twice.groups(n));   // enough workgroups for `n` items
+//
+// The compiler writes it as WGSL, with a debug or safe build's checks
+// (`kernel_fault`).
+Device.kernel := proc(self: Self, k: compl) -> Kernel(k.type) {
+    return kernels.kernel(self, k);
+};
+
+// The first check that failed in a kernel (an index out of bounds, an
+// integer overflow, ...) since the last call, or null. The invocation it
+// failed in writes nothing more; the program goes on, so ask when the
+// results matter, once the commands are submitted. It waits for the GPU;
+// in a `-O fast` build there are no checks, and nothing to wait for.
+Device.kernel_fault := proc(self: Self, s: std.Stream) -> Result(Error, ?KernelFault) {
+    return kernels.fault(self, s);
+};
+
 // ------------------------------------------------------------ pipelines
 
 // A pipeline-overridable constant of the shader (`override` in WGSL).
@@ -2072,6 +2115,16 @@ ComputePass.begin_statistics := proc(self: Self, set: QuerySet, index: u32) {
 ComputePass.end_statistics := proc(self: Self) {
     impl.compute_statistics_end(self.raw);
 };
+
+// Runs a kernel over `x` by `y` by `z` workgroups, on the buffers of
+// `group` (`kernel.bind`).
+with K: type {
+    ComputePass.run := proc(self: Self, kernel: Kernel(K), group: BindGroup, x: u32, y: u32 = 1, z: u32 = 1) {
+        self.set_pipeline(kernel.pipeline);
+        self.set_bind_group(0, group);
+        self.dispatch(x, y, z);
+    };
+}
 
 ComputePass.dispatch := proc(self: Self, x: u32, y: u32 = 1, z: u32 = 1) {
     impl.compute_dispatch(self.raw, x, y, z);
