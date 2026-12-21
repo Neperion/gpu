@@ -1,0 +1,172 @@
+// What Direct3D 12's (and Vulkan's) shader compilers do with small WGSL
+// shaders: which writes compile, and which integer checks are right.
+//   nox run tools/probe/drivers.nox -- [dx12|vulkan]
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../../gpu.nox");
+
+HEAD := builtin.read_file("head.wgsl");
+
+WRITES: [26](*str, *str) = [
+    ("array"&, "a[(k + i) % 6u] = k + 9u;"&),
+    ("array in struct"&, "c.last[(k + i) % 3u] = k + 9u;"&),
+    ("vector item"&, "v[(k + i) % 3u] = k + 9u;"&),
+    ("vector item in struct"&, "c.at[(k + i) % 3u] = i32(k + 9u);"&),
+    ("field of struct in array"&, "cells[(k + i) % 3u].mode = k + 9u;"&),
+    ("struct in array"&, "cells[(k + i) % 3u] = c;"&),
+    ("fixed item of array in struct in array"&, "cells[(k + i) % 3u].last[1] = k + 9u;"&),
+    ("item of array in struct in array"&, "cells[(k + i) % 3u].last[(k * i) % 3u] = k + 9u;"&),
+    ("whole array in struct in array"&, "cells[(k + i) % 3u].last = c.last;"&),
+    ("vector in array"&, "av[(k + i) % 2u] = vec3<u32>(k + 9u);"&),
+    ("fixed item of vector in array"&, "av[(k + i) % 2u].y = k + 9u;"&),
+    ("item of vector in array"&, "av[(k + i) % 2u][(k * i) % 3u] = k + 9u;"&),
+    ("array in array"&, "aa[(k + i) % 2u][(k * i) % 3u] = k + 9u;"&),
+    ("array in array, fixed"&, "aa[1][(k * i) % 3u] = k + 9u;"&),
+    ("vector in array in struct"&, "c.vs[(k + i) % 2u] = vec3<u32>(k + 9u);"&),
+    ("through a pointer"&, "put(&c, k + i, k + 9u);"&),
+    ("pointer, fixed"&, "put_mode(&c, k + i, k + 9u);"&),
+    ("FIX array in struct, copied"&, "{ var t = c.last; t[(k + i) % 3u] = k + 9u; c.last = t; }"&),
+    ("FIX array in struct, switch"&, "switch (k + i) % 3u { case 0u: { c.last[0] = k + 9u; } case 1u: { c.last[1] = k + 9u; } default: { c.last[2] = k + 9u; } }"&),
+    ("FIX through a pointer, copied"&, "put_copy(&c, k + i, k + 9u);"&),
+    ("FIX vector item, select"&, "v = select(v, vec3<u32>(k + 9u), vec3<u32>(0u, 1u, 2u) == vec3<u32>((k + i) % 3u));"&),
+    ("FIX vector item, copied"&, "{ var t = array<u32, 3>(v.x, v.y, v.z); t[(k + i) % 3u] = k + 9u; v = vec3<u32>(t[0], t[1], t[2]); }"&),
+    ("FIX struct in array, switch"&, "switch (k + i) % 3u { case 0u: { cells[0] = c; } case 1u: { cells[1] = c; } default: { cells[2] = c; } }"&),
+    ("FIX nested, one copy"&, "{ var t = cells[(k + i) % 3u].last; t[(k * i) % 3u] = k + 9u; cells[(k + i) % 3u].last = t; }"&),
+    ("FIX nested, two copies"&, "{ var s = cells[(k + i) % 3u]; var t = s.last; t[(k * i) % 3u] = k + 9u; s.last = t; cells[(k + i) % 3u] = s; }"&),
+    ("FIX nested, copy and switch"&, "{ var s = cells[(k + i) % 3u]; var t = s.last; t[(k * i) % 3u] = k + 9u; s.last = t; switch (k + i) % 3u { case 0u: { cells[0] = s; } case 1u: { cells[1] = s; } default: { cells[2] = s; } } }"&),
+];
+
+BEFORE := builtin.read_file("before.wgsl");
+AFTER := builtin.read_file("after.wgsl");
+
+CHECKS: [13](*str, *str, *str) = [
+    ("u32 +: r < a (now)"&, "let r = a + b; if r < a { return 1u; } return 0u;"&, "add_u"&),
+    ("u32 +: select(r < a)"&, "let r = a + b; return select(0u, 1u, r < a);"&, "add_u"&),
+    ("u32 +: b > ~a"&, "if b > ~a { return 1u; } return 0u;"&, "add_u"&),
+    ("u32 -: a < b (now)"&, "let r = a - b; if a < b { return 1u; } return min(r, 0u);"&, "sub_u"&),
+    ("u32 *: r / a != b (now)"&, "let r = a * b; if (a != 0u) & (r / a != b) { return 1u; } return 0u;"&, "mul_u"&),
+    ("u32 *: a > max / b"&, "if (b != 0u) & (a > 4294967295u / b) { return 1u; } return 0u;"&, "mul_u"&),
+    ("i32 + (now)"&, "let x = bitcast<i32>(a); let y = bitcast<i32>(b); let r = x + y; if ((x ^ r) & (y ^ r)) < 0i { return 1u; } return 0u;"&, "add_i"&),
+    ("i32 - (now)"&, "let x = bitcast<i32>(a); let y = bitcast<i32>(b); let r = x - y; if ((x ^ y) & (x ^ r)) < 0i { return 1u; } return 0u;"&, "sub_i"&),
+    ("i32 * (now)"&, "let x = bitcast<i32>(a); let y = bitcast<i32>(b); let r = x * y; if ((x != 0i) & (r / x != y)) | ((x == -1i) & (y == (-2147483647i - 1i))) | ((y == -1i) & (x == (-2147483647i - 1i))) { return 1u; } return 0u;"&, "mul_i"&),
+    ("i32 * by sizes"&, "let x = bitcast<i32>(a); let y = bitcast<i32>(b); let p = select(a, 0u - a, x < 0i); let q = select(b, 0u - b, y < 0i); if (q != 0u) & (p > select(2147483647u, 2147483648u, (x < 0i) != (y < 0i)) / q) { return 1u; } return 0u;"&, "mul_i"&),
+    ("i32 % (now)"&, "let x = bitcast<i32>(a); let y = bitcast<i32>(b); if y == 0i { return 0u; } return bitcast<u32>(x % y);"&, "rem"&),
+    ("i32 %: x - x / y * y"&, "let x = bitcast<i32>(a); let y = bitcast<i32>(b); if y == 0i { return 0u; } return bitcast<u32>(x - x / y * y);"&, "rem"&),
+    ("wrapped + itself"&, "return a + b;"&, "sum"&),
+];
+
+fits := proc(n: i64) -> u32 {
+    return 0 if n >= -2147483648 and n <= 2147483647 else 1;
+};
+
+wanted := proc(w: *str, a: u32, b: u32) -> u32 {
+    x := i64.from(i32.bitcast(a));
+    y := i64.from(i32.bitcast(b));
+    if w.eq("add_u"&) { return u32.from(u64.from(a) + b > 0xffff_ffff); }
+    if w.eq("sub_u"&) { return u32.from(a < b); }
+    if w.eq("mul_u"&) { return u32.from(u64.from(a) * b > 0xffff_ffff); }
+    if w.eq("add_i"&) { return fits(x + y); }
+    if w.eq("sub_i"&) { return fits(x - y); }
+    if w.eq("mul_i"&) { return fits(x * y); }
+    if w.eq("rem"&) { return 0 if y == 0 else u32.truncate(u64.bitcast(x - x / y * y)); }
+    return u32.wrapping.add(a, b);
+};
+
+Runner := struct { device: gpu.Device, s: std.Stream, given: gpu.Buffer, out: gpu.Buffer, back: gpu.Buffer };
+N := 2048;
+
+// Runs a shader; false if it doesn't compile (and prints why).
+Runner.run := proc(this: *Self, name: *str, code: *str, got: *mut []u32) -> Result(gpu.Error, bool) {
+    d := this*.device;
+    text: [2048]u8 = undefined;
+    d.push_error_scope(.validation);
+    module := d.shader(name, code);
+    pipeline := d.compute_pipeline(.{ .label = name, .module = module, .entry = "main"& });
+    caught := try d.pop_error_scope(this*.s, text mut&[..]);
+    if caught? => e: {
+        println(f"FAILS     {name}\n{e.message.part(0, std.math.min(e.message.len, 420))}");
+        return .{ .ok = false };
+    }
+    group := d.bind_group(name, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, this*.given), gpu.BindGroupEntry.buffer(1, this*.out)]&);
+    encoder := d.encoder();
+    pass := encoder.compute_pass();
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group);
+    pass.dispatch(N / 16);
+    pass.end();
+    encoder.copy_buffer_to_buffer(this*.out, 0, this*.back, 0, N * 4);
+    d.queue.submit([encoder.finish()]&);
+    try this*.back.map(this*.s, .read);
+    this*.back.read(0, std.mem.mut_bytes_of(got));
+    this*.back.unmap();
+    return .{ .ok = true };
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    a := std.heap.allocator;
+    options: gpu.InstanceOptions = .{ };
+    for arg: in std.process.args() {
+        for v: in gpu.Backend.variants {
+            if (*str).from(arg*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
+    adapter := try instance.adapter(s, .{ });
+    label: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(label mut&[..])} ({adapter.backend().tag_name()})");
+    device := try adapter.device(s, .{ .label = "probe"& });
+    given: [N * 2]u32 = undefined;
+    edges: [20]u32 = [0, 1, 2, 3, 7, 11, 0xffff_ffff, 0xffff_fffe, 0xffff_fff9, 0x8000_0000, 0x8000_0001, 0x7fff_ffff, 0xffff_ff00, 65_535, 65_536, 65_537, 9_000_000, 300, 0xffff_0000, 46_341];
+    random := std.random.Xoshiro256.new(3);
+    for g: in given mut& {
+        r := random mut&.next();
+        g* = edges[usize.from(r >> 32) % edges.len] if r & 3 != 0 else u32.truncate(r >> 8) >> u5.truncate(r >> 3);
+    }
+    r := Runner{
+        .device = device,
+        .s = s,
+        .given = device.buffer_with("data"&, .{ .storage = true }, std.mem.bytes_of(given&[..])),
+        .out = device.buffer(.{ .label = "out"&, .size = N * 4, .usage = .{ .storage = true, .copy_src = true } }),
+        .back = device.buffer(.{ .label = "back"&, .size = N * 4, .usage = .{ .map_read = true, .copy_dst = true } }),
+    };
+    got: [N]u32 = undefined;
+    println("-- writes: does it compile, and a hash of what it wrote (the same on every driver)");
+    for (wname:, wcode:) in WRITES {
+        code := f"{HEAD&}{BEFORE&}{wcode}{AFTER&}".allocate(a).ok orelse panic("out of memory");
+        if try r&.run(wname, code, got mut&) {
+            println(f"{std.hash.bytes(std.mem.bytes_of(got&[..])) % 1_000_000_000}  {wname}");
+        }
+    }
+    println("-- checks: how many of 2048 pairs are wrong; b from the data (0), or a constant");
+    fixes: [8]u32 = [0, 0xffff_ff00, 9_000_000, 11, 0xffff_fff9, 0xffff_ff00, 9_000_000, 11];
+    for (cname:, ccode:, cwant:) in CHECKS {
+        for fixed: in fixes, turn: in 0.. {
+            ranged := turn >= 5;             // a from 1 to 1000, as the compiler can tell
+            b := f"{fixed}u".allocate(a).ok orelse panic("out of memory");
+            code := f"@group(0) @binding(0) var<storage, read> data: array<u32>;\n@group(0) @binding(1) var<storage, read_write> out: array<u32>;\nfn f(a: u32, b: u32) -> u32 \{ {ccode} \}\n@compute @workgroup_size(16) fn main(@builtin(global_invocation_id) id: vec3<u32>) \{ out[id.x] = f({"data[id.x * 2u] % 1000u + 1u"& if ranged else "data[id.x * 2u]"&}, {b if fixed != 0 else "data[id.x * 2u + 1u]"&}); \}\n".allocate(a).ok orelse panic("out of memory");
+            if try r&.run(cname, code, got mut&) {
+                wrong: u32 = 0;
+                sample: usize = 0;
+                for g: in got, i: usize in 0.. {
+                    first := given[i * 2] % 1000 + 1 if ranged else given[i * 2];
+                    if g != wanted(cwant, first, given[i * 2 + 1] if fixed == 0 else fixed) {
+                        wrong += 1;
+                        sample = i;
+                    }
+                }
+                if wrong > 0 {
+                    println(f"WRONG {wrong} {cname} (b = {fixed}{", a small"& if ranged else ""&}): f({given[sample * 2] % 1000 + 1 if ranged else given[sample * 2]}, {given[sample * 2 + 1] if fixed == 0 else fixed}) gives {got[sample]}");
+                } else {
+                    println(f"ok    {cname} (b = {fixed}{", a small"& if ranged else ""&})");
+                }
+            }
+        }
+    }
+    return .ok;
+};
