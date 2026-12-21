@@ -1,6 +1,7 @@
 // Kernels: the same procedures run on the CPU and, called by a kernel,
 // on the GPU, and give the same results; workgroup memory, barriers and
-// atomics; and what a failed check reports.
+// atomics; and what a failed check reports. `-- BACKEND` (vulkan, dx12, ...)
+// picks one.
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
@@ -407,12 +408,22 @@ Test.no_fault := proc(this: *mut Self, name: *str) -> Result(gpu.Error) {
 
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
-    instance := gpu.Instance.new();
+    options: gpu.InstanceOptions = .{ };
+    for a: in std.process.args() {
+        for v: in gpu.Backend.variants {
+            if (*str).from(a*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
     defer instance.drop();
     adapter := try instance.adapter(s, .{ });
     defer adapter.drop();
     name: [256]u8 = undefined;
-    println(f"adapter: {adapter.name(name mut&[..])}");
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
     device := try adapter.device(s, .{ .label = "test"& });
     defer device.drop();
     t := Test{ .device = device, .s = s };
