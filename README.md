@@ -670,3 +670,11 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - wgpu-native starts workgroup memory (`var<workgroup>` in WGSL) with
   whatever was there, where WebGPU says zeros and a page gives zeros.
   Clear it yourself in a WGSL shader; a kernel in Nox does.
+- In WGSL on Vulkan, `a % b` of a negative `i32` is up to the driver
+  (naga makes it `OpSRem`, which Vulkan leaves open there): NVIDIA's gives
+  the remainder of the bits as a `u32`. Write `a - a / b * b`; a kernel in
+  Nox does.
+- Direct3D 12 without `dxcompiler.dll` compiles with FXC, which refuses
+  some WGSL in loops: a write by a computed index to an item of a vector,
+  or of an array in a struct. Write the whole vector, or a copy of the
+  array; a kernel in Nox does.
