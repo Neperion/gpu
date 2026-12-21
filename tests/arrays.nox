@@ -37,7 +37,7 @@ run := proc(s: std.Stream, device: gpu.Device, source: *str, entries: *[]gpu.Lay
     device.queue.submit([encoder.finish()]&);
     try readback.map(s, .read);
     got: [4]u32 = undefined;
-    readback.read(0, std.mem.bytes_of(got mut&[..]));
+    readback.read(0, std.mem.mut_bytes_of(got mut&[..]));
     readback.unmap();
     return got;
 };
@@ -73,16 +73,22 @@ main := proc() -> Result(gpu.Error) {
     wanted: [7]gpu.Feature = undefined;
     n: usize = 0;
     if textures {
-        wanted[n] = .texture_binding_array; n += 1;
-        wanted[n] = .sampled_texture_and_storage_buffer_array_non_uniform_indexing; n += 1;
+        wanted[n] = .texture_binding_array;
+        n += 1;
+        wanted[n] = .sampled_texture_and_storage_buffer_array_non_uniform_indexing;
+        n += 1;
     }
     if buffers {
-        wanted[n] = .buffer_binding_array; n += 1;
-        wanted[n] = .storage_resource_binding_array; n += 1;
+        wanted[n] = .buffer_binding_array;
+        n += 1;
+        wanted[n] = .storage_resource_binding_array;
+        n += 1;
     }
     if wide {
-        wanted[n] = .shader_int64; n += 1;
-        wanted[n] = .shader_f64; n += 1;
+        wanted[n] = .shader_int64;
+        n += 1;
+        wanted[n] = .shader_f64;
+        n += 1;
     }
     // binding arrays need room for their slots: the adapter's limit
     limits := gpu.Limits{ };

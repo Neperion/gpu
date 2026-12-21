@@ -43,7 +43,7 @@ main := proc() -> Result(gpu.Error) {
 
     try out.map(s, .read);
     got: [1000]u32 = undefined;
-    out.read(0, std.mem.bytes_of(got mut&[..]));
+    out.read(0, std.mem.mut_bytes_of(got mut&[..]));
     out.unmap();
     for g: in got&[..], i: u32 in 0.. {
         if g* != i * 2 + 1 {

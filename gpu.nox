@@ -2357,7 +2357,7 @@ Timer := struct {
     resolved: Buffer,
     readback: [TIMER_FRAMES]Buffer,
     mapping: [TIMER_FRAMES]?Pending = [null].repeat(TIMER_FRAMES),   // a read-back under way
-    labels: [TIMER_FRAMES][TIMER_SPANS]* str = undefined,
+    labels: [TIMER_FRAMES][TIMER_SPANS]*str = undefined,
     counts: [TIMER_FRAMES]u32 = [0].repeat(TIMER_FRAMES),
     frame: usize = 0,
     names: [TIMER_SPANS]*str = undefined,
@@ -2466,7 +2466,7 @@ Timer.take := proc(this: *mut Self, i: usize, mapped: bool) {
         return;
     }
     stamps: [TIMER_SPANS * 2]u64 = undefined;
-    this*.readback[i].read(0, std.mem.bytes_of(stamps mut&[0..n * 2]));
+    this*.readback[i].read(0, std.mem.mut_bytes_of(stamps mut&[0..n * 2]));
     this*.readback[i].unmap();
     for k: in 0..n {
         begin := stamps[k * 2];
