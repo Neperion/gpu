@@ -44,6 +44,8 @@ jobs:
         working-directory: gpu
         run: |
           nox run tests/compute.nox
+          nox run tests/kernels.nox
+          nox run -O fast tests/kernels.nox
           nox run tests/render.nox
           nox run tests/timer.nox
           nox run tests/pipelines.nox
@@ -59,6 +61,7 @@ jobs:
           nox build tools/shader_time.nox -o /tmp/shader_time
           /tmp/shader_time tests/compute.wgsl tests/timer.wgsl
           /tmp/shader_time --parallel tests/compute.wgsl tests/timer.wgsl
+          nox run -O fast tools/kernel_time.nox -- --rounds 2
           nox build tools/wgsl_check.nox -o /tmp/wgsl_check
           /tmp/wgsl_check tests/compute.wgsl tests/timer.wgsl tests/layout.wgsl
       - name: Build for Windows and a page
@@ -67,6 +70,6 @@ jobs:
           nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
           nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
           nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
-          for f in tests/compute.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
+          for f in tests/compute.nox tests/kernels.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
             nox build --target wasm32-freestanding "$f" -o /tmp/out.wasm --js /tmp/out.js
           done

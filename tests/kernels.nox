@@ -24,9 +24,15 @@ kind_of := proc(x: u32) -> Kind {
 
 cost := proc(k: Kind) -> u32 {
     switch k {
-        .small do { return 1; }
-        .round, .odd do { return 20; }
-        .other do { return 300; }
+        .small do {
+            return 1;
+        }
+        .round, .odd do {
+            return 20;
+        }
+        .other do {
+            return 300;
+        }
     }
 };
 
@@ -67,13 +73,25 @@ integers := proc(i: u32, data: *[]u32, out: *mut []u32) {
     for k: i32 in 0..=3 by -1 {
         n ^= k;
     }
+    // (numbers whose type nothing says: `i32`s)
+    low := 3;
+    while low < 1000 {
+        low = low * 7 - 5;
+        if low % 11 == 4 {
+            n += 1;
+        }
+    }
     out[at + 2]* = u32.bitcast(n);
     t: u32 = 0;
     for p: in PRIMES, k: u32 in 0.. {
         // (`break` leaves the loop, not only the switch)
         switch p % 5 {
-            0 do { continue; }
-            1..=2 do { t += p * k; }
+            0 do {
+                continue;
+            }
+            1..=2 do {
+                t += p * k;
+            }
             else {
                 if k > i % 6 {
                     break;
@@ -82,11 +100,17 @@ integers := proc(i: u32, data: *[]u32, out: *mut []u32) {
             }
         }
     }
-    for p: in PRIMES& by 2, k: u32 in x..  {
+    for p: in PRIMES& by 2, k: u32 in x.. {
         switch p* {
-            2 do { t += k; }
-            5, 7 do { continue; }
-            else { break; }
+            2 do {
+                t += k;
+            }
+            5, 7 do {
+                continue;
+            }
+            else {
+                break;
+            }
         }
     }
     out[at + 3]* = t;
@@ -133,9 +157,15 @@ Cell.step := proc(this: *mut Self, by_how: u32) {
     this*.age += by_how;
     this*.last[this*.age % 3] = by_how;
     switch this*.mode {
-        .off do { this*.mode = .slow; }
-        .slow do { this*.mode = .fast; }
-        .fast do { this*.at = this*.at.shuffle([2, 0, 1]) * 2; }
+        .off do {
+            this*.mode = .slow;
+        }
+        .slow do {
+            this*.mode = .fast;
+        }
+        .fast do {
+            this*.at = this*.at.shuffle([2, 0, 1]) * 2;
+        }
     }
 };
 
@@ -288,13 +318,27 @@ faulty := proc.kernel(16)(items: *mut []Fault, at: gpu.Ids) {
     it := items[at.global.x];
     it*.spare = 1;
     switch it*.how {
-        1 do { it*.spare = items[it*.item + 1000]*.item; }
-        2 do { it*.spare = it*.item + 0xffff_fff0; }
-        3 do { it*.spare = 5 / (it*.item - it*.item); }
-        4 do { it*.spare = 1 << it*.item * 40; }
-        5 do { it*.spare = u32.from(3 - i32.from(it*.item) * 100); }
-        6 do { assert(it*.item == 0); }
-        7 do { panic("no such thing"); }
+        1 do {
+            it*.spare = items[it*.item + 1000]*.item;
+        }
+        2 do {
+            it*.spare = it*.item + 0xffff_fff0;
+        }
+        3 do {
+            it*.spare = 5 / (it*.item - it*.item);
+        }
+        4 do {
+            it*.spare = 1 << it*.item * 40;
+        }
+        5 do {
+            it*.spare = u32.from(3 - i32.from(it*.item) * 100);
+        }
+        6 do {
+            assert(it*.item == 0);
+        }
+        7 do {
+            panic("no such thing");
+        }
         8 do {
             none: ?u32 = null if it*.item > 0 else 1;
             it*.spare = none?;

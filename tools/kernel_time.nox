@@ -1,0 +1,217 @@
+// Kernels in Nox against the same ones in WGSL by hand (kernel_time.wgsl):
+// what each takes on the GPU, and whether they give the same results.
+//
+//   nox run -O fast tools/kernel_time.nox -- [--backend vulkan|dx12|metal|gl] [--rounds N]
+//
+// Without `-O fast`, the time of the Nox ones is with their checks.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+math := std.math;
+vec := std.math.vec;
+
+SHADER := builtin.read_file("kernel_time.wgsl");
+
+Body := struct { at: Vec(4, f32), speed: Vec(4, f32) };
+
+attract := proc.kernel(64)(bodies: *[]Body, next: *mut []Body, id: gpu.Ids) {
+    b := (bodies[id.global.x] orelse return)*;
+    pull := Vec(3, f32).splat(0);
+    for other: in bodies {
+        d := other*.at.shuffle([0, 1, 2]) - b.at.shuffle([0, 1, 2]);
+        near := 1 / math.sqrt(vec.dot(d, d) + 0.01);
+        pull += d * (other*.at.w * near * near * near);
+    }
+    speed := b.speed.shuffle([0, 1, 2]) + pull * 0.01;
+    at := b.at.shuffle([0, 1, 2]) + speed * 0.01;
+    next[id.global.x]* = .{ .at = [at.x, at.y, at.z, b.at.w], .speed = [speed.x, speed.y, speed.z, 0] };
+};
+
+WIDTH := 1024;
+
+blur := proc.kernel(8, 8)(picture: *[]f32, blurred: *mut []f32, id: gpu.Ids) {
+    height := picture.len / WIDTH;
+    if id.global.x >= WIDTH or id.global.y >= height {
+        return;
+    }
+    sum: f32 = 0;
+    for dy: i32 in -3..=3 {
+        for dx: i32 in -3..=3 {
+            x := usize.from(math.clamp(i32.from(id.global.x) + dx, 0, WIDTH - 1));
+            y := usize.from(math.clamp(i32.from(id.global.y) + dy, 0, i32.from(height) - 1));
+            sum += picture[y * WIDTH + x]*;
+        }
+    }
+    blurred[id.global.y * WIDTH + id.global.x]* = sum / 49;
+};
+
+static.group tile: [256]u32;
+
+// The running sums of each 256 numbers.
+scan := proc.kernel(256)(numbers: *[]u32, sums: *mut []u32, id: gpu.Ids) {
+    k := id.local_index;
+    tile[k] = numbers[id.global.x]* % 256;
+    gpu.barrier();
+    half: u32 = 1;
+    while half < 256 {
+        if k & half != 0 {
+            tile[k] += tile[(k & ~(half - 1)) - 1];
+        }
+        gpu.barrier();
+        half *= 2;
+    }
+    sums[id.global.x]* = tile[k];
+};
+
+Times := struct { device: gpu.Device, module: gpu.ShaderModule, s: std.Stream, rounds: u32 };
+
+// Runs `k` and the WGSL shader of its name `rounds` times each on `input`
+// and prints their times.
+with T: type {
+    Times.compare := proc(this: *mut Self, k: compl, input: *[]T, x: u32, y: u32 = 1) -> Result(gpu.Error) {
+        device := this*.device;
+        name := builtin.gpu.kernel(k).name;
+        size := u64.from(input.len * T.size);
+        given := device.buffer_with("input"&, .{ .storage = true }, std.mem.bytes_of(input));
+        defer given.drop();
+        outs: [2]gpu.Buffer = undefined;
+        backs: [2]gpu.Buffer = undefined;
+        for out: in outs mut&, back: in backs mut& {
+            out* = device.buffer(.{ .label = "output"&, .size = size, .usage = .{ .storage = true, .copy_src = true } });
+            back* = device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+        }
+        defer {
+            for out: in outs, back: in backs {
+                out.drop();
+                back.drop();
+            }
+        }
+        kernel := device.kernel(k);
+        defer kernel.drop();
+        ours := kernel.bind([given, outs[0]]&);
+        defer ours.drop();
+        pipeline := device.compute_pipeline(.{ .label = name, .module = this*.module, .entry = name });
+        defer pipeline.drop();
+        theirs := device.bind_group(name, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, given), gpu.BindGroupEntry.buffer(1, outs[1])]&);
+        defer theirs.drop();
+        timer := gpu.Timer.new(device)? orelse std.panic("no timer");
+        defer timer mut&.drop();
+        for round: in 0..this*.rounds {
+            encoder := device.encoder();
+            for nox: in [round % 2 == 0, round % 2 == 1] {
+                pass := encoder.compute_pass(.{ .timestamps = timer mut&.span("nox"& if nox else "wgsl"&) });
+                if nox {
+                    pass.run(kernel, ours, x, y);
+                } else {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, theirs);
+                    pass.dispatch(x, y);
+                }
+                pass.end();
+            }
+            timer mut&.resolve(encoder);
+            device.queue.submit([encoder.finish()]&);
+            timer mut&.collect();
+        }
+        try timer mut&.flush(this*.s);
+        encoder := device.encoder();
+        for out: in outs, back: in backs {
+            encoder.copy_buffer_to_buffer(out, 0, back, 0, size);
+        }
+        device.queue.submit([encoder.finish()]&);
+        a := std.heap.allocator;
+        results: [2]*mut []T = undefined;
+        for back: in backs, r: in results mut& {
+            r* = room(T, input.len);
+            try back.map(this*.s, .read);
+            back.read(0, std.mem.mut_bytes_of(r*));
+            back.unmap();
+        }
+        same := std.mem.bytes_of(results[0]).eq(std.mem.bytes_of(results[1]));
+        for r: in results {
+            a.free(r);
+        }
+        wgsl := timer&.mean("wgsl"&)? orelse 0.0;
+        nox := timer&.mean("nox"&)? orelse 0.0;
+        println(f"{name#<10}{wgsl#9.3} ms {nox#9.3} ms   {nox / wgsl#.2}x   {"same results"& if same else "OTHER RESULTS"&}");
+        if (try device.kernel_fault(this*.s))? => fault: {
+            println(f"  {fault}");
+        }
+        return .ok;
+    };
+}
+
+room := proc(T: type, n: usize) -> *mut []T {
+    return std.heap.allocator.alloc(T, n).ok orelse panic("out of memory");
+};
+
+backend_named := proc(name: *str) -> ?gpu.Backend {
+    for v: in gpu.Backend.variants {
+        if name.eq(v.name&) {
+            out: gpu.Backend;
+            v.set(out mut&, ());
+            return out;
+        }
+    }
+    println(f"no backend called {name}: vulkan, dx12, metal or gl");
+    return null;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    a := std.heap.allocator;
+    options: gpu.InstanceOptions = .{ };
+    rounds: u32 = 20;
+    args := std.process.args();
+    for arg: in args, k: in 0.. {
+        value := args[k + 1] orelse break;
+        if (*str).from(arg*).eq("--backend"&) {
+            options.backend = backend_named((*str).from(value*));
+        } else if (*str).from(arg*).eq("--rounds"&) {
+            rounds = u32.parse((*str).from(value*)).ok orelse rounds;
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ .power = .high_performance });
+    defer adapter.drop();
+    if !adapter.has(.timestamp_query) {
+        println("skipped: the adapter can't time passes");
+        return .ok;
+    }
+    device := try adapter.device(s, .{ .label = "kernel_time"&, .features = [gpu.Feature{ .timestamp_query }]& });
+    defer device.drop();
+    name: [256]u8 = undefined;
+    println(f"{adapter.name(name mut&[..])} ({adapter.backend().tag_name()}), built with -O {builtin.mode.tag_name()}, {rounds} rounds");
+    println("               WGSL          Nox");
+    t := Times{ .device = device, .module = device.shader("kernel_time"&, SHADER&), .s = s, .rounds = rounds };
+    defer t.module.drop();
+    random := std.random.Xoshiro256.new(1);
+
+    bodies := room(Body, 16_384);
+    defer a.free(bodies);
+    for b: in bodies {
+        r := random mut&.random();
+        b* = .{ .at = [r.float(f32), r.float(f32), r.float(f32), r.float(f32)], .speed = Vec(4, f32).splat(0) };
+    }
+    try t mut&.compare(attract, bodies, u32.from(bodies.len / 64));
+
+    picture := room(f32, WIDTH * 1024);
+    defer a.free(picture);
+    for p: in picture {
+        p* = random mut&.random().float(f32);
+    }
+    try t mut&.compare(blur, picture, WIDTH / 8, 1024 / 8);
+
+    numbers := room(u32, 256 * 8192);
+    defer a.free(numbers);
+    for n: in numbers {
+        n* = u32.truncate(random mut&.next());
+    }
+    try t mut&.compare(scan, numbers, 8192);
+    if device.errors() > 0 {
+        return .pipeline_failed;
+    }
+    return .ok;
+};
