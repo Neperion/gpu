@@ -300,7 +300,9 @@ What a cache would take, and what it gave when built and measured, is in
 WGSL's `textureNumLayers` is wrong on Direct3D 12: wgpu 29 answers with the
 number of mip levels, and a storage texture's shader doesn't compile
 (fixed in wgpu 30). In WGSL of your own, pass the number in a uniform;
-kernels written in Nox are told by the library.
+kernels written in Nox are told by the library. A texture that one group
+binds both as a read-only storage texture and as an ordinary one loses the
+Direct3D 12 device (wgpu 31 still does it): bind it one way.
 
 ### Windows
 
