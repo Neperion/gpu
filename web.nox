@@ -2001,4 +2001,5 @@ FEATURE := [
     ""&,                                 // non-uniform indexing: the desktop's
     ""&,                                 // f64: the desktop's
     ""&,                                 // i64/u64: the desktop's
+    ""&,                                 // vertex shaders that write: the desktop's
 ];

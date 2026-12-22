@@ -1,0 +1,239 @@
+// Drawing with a vertex and a fragment shader written in Nox
+// (`proc.vertex(...)`, `proc.fragment(...)`), which the compiler writes as
+// WGSL (`builtin.gpu.shader(s)`). gpu.nox's methods (`Device.drawing`,
+// `RenderPass.use`) are these.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("gpu.nox");
+kernels := import("kernel.nox");
+
+export {
+    Drawing,
+    DrawingOptions,
+    DrawingGroups,
+    drawing,
+    use,
+}
+
+require := builtin.require;
+Bindings := kernels.Bindings;
+
+// How it draws: what a render pipeline is told besides its shaders.
+DrawingOptions := struct {
+    label: *str = ""&,                   // "": the shaders' names
+    // where each color that the fragment shader returns goes, in order
+    targets: *[]gpu.ColorTarget = std.mem.empty(gpu.ColorTarget),
+    primitive: gpu.PrimitiveState = .{ },
+    depth_stencil: ?gpu.DepthStencilState = null,
+    multisample: gpu.MultisampleState = .{ },
+    // whether the vertex shader's values, in order, are read anew for each
+    // vertex (all of them, when there are fewer here) or for each instance
+    steps: *[]gpu.VertexStepMode = std.mem.empty(gpu.VertexStepMode),
+};
+
+// A vertex and a fragment shader of types `V` and `F`, ready to draw with.
+Drawing := proc(V: type, F: type) -> type {
+    return struct {
+        pipeline: gpu.RenderPipeline,
+        vertex: Bindings(V),
+        fragment: Bindings(F),
+    };
+};
+
+// What the two shaders of a drawing work on (`Drawing.bind`).
+DrawingGroups := struct { vertex: gpu.BindGroup, fragment: gpu.BindGroup };
+
+DrawingGroups.drop := proc(self: Self) {
+    self.vertex.drop();
+    self.fragment.drop();
+};
+
+with V: type, F: type {
+    Drawing(V, F).drop := proc(self: Self) {
+        self.pipeline.drop();
+        self.vertex.layout.drop();
+        self.fragment.layout.drop();
+    };
+}
+
+with V: type, F: type, X: type, Y: type {
+    // The buffers, textures and samplers of the vertex shader and those of
+    // the fragment shader, each in the order of its parameters:
+    // `quads.bind((camera,), (photo_view, smooth))`. `()` for a shader that
+    // takes none.
+    Drawing(V, F).bind := proc(self: Self, vertex: X, fragment: Y) -> DrawingGroups {
+        return .{ .vertex = self.vertex.bind(vertex), .fragment = self.fragment.bind(fragment) };
+    };
+}
+
+// ------------------------------------------------------------ vertex buffers
+
+// Whether a parameter of a shader is what it gets for each vertex or pixel:
+// not a binding, nor its ids.
+is_value := proc(P: type) -> compl bool {
+    return !kernels.is_binding(P) and P != builtin.gpu.VertexIds and P != builtin.gpu.PixelIds;
+};
+
+// How many vertex buffers a vertex shader of type `V` reads: one for each
+// value it takes.
+buffers_of := proc(V: type) -> compl usize {
+    n: usize = 0;
+    for P: in V.params {
+        if is_value(P) {
+            n += 1;
+        }
+    }
+    return n;
+};
+
+// The locations of a vertex shader's values: a number or vector each, in
+// the order the compiler counts them (compiler/wgsl.nox, W.parts).
+MOST := 32;
+Attributes := struct { items: [MOST]gpu.VertexAttribute, len: usize };
+
+// Those of a value of type `T`, `offset` bytes into an item of its buffer.
+add_attributes := proc(T: type, all: *mut Attributes, offset: u64) {
+    if T.kind == .@"struct" {
+        for f: in T.fields {
+            add_attributes(f.value_type, all, offset + f.offset);
+        }
+    } else if T.kind == .array {
+        for k: u64 in 0..T.len {
+            add_attributes(T.child, all, offset + k * T.child.size);
+        }
+    } else {
+        if all*.len == MOST {
+            panic("gpu: more than 32 numbers and vectors for a vertex shader");
+        }
+        all*.items[all*.len] = .{ .format = format_of(T), .offset = offset, .location = u32.from(all*.len) };
+        all*.len += 1;
+    }
+};
+
+format_of := proc(T: type) -> gpu.VertexFormat {
+    if T.kind == .vector {
+        return format_of_items(T.child, T.len);
+    } else {
+        return .float16 if T == f16 else format_of_items(T, 1);
+    }
+};
+
+format_of_items := proc(T: type, n: usize) -> gpu.VertexFormat {
+    floats: [4]gpu.VertexFormat = [.float32, .float32x2, .float32x3, .float32x4];
+    signed: [4]gpu.VertexFormat = [.sint32, .sint32x2, .sint32x3, .sint32x4];
+    unsigned: [4]gpu.VertexFormat = [.uint32, .uint32x2, .uint32x3, .uint32x4];
+    return (floats if T == f32 else signed if T == i32 else unsigned)[n - 1];
+};
+
+// ------------------------------------------------------------ both shaders
+
+// Whether a fragment shader of type `F` can go on from a vertex shader of
+// type `V`: it takes what that returns, only where on the screen it is, or
+// nothing.
+goes_on := proc(V: type, F: type) -> compl bool {
+    for P: in F.params {
+        if is_value(P) and P != V.return_type and P != builtin.gpu.Position {
+            return false;
+        }
+    }
+    return true;
+};
+
+// `vertex`, a `proc.vertex(...)`, and `fragment`, a `proc.fragment(...)`,
+// compiled for `device`.
+drawing := proc(device: gpu.Device, vertex: compl, fragment: compl, options: DrawingOptions) -> Drawing(vertex.type, fragment.type) {
+    require(goes_on(vertex.type, fragment.type), "the fragment shader takes something else than the vertex shader returns");
+    corner := builtin.gpu.shader(vertex);
+    pixel := builtin.gpu.shader(fragment);
+    require(builtin.gpu.shader(vertex).stage == .vertex and builtin.gpu.shader(fragment).stage == .fragment, "a drawing takes a `proc.vertex(...)` and then a `proc.fragment(...)`");
+    static known_corner: kernels.Known = .{ };
+    static known_pixel: kernels.Known = .{ };
+
+    // (a vertex shader can write what failed in it only where the device can)
+    told := corner.reporting.len > 0 and device.has(.vertex_writable_storage);
+    (vertex_bindings:, vertex_module:) = kernels.prepare(vertex.type, device, corner.name, corner.reporting if told else corner.wgsl, corner.uses, .{ .vertex = true }, 0, told);
+    defer vertex_module.drop();
+    checks := pixel.checks.len > 0;
+    (fragment_bindings:, fragment_module:) = kernels.prepare(fragment.type, device, pixel.name, pixel.wgsl, pixel.uses, .{ .fragment = true }, 1, checks);
+    defer fragment_module.drop();
+
+    all: Attributes = undefined;
+    all.len = 0;
+    buffers: [buffers_of(vertex.type)]gpu.VertexBufferLayout = undefined;
+    n: usize = 0;
+    for P: in vertex.type.params {
+        if is_value(P) {
+            first := all.len;
+            add_attributes(P, all mut&, 0);
+            buffers[n] = .{
+                .stride = P.size,
+                .step = options.steps[n]* if n < options.steps.len else .vertex,
+                .attributes = all.items&[first..all.len],
+            };
+            n += 1;
+        }
+    }
+
+    vertex_number := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(kernels.know(known_corner mut&, .vertex, corner.name, corner.checks)) }];
+    fragment_number := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(kernels.know(known_pixel mut&, .fragment, pixel.name, pixel.checks)) }];
+    names := f"{corner.name}, {pixel.name}".allocate(std.heap.allocator).ok orelse panic("gpu: no memory for a drawing");
+    defer std.heap.allocator.free(names);
+    label := options.label if options.label.len > 0 else names;
+    whole := device.pipeline_layout(label, [vertex_bindings.layout, fragment_bindings.layout]&);
+    defer whole.drop();
+    pipeline := device.render_pipeline(.{
+        .label = label,
+        .layout = whole,
+        .vertex = .{
+            .module = vertex_module,
+            .constants = vertex_number&[..] if corner.checks.len > 0 else std.mem.empty(gpu.Constant),
+            .buffers = buffers&[..],
+        },
+        .primitive = options.primitive,
+        .depth_stencil = options.depth_stencil,
+        .multisample = options.multisample,
+        .fragment = .{
+            .module = fragment_module,
+            .constants = fragment_number&[..] if checks else std.mem.empty(gpu.Constant),
+            .targets = options.targets,
+        },
+    });
+    return .{ .pipeline = pipeline, .vertex = vertex_bindings, .fragment = fragment_bindings };
+};
+
+// Whether `X`, a tuple, has a buffer for each value of a vertex shader of
+// type `V`.
+feeds := proc(V: type, X: type) -> compl bool {
+    if X.kind != .tuple {
+        return X.kind == .void and buffers_of(V) == 0;
+    } else {
+        for f: in X.fields {
+            if f.value_type != gpu.Buffer and f.value_type != gpu.BufferRange {
+                return false;
+            }
+        }
+        return X.len == buffers_of(V);
+    }
+};
+
+// What `RenderPass.use` and `RenderBundleEncoder.use` do.
+with P: type, V: type, F: type, X: type {
+    require(feeds(V, X), "`use` takes a tuple with a `gpu.Buffer` or `gpu.BufferRange` for each value the vertex shader takes: `pass.use(quads, groups, (corners, offsets))`, `()` when it takes none");
+
+    use := proc(pass: P, drawing: Drawing(V, F), groups: DrawingGroups, vertices: X) {
+        pass.set_pipeline(drawing.pipeline);
+        pass.set_bind_group(0, groups.vertex);
+        pass.set_bind_group(1, groups.fragment);
+        if X.kind == .tuple {
+            for f: in X.fields, slot: u32 in 0.. {
+                if f.value_type == gpu.Buffer {
+                    pass.set_vertex_buffer(slot, f.get(vertices));
+                } else {
+                    range := f.get(vertices);
+                    pass.set_vertex_buffer(slot, range.buffer, range.offset, range.size);
+                }
+            }
+        }
+    };
+}
