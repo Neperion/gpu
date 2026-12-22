@@ -1,67 +1,36 @@
-name: Probe (ARM Linux)
+name: Probe (browsers)
 on:
   push:
     branches: [kernels-probe]
 
 jobs:
-  test:
+  page:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm]
+        include:
+          - { os: macos-15, browser: safari }
+          - { os: macos-15, browser: firefox }
+          - { os: macos-26, browser: safari }
+          - { os: macos-26, browser: firefox }
+          - { os: ubuntu-24.04, browser: firefox }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     env:
-      # Mesa's lavapipe: Vulkan on the processor
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: gpu
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/media
-          path: media
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/nox
-          ref: subgroups
-          path: nox
-      - id: nox
-        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        id: nox-cache
-        with:
-          path: nox/bin
-          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
-      - name: Build Nox
-        if: steps.nox-cache.outputs.cache-hit != 'true'
-        run: cd nox && sh bootstrap/build.sh
-      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
-      - name: Packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev
-      - name: Packages for Windows and a page
-        if: runner.arch == 'X64'
-        run: |
-          sudo apt-get install -y gcc-mingw-w64-x86-64 clang lld
-          # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
-          v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
-          sudo apt-get install -y libclang-rt-$v-dev-wasm32
-      - name: Tests (lavapipe)
-        working-directory: gpu
-        run: |
-          nox run tests/probe_msaa.nox
-          nox run tests/shaders.nox || true
-          for t in subgroups render timer pipelines errors external threads layout reload newer upload bundles arrays; do echo "== $t"; nox run tests/$t.nox || echo "FAILED $t"; nox run -O fast tests/$t.nox || echo "FAILED $t fast"; done
-      - name: Build for Windows and a page
-        if: runner.arch == 'X64'
-        working-directory: gpu
-        run: |
-          nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
-          nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
-          nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
-          for f in tests/compute.nox tests/kernels.nox tests/kernel_textures.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
-            nox build --target wasm32-freestanding "$f" -o /tmp/out.wasm --js /tmp/out.js
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - if: matrix.browser == 'safari'
+        run: sudo safaridriver --enable && defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString
+      - if: matrix.browser == 'firefox'
+        run: which geckodriver firefox; geckodriver --version | head -1; echo "$GECKOWEBDRIVER" >> "$GITHUB_PATH"; ls /Applications | grep -i firefox || true
+      - run: mkdir /tmp/wt && tar -xzf probe/pages.tgz -C /tmp/wt
+      - run: |
+          failed=
+          for t in compute render kernels kernel_textures shaders subgroups timer surface pipelines errors layout newer upload bundles arrays external; do
+            perl -e 'alarm 90; exec @ARGV' node tests/page/browser.mjs ${{ matrix.browser }} probe/nox.js /tmp/wt/$t.wasm || failed="$failed $t"
+            pkill geckodriver safaridriver || true
           done
-
+          echo "failed:$failed"; [ -z "$failed" ]
