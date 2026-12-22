@@ -123,5 +123,6 @@ jobs:
             nox run -O fast tests/$t.nox || failed="$failed $t-fast"
           done
           nox build tools/shader_time.nox -o /tmp/shader_time && /tmp/shader_time tests/compute.wgsl tests/timer.wgsl || failed="$failed shader_time"
-          nox build examples/window.nox -o /tmp/window || failed="$failed window"
+          # a window for 100 frames (stopped after a minute)
+          nox build examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window"
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
