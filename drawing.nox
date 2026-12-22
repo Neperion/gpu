@@ -115,19 +115,15 @@ format_of := proc(T: type) -> gpu.VertexFormat {
     if T.kind == .vector {
         return format_of_items(T.child, T.len);
     } else {
-        return format_of_items(T, 1);
+        return .float16 if T == f16 else format_of_items(T, 1);
     }
 };
 
-format_of_items := proc(T: type, n: compl usize) -> gpu.VertexFormat {
-    if T == f16 and n == 3 {
-        builtin.compile_error("a vertex buffer has no `Vec(3, f16)`: make it a `Vec(4, f16)`");
-    }
-    of_f32: [4]gpu.VertexFormat = [.float32, .float32x2, .float32x3, .float32x4];
-    of_i32: [4]gpu.VertexFormat = [.sint32, .sint32x2, .sint32x3, .sint32x4];
-    of_u32: [4]gpu.VertexFormat = [.uint32, .uint32x2, .uint32x3, .uint32x4];
-    of_f16: [4]gpu.VertexFormat = [.float16, .float16x2, .float16x4, .float16x4];
-    return (of_f32 if T == f32 else of_i32 if T == i32 else of_u32 if T == u32 else of_f16)[n - 1];
+format_of_items := proc(T: type, n: usize) -> gpu.VertexFormat {
+    floats: [4]gpu.VertexFormat = [.float32, .float32x2, .float32x3, .float32x4];
+    signed: [4]gpu.VertexFormat = [.sint32, .sint32x2, .sint32x3, .sint32x4];
+    unsigned: [4]gpu.VertexFormat = [.uint32, .uint32x2, .uint32x3, .uint32x4];
+    return (floats if T == f32 else signed if T == i32 else unsigned)[n - 1];
 };
 
 // ------------------------------------------------------------ both shaders
