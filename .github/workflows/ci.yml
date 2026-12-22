@@ -1,4 +1,4 @@
-name: Probe (Safari on macOS 26, afternoon)
+name: Probe (Safari on macOS 26, cold and warm)
 on:
   push:
     branches: [kernels-probe]
@@ -10,11 +10,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
-      - name: page tests
+      - name: cold, then warm
         run: |
           sudo safaridriver --enable
+          one() { echo "---- $(date +%T) $1"; node tests/page/browser.mjs safari probe/nox.js /tmp/pages/compute.wasm || true; }
           defaults write -g WebKitAllowWebGPUOnVMs -bool true
-          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
+          one "only -g, first start"
+          one "only -g, second start"
+          sleep 30
+          one "only -g, half a minute later"
+          ls -la ~/Library/Logs/DiagnosticReports | tail -5
+          killall Safari cfprefsd || true
+          one "preferences read again"
+          for d in com.apple.Safari com.apple.WebKit.GPU com.apple.WebKit.WebContent; do defaults write $d WebKitAllowWebGPUOnVMs -bool true || true; done
+          killall Safari cfprefsd || true
+          one "set for each program too"
+      - name: what the GPU process says
+        run: |
+          log show --last 4m --style compact --predicate 'process CONTAINS "WebKit.GPU" OR process CONTAINS "MTLCompiler"' 2>/dev/null | grep -i "error\|fail\|crash\|lost\|invalid\|denied\|sandbox" | cut -c1-260 | sort -k5 -u | head -40
+          for f in ~/Library/Logs/DiagnosticReports/*; do echo "== $f"; head -c 1500 "$f"; done | head -60
+      - name: page tests
+        if: ${{ !cancelled() }}
+        run: node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
       - name: video frames
         if: ${{ !cancelled() }}
         run: node probe/frames.mjs safari
