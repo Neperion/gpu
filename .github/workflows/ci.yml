@@ -1,4 +1,4 @@
-name: Probe (Safari on macOS 26, cold and warm)
+name: Probe (Safari on macOS 26, cold and warm, again)
 on:
   push:
     branches: [kernels-probe]
