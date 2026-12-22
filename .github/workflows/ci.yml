@@ -16,17 +16,27 @@ jobs:
       - name: about this Mac
         run: |
           uptime; sysctl machdep.cpu.brand_string hw.memsize hw.ncpu; vm_stat | head -4; sw_vers
-          sysctl kern.version kern.hv_vmm_present hw.model kern.osproductversion; ioreg -rc AppleParavirtGPU -l -w 200 | head -60; ls /Library/Logs/DiagnosticReports | head
           xcrun swift probe/metal.swift
           mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
           sudo safaridriver --enable
           defaults write -g WebKitAllowWebGPUOnVMs -bool true
-      - name: as in gpu's checks
+          xcrun swiftc -o /tmp/bundle probe/bundle.swift
+      - name: all pages but the bundles
         run: |
           date "+%Y-%m-%d %H:%M:%S" > /tmp/start
-          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
-      - name: where it broke, what the system says
+          node tests/page/browser.mjs safari probe/nox.js $(ls /tmp/pages/*.wasm | grep -v bundles)
+      - name: what the system says
+        if: ${{ !cancelled() }}
+        run: ls /Library/Logs/DiagnosticReports | grep -c gpuRestart; bash probe/look.sh "$(cat /tmp/start)"
+      - name: a bundle without a browser
         if: ${{ !cancelled() }}
         run: |
-          uptime
-          bash probe/look.sh "$(cat /tmp/start)"
+          date "+%Y-%m-%d %H:%M:%S" > /tmp/start
+          /tmp/bundle || true
+          ls /Library/Logs/DiagnosticReports | grep -c gpuRestart; bash probe/look.sh "$(cat /tmp/start)"
+      - name: the bundles page
+        if: ${{ !cancelled() }}
+        run: |
+          date "+%Y-%m-%d %H:%M:%S" > /tmp/start
+          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/bundles.wasm /tmp/pages/render.wasm || true
+          ls /Library/Logs/DiagnosticReports | grep -c gpuRestart; bash probe/look.sh "$(cat /tmp/start)"
