@@ -24,6 +24,8 @@ export {
     Buffer,
     Texture,
     TextureView,
+    view_layers,
+    miscounts_layers,
     Sampler,
     ShaderModule,
     BindGroupLayout,
@@ -295,6 +297,7 @@ answer := proc(user: ?[*mut]u8, ok: bool, value: usize) {
 // instructions at a time, never across a call into wgpu).
 static instances: [8]Instance = [null].repeat(8);
 static devices: [32]Device = [null].repeat(32);
+static device_backends: [32]gpu.Backend = undefined;
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
 static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
 static tables: std.atomic.SpinLock = .{ };
@@ -694,6 +697,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
             device := Device.from(found);
             tables mut&.lock();
             devices[index] = device;
+            device_backends[index] = adapter_backend(a);
             tables mut&.unlock();
             return device;
         }
@@ -1109,6 +1113,22 @@ texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureVie
         v.nextInChain = swizzle.chain mut&;
     }
     return w.wgpuTextureCreateView(t, v&);
+};
+
+// The layers of a view of a texture array, as WGSL counts them (whole cubes).
+view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
+    layers := desc*.layer_count? orelse w.wgpuTextureGetDepthOrArrayLayers(t) - desc*.base_layer;
+    if desc*.dimension? => d: and d == .cube_array {
+        return layers / 6;
+    }
+    return layers;
+};
+
+// Whether `textureNumLayers` is wrong on this device: wgpu 29 on Direct3D 12
+// (kernel.nox works around it; wgpu 30 has it right).
+miscounts_layers := proc(d: Device) -> bool {
+    i := device_index(d)? orelse return false;
+    return device_backends[i] == .dx12;
 };
 
 view_drop := proc(v: TextureView) {

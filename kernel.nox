@@ -90,6 +90,7 @@ Kernel := proc(K: type) -> type {
         layout: gpu.BindGroupLayout,
         size: [3]u32,                    // of a workgroup
         checks: bool,                    // whether it has run-time checks
+        told: bool,                      // whether it is told its textures' layers (`told_layers`)
     };
 };
 
@@ -102,22 +103,35 @@ with K: type {
     // Parts of buffers, in the order of its parameters (the ids are not
     // one), for a kernel that takes only buffers.
     Kernel(K).bind_ranges := proc(self: Self, ranges: *[bindings_of(K)]gpu.BufferRange) -> gpu.BindGroup {
-        entries: [bindings_of(K) + 1]gpu.BindGroupEntry = undefined;
+        entries: [bindings_of(K) + 2]gpu.BindGroupEntry = undefined;
         for e: in entries mut&, r: in ranges, k: u32 in 0.. {
             e* = .{ .binding = k, .resource = .{ .buffer = r* } };
         }
         return self.group(entries mut&);
     };
 
-    // The group of `entries`, all but the last filled in: the fault record
-    // goes there.
-    Kernel(K).group := proc(self: Self, entries: *mut [bindings_of(K) + 1]gpu.BindGroupEntry) -> gpu.BindGroup {
+    // The group of `entries`, all but the last two filled in: the fault
+    // record and the textures' layers go there.
+    Kernel(K).group := proc(self: Self, entries: *mut [bindings_of(K) + 2]gpu.BindGroupEntry) -> gpu.BindGroup {
         n := bindings_of(K);
         if self.checks {
             entries[n]* = gpu.BindGroupEntry.buffer(u32.from(n), record(self.device));
             n += 1;
         }
-        return self.device.bind_group(""&, self.layout, entries[..n]);
+        if !self.told {
+            return self.device.bind_group(""&, self.layout, entries[..n]);
+        }
+        layers := [u32.from(0)].repeat((bindings_of(K) + 3) / 4 * 4);
+        for e: in entries[..bindings_of(K)], count: in layers mut&[..bindings_of(K)] {
+            switch e*.resource {
+                .view => v: do { count* = v.layers }
+                else { }
+            }
+        }
+        buffer := self.device.buffer_with("texture layers"&, .{ .uniform = true }, std.mem.as_bytes(layers&));
+        defer buffer.drop();             // (the group keeps it)
+        entries[n]* = gpu.BindGroupEntry.buffer(u32.from(n), buffer);
+        return self.device.bind_group(""&, self.layout, entries[..n + 1]);
     };
 
     // How many workgroups `n` items take, one item an invocation (along x).
@@ -133,7 +147,7 @@ with K: type, X: type {
     // one): `bind((photo_view, smooth, sizes))`, or `bind([a, b]&)` when
     // it takes only buffers.
     Kernel(K).bind := proc(self: Self, items: X) -> gpu.BindGroup {
-        entries: [bindings_of(K) + 1]gpu.BindGroupEntry = undefined;
+        entries: [bindings_of(K) + 2]gpu.BindGroupEntry = undefined;
         if X.kind == .pointer {
             for b: in items, k: u32 in 0.. {
                 entries[k] = gpu.BindGroupEntry.buffer(k, b*);
@@ -235,7 +249,7 @@ kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
     made := builtin.gpu.kernel(k);
     static known: Known = .{ };
     number := know(known mut&, made.name, made.checks);
-    entries: [bindings_of(k.type) + 1]gpu.LayoutEntry = undefined;
+    entries: [bindings_of(k.type) + 2]gpu.LayoutEntry = undefined;
     n: u32 = 0;
     for P: in k.type.params {
         if P != builtin.gpu.Ids {
@@ -248,10 +262,20 @@ kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
         entries[n] = gpu.LayoutEntry.buffer(n, .{ .compute = true }, .storage);
         n += 1;
     }
+    told := gpu.backend.miscounts_layers(device.raw) and made.wgsl.contains("textureNumLayers("&);
+    if told {
+        entries[n] = gpu.LayoutEntry.buffer(n, .{ .compute = true }, .uniform);
+        n += 1;
+    }
     layout := device.bind_group_layout(made.name, entries&[..n]);
     whole := device.pipeline_layout(made.name, [layout]&);
     defer whole.drop();
-    module := device.shader(made.name, made.wgsl);
+    wgsl: String = .{ };
+    defer wgsl mut&.drop(std.heap.allocator);
+    if told {
+        wgsl = told_layers(made.wgsl, bindings_of(k.type), n - 1).ok orelse panic("gpu: no memory for a kernel's WGSL");
+    }
+    module := device.shader(made.name, wgsl.text if told else made.wgsl);
     defer module.drop();
     constants := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(number) }];
     pipeline := device.compute_pipeline(.{
@@ -260,7 +284,32 @@ kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
         .module = module,
         .constants = constants&[..] if checks else std.mem.empty(gpu.Constant),
     });
-    return .{ .device = device, .pipeline = pipeline, .layout = layout, .size = made.size, .checks = checks };
+    return .{ .device = device, .pipeline = pipeline, .layout = layout, .size = made.size, .checks = checks, .told = told };
+};
+
+// wgpu 29 counts the layers of a texture array wrong on Direct3D 12: for a
+// sampled texture it answers how many mip levels there are, and for a
+// storage texture it writes HLSL that doesn't compile (gpu.backend's
+// `miscounts_layers`). So there `bind` tells the kernel: `nox_layers`, the
+// binding after the others, has a number for each of them, and this is the
+// kernel's WGSL with each `textureNumLayers(photos)` read from it.
+told_layers := proc(wgsl: *str, bindings: u32, at: u32) -> Result(AllocError, String) {
+    a := std.heap.allocator;
+    out := try String.from(a, wgsl);
+    for n: u32 in 0..bindings {
+        start := try f"@binding({n}) var ".allocate(a);
+        defer a.free(start);
+        found := wgsl.index_of(start)? orelse continue;    // (`var<storage>`, a buffer)
+        rest := wgsl.part(found + start.len, wgsl.len);
+        name := rest.part(0, rest.index_of(":"&)? orelse continue);
+        asked := try f"textureNumLayers({name})".allocate(a);
+        defer a.free(asked);
+        told := try f"nox_layers[{n / 4}][{n % 4}]".allocate(a);
+        defer a.free(told);
+        try out mut&.replace(a, asked, told);
+    }
+    try out mut&.print(a, f"@group(0) @binding({at}) var<uniform> nox_layers: array<vec4<u32>, {(bindings + 3) / 4}>;\n");
+    return out;
 };
 
 // ------------------------------------------------------------ faults

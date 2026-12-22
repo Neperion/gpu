@@ -1095,10 +1095,13 @@ Swizzle.text := proc(self: Self) -> [4]u8 {
     };
 };
 
-TextureView := struct { raw: impl.TextureView };
+TextureView := struct {
+    raw: impl.TextureView,
+    layers: u32 = 0,                     // for kernels, where the GPU counts them wrong (kernel.nox)
+};
 
 Texture.view := proc(self: Self, d: TextureViewDescriptor = .{ }) -> TextureView {
-    return .{ .raw = impl.texture_view(self.raw, d&) };
+    return .{ .raw = impl.texture_view(self.raw, d&), .layers = impl.view_layers(self.raw, d&) };
 };
 
 TextureView.drop := proc(self: Self) {

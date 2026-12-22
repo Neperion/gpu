@@ -25,6 +25,8 @@ export {
     Buffer,
     Texture,
     TextureView,
+    view_layers,
+    miscounts_layers,
     Sampler,
     ShaderModule,
     BindGroupLayout,
@@ -873,6 +875,16 @@ texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureVie
         v.swizzle = (*str).from(letters&[..]);
     }
     return create_view(t, v);
+};
+
+// (a page's WebGPU counts the layers of a texture right, so kernels don't
+// ask for these)
+view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
+    return 0;
+};
+
+miscounts_layers := proc(d: Device) -> bool {
+    return false;
 };
 
 view_drop := proc(v: TextureView) {

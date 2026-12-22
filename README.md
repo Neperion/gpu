@@ -297,6 +297,11 @@ Vulkan driver.
 What a cache would take, and what it gave when built and measured, is in
 [docs/pipeline-cache/](docs/pipeline-cache/README.md).
 
+WGSL's `textureNumLayers` is wrong on Direct3D 12: wgpu 29 answers with the
+number of mip levels, and a storage texture's shader doesn't compile
+(fixed in wgpu 30). In WGSL of your own, pass the number in a uniform;
+kernels written in Nox are told by the library.
+
 ### Windows
 
 `instance.surface(window)` takes a `std.WindowHandle` (xcb, Xlib, Wayland,
