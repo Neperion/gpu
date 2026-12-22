@@ -118,11 +118,11 @@ jobs:
         working-directory: gpu
         run: |
           failed=
-          for t in compute kernels kernel_textures render timer pipelines errors threads layout reload newer upload bundles arrays; do
+          for t in compute kernels kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
             echo "== $t"
             nox run tests/$t.nox || failed="$failed $t"
           done
-          for t in kernels kernel_textures; do
+          for t in kernels kernel_textures shaders subgroups; do
             echo "== $t -O fast"
             nox run -O fast tests/$t.nox || failed="$failed $t-fast"
           done
