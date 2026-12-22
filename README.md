@@ -1,8 +1,9 @@
 # gpu
 
 The GPU for Nox programs, shaped like [WebGPU](https://www.w3.org/TR/webgpu/):
-one API on the desktop and in a page, with timers for passes. Shaders are
-WGSL.
+one API on the desktop and in a page, with timers for passes. Compute
+shaders are written in Nox (kernels) or in WGSL, vertex and fragment
+shaders in WGSL.
 
 | Where | Through | State |
 |---|---|---|
@@ -47,7 +48,70 @@ gpu := import("gpu");
 Its own `build.nox` names wgpu-native for the desktop, so a build
 fetches it once and links it, with no flags (see Building).
 
-A compute shader doubling numbers (all of it: `tests/compute.nox`):
+### Kernels: compute shaders in Nox
+
+A kernel is a procedure the GPU runs, once for each item of a grid. The
+compiler writes it as WGSL, so it runs wherever gpu does, with nothing to
+load and no struct layout to keep in step:
+
+```nox
+Particle := struct { at: Vec(2, f32), speed: Vec(2, f32) };
+
+// 64 invocations to a workgroup
+move := proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids) {
+    p := particles[id.global.x] orelse return;     // (past the last one)
+    p*.at += p*.speed * Vec(2, f32).splat(time*);
+};
+```
+
+```nox
+mover := device.kernel(move);
+defer mover.drop();
+group := mover.bind([particles, time]&);           // its buffers, in the order of its parameters
+defer group.drop();
+
+encoder := device.encoder();
+pass := encoder.compute_pass();
+pass.run(mover, group, mover.groups(COUNT));       // workgroups enough for COUNT items
+pass.end();
+device.queue.submit([encoder.finish()]&);
+```
+
+- `*[]T` and `*T` are read-only storage buffers, `*mut []T` and `*mut T`
+  ones the kernel writes. `bind_ranges` takes parts of buffers.
+- `static.group tile: [64]f32;` at the top level is workgroup memory,
+  `gpu.barrier()` and `gpu.storage_barrier()` make the workgroup wait, and
+  `std.atomic.Value(u32)` in a buffer works from many invocations.
+- A kernel calls other procedures, `std.math` and `std.math.vec` among
+  them, and they can be the CPU's too. What a GPU can't do (text, `u64`,
+  recursion) is a compile error. The language reference's "GPU kernels"
+  has the whole list.
+
+In debug and safe builds a kernel keeps Nox's checks. An invocation whose
+index is out of bounds, or whose integers overflow, writes nothing more,
+and the program can ask:
+
+```nox
+if (try device.kernel_fault(s))? => fault: {
+    println(f"{fault}");
+}
+```
+
+```
+src/sim.nox:12:9: index out of bounds in kernel 'move' (invocation 1000, 0, 0; 23 more failed)
+```
+
+Asking waits for the GPU, so do it now and then, not after every pass.
+The checks use one storage buffer more (binding N, after the kernel's own;
+WebGPU's default limit is 8 for a shader). `-O fast` has neither.
+
+`builtin.gpu.kernel(move).wgsl` is the shader's text, to read or to use
+with `device.shader` yourself.
+
+### Compute shaders in WGSL
+
+The same with a shader in WGSL, doubling numbers (all of it:
+`tests/compute.nox`):
 
 ```nox
 s := std.Stream.blocking();
@@ -549,6 +613,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | Test | What |
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
+| `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, enums, optionals, slices, floats, vectors, matrices), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
@@ -584,10 +649,12 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   dictionaries (structs with its names, which the glue makes objects),
   commands one function each.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
+- `kernel.nox`: kernels written in Nox: their pipelines and bind groups, and what their checks report.
 - `build.nox`: wgpu-native, a release for each desktop system.
 - `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
+- `tools/kernel_time.nox`: three kernels in Nox timed beside the same in WGSL by hand.
 
 ## Not yet
 
@@ -599,4 +666,15 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - Ray queries: wgpu-native v29 has the feature, but no calls to build the
   acceleration structures they search.
 - 64-bit atomic min and max (not in wgpu-native v29).
-- GPU code written in Nox instead of WGSL.
+- Vertex and fragment shaders in Nox, and textures in kernels.
+- wgpu-native starts workgroup memory (`var<workgroup>` in WGSL) with
+  whatever was there, where WebGPU says zeros and a page gives zeros.
+  Clear it yourself in a WGSL shader; a kernel in Nox does.
+- In WGSL on Vulkan, `a % b` of a negative `i32` is up to the driver
+  (naga makes it `OpSRem`, which Vulkan leaves open there): NVIDIA's gives
+  the remainder of the bits as a `u32`. Write `a - a / b * b`; a kernel in
+  Nox does.
+- Direct3D 12 without `dxcompiler.dll` compiles with FXC, which refuses
+  some WGSL in loops: a write by a computed index to an item of a vector,
+  or of an array in a struct. Write the whole vector, or a copy of the
+  array; a kernel in Nox does.

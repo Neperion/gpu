@@ -1,0 +1,614 @@
+// Kernels: the same procedures run on the CPU and, called by a kernel,
+// on the GPU, and give the same results; workgroup memory, barriers and
+// atomics; and what a failed check reports. `-- BACKEND` (vulkan, dx12, ...)
+// picks one.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+math := std.math;
+vec := std.math.vec;
+
+ITEMS := 256;                            // invocations of a case
+EACH := 8;                               // results of each
+
+// ------------------------------------------------------------ integers and loops
+
+Kind := union { small:, round:, odd:, other: };
+
+kind_of := proc(x: u32) -> Kind {
+    if x < 8 {
+        return .small;
+    }
+    return .round if x % 4 == 0 else .odd if x % 2 == 1 else .other;
+};
+
+cost := proc(k: Kind) -> u32 {
+    switch k {
+        .small do {
+            return 1;
+        }
+        .round, .odd do {
+            return 20;
+        }
+        .other do {
+            return 300;
+        }
+    }
+};
+
+collatz := proc(start: u32) -> u32 {
+    n := start;
+    steps: u32 = 0;
+    while n != 1 and steps < 200 {
+        n = n / 2 if n % 2 == 0 else u32.wrapping.add(u32.wrapping.mul(n, 3), 1);
+        steps += 1;
+    }
+    return steps;
+};
+
+PRIMES: [6]u32 = [2, 3, 5, 7, 11, 13];
+
+integers := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    x := data[i]* % 1000 + 1;
+    s := i32.from(x) - 500;
+    at := usize.from(i) * EACH;
+    out[at]* = collatz(x) + cost(kind_of(i));
+    out[at + 1]* = u32.bitcast(s / 7 * 3 - s % 11) ^ (x << (i % 32)) | (~x >> 3 & 0xf0f);
+    n: i32 = 0;
+    for k: i32 in 0..i32.from(x % 20) {
+        if k == 3 {
+            continue;
+        }
+        if k > 12 {
+            break;
+        }
+        n += k * s;
+    }
+    for k: i32 in s..=s + 9 by 3 {
+        n -= k;
+    }
+    for k: i32 in -4..5 by -2 {
+        n = n * 2 + k;
+    }
+    for k: i32 in 0..=3 by -1 {
+        n ^= k;
+    }
+    // (numbers whose type nothing says: `i32`s)
+    low := 3;
+    while low < 1000 {
+        low = low * 7 - 5;
+        if low % 11 == 4 {
+            n += 1;
+        }
+    }
+    out[at + 2]* = u32.bitcast(n);
+    t: u32 = 0;
+    for p: in PRIMES, k: u32 in 0.. {
+        // (`break` leaves the loop, not only the switch)
+        switch p % 5 {
+            0 do {
+                continue;
+            }
+            1..=2 do {
+                t += p * k;
+            }
+            else {
+                if k > i % 6 {
+                    break;
+                }
+                t += 1000;
+            }
+        }
+    }
+    for p: in PRIMES& by 2, k: u32 in x.. {
+        switch p* {
+            2 do {
+                t += k;
+            }
+            5, 7 do {
+                continue;
+            }
+            else {
+                break;
+            }
+        }
+    }
+    out[at + 3]* = t;
+    out[at + 4]* = math.pop_count(x) + math.clz(x) * 100 + math.ctz(x) * 10_000;
+    out[at + 5]* = math.bit_reverse(x) ^ math.byte_swap(x);
+    out[at + 6]* = u32.bitcast(math.div_floor(s, 7) * 1000 + math.modulo(s, 7) * 10 + math.clamp(s, -5, 5) + math.abs(s));
+    out[at + 7]* = u32.bitcast(i32.saturating.mul(s, 9_000_000)) ^ u32.saturating.sub(x, 300) ^ (u32.checked.add(x, 0xffff_ff00)? orelse 77) ^ u32.wrapping.neg(x);
+};
+
+integers_kernel := proc.kernel(64)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    integers(at.global.x, data, out);
+};
+
+// ------------------------------------------------------------ structs, enums, optionals, pointers, slices
+
+Mode := union.tag(u32) { off:, slow:, fast: };
+Cell := struct { mode: Mode, age: u32, at: Vec(3, i32), last: [3]u32 };
+FIRST := Cell{ .mode = .slow, .age = 7, .at = [1, -2, 3], .last = [4, 5, 6] };
+
+find := proc(items: *[]u32, what: u32) -> ?u32 {
+    for x: in items, k: u32 in 0.. {
+        if x* % 16 == what {
+            return k;
+        }
+    }
+    return null;
+};
+
+largest_two := proc(items: *[]u32) -> (u32, u32) {
+    a: u32 = 0;
+    b: u32 = 0;
+    for x: in items {
+        if x* >= a {
+            b = a;
+            a = x*;
+        } else if x* > b {
+            b = x*;
+        }
+    }
+    return (a, b);
+};
+
+Cell.step := proc(this: *mut Self, by_how: u32) {
+    this*.age += by_how;
+    this*.last[this*.age % 3] = by_how;
+    switch this*.mode {
+        .off do {
+            this*.mode = .slow;
+        }
+        .slow do {
+            this*.mode = .fast;
+        }
+        .fast do {
+            this*.at = this*.at.shuffle([2, 0, 1]) * 2;
+        }
+    }
+};
+
+Cell.sum := proc(this: *Self) -> i32 {
+    n := i32.from(this*.age) + this*.at.sum();
+    for x: in this*.last {
+        n += i32.from(x);
+    }
+    return n + i32.from(Mode.tag_of(this*.mode)) * 100;
+};
+
+bump := proc(x: *mut u32, n: u32) {
+    x* += n;
+};
+
+shift_up := proc(items: *mut []u32) {
+    for k: in 0..items.len - 1 by -1 {
+        items[k + 1]* = items[k]*;
+    }
+    items[0]* = 9;
+};
+
+structures := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    at := usize.from(i) * EACH;
+    mine := out[at..at + EACH];
+    near := data[i..][..4];
+    if find(near, i % 16)? => where: and where > 0 {
+        mine[0]* = where;
+    } else if data[usize.from(i) + 400] => far: {
+        mine[0]* = far*;
+    } else {
+        mine[0]* = find(data[i..], i % 16)? orelse 77;
+    }
+    (a:, b:) = largest_two(near);
+    mine[1]* = a - b;
+    cell := FIRST;
+    cell.age += i;
+    for k: u32 in 0..i % 5 {
+        cell mut&.step(k + 1);
+    }
+    mine[2]* = u32.bitcast(cell&.sum());
+    cells: [3]Cell = [FIRST, cell, .{ .mode = .off, .age = 1, .at = Vec(3, i32).splat(2), .last = [0, 0, i] }];
+    cells[i % 3] mut&.step(5);
+    bump(cells[1].last[i % 3] mut&, 3);
+    mine[3]* = u32.bitcast(cells[0]&.sum() * 3 + cells[1]&.sum() * 5 + cells[2]&.sum() * 7);
+    row: [6]u32 = [1, 2, 3, 4, 5, i];
+    shift_up(row mut&);
+    shift_up(row mut&[2..5]);
+    (hi:, _) = largest_two(row&);
+    mine[4]* = row[2] * 100 + row[4] * 10 + row[5] + hi * 1000;
+    mine[5]* = 0;
+    bump(mine[5], i);
+    maybe: ?Cell = cell if i % 2 == 0 else null;
+    if maybe == null {
+        mine[6]* = 1;
+    } else {
+        mine[6]* = maybe?.age;
+    }
+    seen: ?u32 = data[i]* % 3 if i > 9 else null;
+    other: ?u32 = i % 3 if i > 40 else null;
+    mine[7]* = u32.from(seen == 2) + u32.from(seen == other) * 1000 + u32.from(other != seen) * 2000 + u32.from(seen != null) * 2 + u32.from(cell.mode == .fast) * 4;
+    last := data[usize.from(i) + 200] orelse return;
+    mine[7]* += last* % 100 * 8;
+};
+
+structures_kernel := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    structures(at.global.x, data, out);
+};
+
+// ------------------------------------------------------------ writes by an index only the GPU knows
+
+// (Direct3D's older compiler takes few of them as they are in a loop it
+// can't unroll, and Vulkan drivers differ on `%` of a negative number)
+Held := struct { seen: [3]u32, at: Vec(3, i32), pairs: [2]Vec(2, u32) };
+
+keep := proc(h: *mut Held, k: u32, x: u32) {
+    h*.seen[k % 3] += x;
+    h*.at[k % 3] -= i32.from(x % 100);
+};
+
+places := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    mine := out[usize.from(i) * EACH..][..EACH];
+    held := Held{ .seen = [1, 2, 3], .at = [-1, 50, i32.from(i)], .pairs = [[4, 5], [6, i]] };
+    many := [held, held];
+    v: Vec(4, u32) = [7, 8, 9, i];
+    rows: [3]Vec(3, u32) = [[1, 2, 3], [4, 5, 6], [7, 8, i]];
+    for k: u32 in 0..data[i]* % 9 {
+        x := data[i + k]* % 1000;
+        keep(held mut&, i + k, x);
+        held.pairs[(i + k) % 2][k % 2] = x;
+        many[k % 2].seen[(i + k) % 3] = x;
+        many[(i + k) % 2].at[k % 3] -= i32.from(x);
+        many[(i + k) % 2].at[k % 3] %= 77;
+        v[k * i % 4] += x;
+        rows[(i + k) % 3][k % 3] = x;
+    }
+    mine[0]* = held.seen[0] * 3 + held.seen[1] * 5 + held.seen[2] * 7;
+    mine[1]* = u32.bitcast(held.at.x * 3 + held.at.y * 5 + held.at.z * 7);
+    mine[2]* = held.pairs[0].x * 3 + held.pairs[0].y * 5 + held.pairs[1].x * 7 + held.pairs[1].y * 11;
+    mine[3]* = many[0].seen[0] + many[0].seen[1] * 3 + many[0].seen[2] * 5 + many[1].seen[0] * 7 + many[1].seen[1] * 11 + many[1].seen[2] * 13;
+    parts: Vec(3, i32) = [13, -7, i32.from(i) + 1];
+    left := (many[0].at * 9 - many[1].at) % parts;
+    mine[4]* = u32.bitcast(left.x * 3 + left.y * 5 + left.z * 7);
+    mine[5]* = v.x + v.y * 3 + v.z * 5 + v.w * 7;
+    mine[6]* = rows[0].x + rows[0].y * 3 + rows[0].z * 5 + rows[1].x * 7 + rows[1].y * 11;
+    mine[7]* = rows[1].z + rows[2].x * 3 + rows[2].y * 5 + rows[2].z * 7;
+};
+
+places_kernel := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    places(at.global.x, data, out);
+};
+
+// ------------------------------------------------------------ floats, vectors, matrices
+
+Body := struct { mass: f32, at: Vec(3, f32), spin: Vec(2, f32), heat: f32 };
+
+floats := proc(i: u32, bodies: *[]Body, out: *mut []f32) {
+    b := bodies[i]*;
+    n := usize.from(i) * EACH;
+    out[n]* = math.sqrt(b.mass) + math.sin(b.heat) * math.cos(b.heat) + math.exp(-b.mass) + math.log(b.mass + 1) + math.pow(b.mass, 1.5);
+    out[n + 1]* = math.floor(b.heat) + math.ceil(b.heat) * 2 + math.round(b.heat) * 3 + math.round_even(b.heat) * 4 + math.fabs(b.heat) + math.min(b.heat, b.mass) - math.max(b.heat, 0.25);
+    out[n + 2]* = math.atan2(b.heat, b.mass) + math.hypot(b.heat, b.mass) + math.cbrt(b.heat) + math.tanh(b.heat) + math.log10(b.mass + 1);
+    d := vec.normalize(b.at);
+    e := vec.cross(d, Vec(3, f32).splat(0.5));
+    out[n + 3]* = vec.dot(d, e) + vec.length(b.at) + e.x + vec.reflect(b.at, d).y + vec.lerp(b.at, e, 0.25).z;
+    mask := b.at > d;
+    v := b.at.shuffle([2, 0, 1]) * 2 - vec.clamp(b.at, Vec(3, f32).splat(-1), Vec(3, f32).splat(1));
+    v.y = 4;
+    v[i % 3] += 0.5;
+    out[n + 4]* = (v.sum() if mask.any() else v.min()) + v.max() + (1.0 if mask.all() else 0.0) + b.spin.x * b.spin.y;
+    m := vec.Mat4(f32).look_at(b.at + Vec(3, f32).splat(3), Vec(3, f32).splat(0), [0, 1, 0]);
+    p := vec.Mat4(f32).perspective(1.0, 1.5, 0.1, 100);
+    q := p&.mul(m&);
+    w := q&.transform([b.at.x, b.at.y, b.at.z, 1]);
+    out[n + 5]* = w.x + w.y + w.z + w.w;
+    out[n + 6]* = m&.determinant() + (m&.inverse()? orelse m)&.at(1, 3);
+    out[n + 7]* = f32.from(i32.from(b.heat * 3)) + f32.from(u32.from(b.mass)) + f32.from(b.mass < b.heat);
+};
+
+floats_kernel := proc.kernel(8)(bodies: *[]Body, out: *mut []f32, at: gpu.Ids) {
+    floats(at.global.x, bodies, out);
+};
+
+// ------------------------------------------------------------ workgroups and atomics
+
+static.group tile: [64]u32;
+static.group most: u32;
+
+// The sum of each 64 numbers, halving a tile of them.
+sums := proc.kernel(64)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    k := at.local_index;
+    tile[k] = data[at.global.x]* % 1000;
+    _ = builtin.atomic_rmw(most mut&, .max, tile[k], .relaxed);
+    gpu.barrier();
+    size: u32 = 32;
+    while size > 0 {
+        if k < size {
+            tile[k] += tile[k + size];
+        }
+        gpu.barrier();
+        size /= 2;
+    }
+    if k == 0 {
+        out[at.group.x * 2]* = tile[0];
+        out[at.group.x * 2 + 1]* = most;
+    }
+};
+
+Count := std.atomic.Value(u32);
+Totals := struct { seen: Count, first: u32, highest: i32, weird: u32 };
+
+count := proc.kernel(64)(data: *[]u32, bins: *mut []Count, totals: *mut Totals, at: gpu.Ids) {
+    x := data[at.global.x]*;
+    _ = bins[x % 16].fetch_add(1, .relaxed);
+    _ = totals*.seen mut&.fetch_add(2, .relaxed);
+    _ = builtin.atomic_rmw(totals*.highest mut&, .max, i32.from(x % 1000) - 500, .relaxed);
+    // the first to come says so
+    if totals*.seen&.load(.relaxed) > 0 and builtin.atomic_cmpxchg(totals*.weird mut&, 0, 5, .relaxed, .relaxed)? => was: {
+        if was != 5 {
+            totals*.first = 99;
+        }
+    }
+};
+
+// ------------------------------------------------------------ failed checks
+
+Fault := struct { item: u32, how: u32, spare: u32, done: u32 };
+
+faulty := proc.kernel(16)(items: *mut []Fault, at: gpu.Ids) {
+    if at.global.x >= items.len {
+        return;
+    }
+    it := items[at.global.x];
+    it*.spare = 1;
+    switch it*.how {
+        1 do {
+            it*.spare = items[it*.item + 1000]*.item;
+        }
+        2 do {
+            it*.spare = it*.item + 0xffff_fff0;
+        }
+        3 do {
+            it*.spare = 5 / (it*.item - it*.item);
+        }
+        4 do {
+            it*.spare = 1 << it*.item * 40;
+        }
+        5 do {
+            it*.spare = u32.from(3 - i32.from(it*.item) * 100);
+        }
+        6 do {
+            assert(it*.item == 0);
+        }
+        7 do {
+            panic("no such thing");
+        }
+        8 do {
+            none: ?u32 = null if it*.item > 0 else 1;
+            it*.spare = none?;
+        }
+        9 do {
+            // (no end but for the check that fails)
+            while true {
+                it*.spare = items[usize.from(it*.item) + 5000]*.how;
+            }
+        }
+        // (overflows of numbers known to be small, where a compiler may
+        // reason as if there were none)
+        10 do {
+            it*.spare = it*.item % 100 + 0xffff_fff0;
+        }
+        11 do {
+            it*.spare = it*.item % 100 * 0x1000_0000;
+        }
+        12 do {
+            it*.spare = u32.bitcast(i32.from(it*.item % 100) * -0x1000_0000);
+        }
+        13 do {
+            it*.spare = u32.bitcast(-0x7fff_ffff - i32.from(it*.item % 100));
+        }
+        else { }
+    }
+    it*.done = 1;
+};
+
+FAULTS := ["index out of bounds"&, "integer overflow"&, "division by zero"&, "shift amount too large"&, "value does not fit in 'u32'"&, "assertion failed"&, "no such thing"&, "attempt to unwrap null"&, "index out of bounds"&, "integer overflow"&, "integer overflow"&, "integer overflow"&, "integer overflow"&];
+
+// ------------------------------------------------------------ running them
+
+Test := struct { device: gpu.Device, s: std.Stream, failed: u32 = 0 };
+
+with T: type {
+    // `out`, what `kernel` writes to its last buffer (its others: `ins`).
+    Test.run := proc(this: *mut Self, k: compl, ins: *[]gpu.Buffer, out: *mut []T, groups: u32) -> Result(gpu.Error) {
+        device := this*.device;
+        size := u64.from(out.len * T.size);
+        result := device.buffer_with("out"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(out));
+        defer result.drop();
+        back := device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer back.drop();
+        kernel := device.kernel(k);
+        defer kernel.drop();
+        buffers: [k.type.params.len - 1]gpu.Buffer = undefined;
+        for b: in ins, slot: in buffers mut& {
+            slot* = b*;
+        }
+        buffers[buffers.len - 1] = result;
+        group := kernel.bind(buffers&);
+        defer group.drop();
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.run(kernel, group, groups);
+        pass.end();
+        encoder.copy_buffer_to_buffer(result, 0, back, 0, size);
+        device.queue.submit([encoder.finish()]&);
+        try back.map(this*.s, .read);
+        back.read(0, std.mem.mut_bytes_of(out));
+        back.unmap();
+        return .ok;
+    };
+}
+
+Test.wrong := proc(this: *mut Self, what: Format) {
+    this*.failed += 1;
+    if this*.failed <= 20 {
+        println(f"wrong: {what}");
+    }
+};
+
+Test.no_fault := proc(this: *mut Self, name: *str) -> Result(gpu.Error) {
+    if (try this*.device.kernel_fault(this*.s))? => f: {
+        this.wrong(f"{name}: {f}");
+    }
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    for a: in std.process.args() {
+        for v: in gpu.Backend.variants {
+            if (*str).from(a*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
+    device := try adapter.device(s, .{ .label = "test"& });
+    defer device.drop();
+    t := Test{ .device = device, .s = s };
+
+    random := std.random.Xoshiro256.new(7);
+    data: [512]u32 = undefined;
+    for x: in data mut& {
+        x* = u32.truncate(random mut&.next());
+    }
+    numbers := device.buffer_with("data"&, .{ .storage = true }, std.mem.bytes_of(data&[..]));
+    defer numbers.drop();
+
+    // the same on both
+    words: [ITEMS * EACH]u32 = [0].repeat(ITEMS * EACH);
+    got := words;
+    for i: u32 in 0..ITEMS {
+        integers(i, data&, words mut&);
+    }
+    try t mut&.run(integers_kernel, [numbers]&, got mut&, ITEMS / 64);
+    try t mut&.no_fault("integers"&);
+    for want: in words, g: in got, k: in 0.. {
+        if want != g {
+            t mut&.wrong(f"integers {k / EACH}.{k % EACH}: {g}, not {want}");
+        }
+    }
+    words = [0].repeat(ITEMS * EACH);
+    got = words;
+    for i: u32 in 0..ITEMS {
+        structures(i, data&, words mut&);
+    }
+    try t mut&.run(structures_kernel, [numbers]&, got mut&, ITEMS / 16);
+    try t mut&.no_fault("structures"&);
+    for want: in words, g: in got, k: in 0.. {
+        if want != g {
+            t mut&.wrong(f"structures {k / EACH}.{k % EACH}: {g}, not {want}");
+        }
+    }
+    words = [0].repeat(ITEMS * EACH);
+    got = words;
+    for i: u32 in 0..ITEMS {
+        places(i, data&, words mut&);
+    }
+    try t mut&.run(places_kernel, [numbers]&, got mut&, ITEMS / 16);
+    try t mut&.no_fault("places"&);
+    for want: in words, g: in got, k: in 0.. {
+        if want != g {
+            t mut&.wrong(f"places {k / EACH}.{k % EACH}: {g}, not {want}");
+        }
+    }
+    bodies: [ITEMS]Body = undefined;
+    for b: in bodies mut&, x: in data& {
+        // (halves too, where rounding has two answers)
+        f := f32.from(x* % 64) / 4 - 7;
+        b* = .{ .mass = f32.from(x* / 64 % 100) / 8 + 0.5, .at = [f + 0.3, 2 - f, f32.from(x* / 7000 % 10)], .spin = [f, 0.125], .heat = f };
+    }
+    space := device.buffer_with("bodies"&, .{ .storage = true }, std.mem.bytes_of(bodies&[..]));
+    defer space.drop();
+    reals: [ITEMS * EACH]f32 = [0].repeat(ITEMS * EACH);
+    got_reals := reals;
+    for i: u32 in 0..ITEMS {
+        floats(i, bodies&, reals mut&);
+    }
+    try t mut&.run(floats_kernel, [space]&, got_reals mut&, ITEMS / 8);
+    try t mut&.no_fault("floats"&);
+    for want: in reals, g: in got_reals, k: in 0.. {
+        if math.fabs(want - g) > 0.002 * math.max(1.0, math.fabs(want)) or g != g {
+            t mut&.wrong(f"floats {k / EACH}.{k % EACH}: {g}, not {want}");
+        }
+    }
+
+    // workgroups
+    tiles: [16]u32 = [0].repeat(16);
+    try t mut&.run(sums, [numbers]&, tiles mut&, 8);
+    try t mut&.no_fault("sums"&);
+    for g: in 0..8 {
+        sum: u32 = 0;
+        top: u32 = 0;
+        for x: in data[g * 64..][..64] {
+            sum += x* % 1000;
+            top = math.max(top, x* % 1000);
+        }
+        if tiles[g * 2] != sum or tiles[g * 2 + 1] != top {
+            t mut&.wrong(f"sums {g}: {tiles[g * 2]} {tiles[g * 2 + 1]}, not {sum} {top}");
+        }
+    }
+    bins: [16]u32 = [0].repeat(16);
+    counts := device.buffer_with("bins"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(bins&[..]));
+    defer counts.drop();
+    totals: [1]Totals = [.{ .seen = .{ .raw = 0 }, .first = 0, .highest = -1000, .weird = 0 }];
+    try t mut&.run(count, [numbers, counts]&, totals mut&, 8);
+    try t mut&.no_fault("count"&);
+    highest: i32 = -1000;
+    for x: in data {
+        bins[x % 16] += 1;
+        highest = math.max(highest, i32.from(x % 1000) - 500);
+    }
+    if totals[0].seen.raw != 1024 or totals[0].first != 0 or totals[0].highest != highest or totals[0].weird != 5 {
+        t mut&.wrong(f"totals: {totals[0].seen.raw} {totals[0].first} {totals[0].highest} {totals[0].weird}");
+    }
+
+    // what fails says so
+    if builtin.mode == .debug or builtin.mode == .safe {
+        nothing: [0]gpu.Buffer = [];
+        for what: in FAULTS, k: u32 in 1.. {
+            items: [40]Fault = [.{ .item = 1, .how = 0, .spare = 0, .done = 0 }].repeat(40);
+            items[17] = .{ .item = 20, .how = k, .spare = 0, .done = 0 };
+            try t mut&.run(faulty, nothing&, items mut&, 3);
+            if (try device.kernel_fault(s))? => f: {
+                if !f.what.eq(what) or !f.kernel.eq("faulty"&) or f.id.x != 17 or f.count != 1 {
+                    t mut&.wrong(f"fault {k}: {f}, not '{what}'");
+                }
+            } else {
+                t mut&.wrong(f"fault {k}: none");
+            }
+            // (it wrote nothing after it; the others went on)
+            for it: in items, j: in 0.. {
+                if it.done != u32.from(j != 17) or it.spare != 1 {
+                    t mut&.wrong(f"fault {k}, item {j}: {it.spare} {it.done}");
+                }
+            }
+            try t mut&.no_fault("after a fault"&);
+        }
+    }
+
+    if t.failed > 0 or device.errors() > 0 {
+        println(f"{t.failed} wrong, errors: {device.errors()}");
+        return .map_failed;
+    }
+    println("kernels: the GPU and the CPU agree");
+    return .ok;
+};
