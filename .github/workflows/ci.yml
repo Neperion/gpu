@@ -1,16 +1,21 @@
-name: Probe (Safari on macOS 26, again)
+name: Probe (Safari on macOS 26, and Intel Macs)
 on:
   push:
     branches: [kernels-probe]
 
 jobs:
   safari:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
       - run: sudo safaridriver --enable
+      - run: system_profiler SPDisplaysDataType || true
       - name: which setting is enough
         run: |
           try() { (cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js compute.wasm) || true; }
@@ -24,3 +29,35 @@ jobs:
       - name: video frames
         if: ${{ !cancelled() }}
         run: node probe/frames.mjs safari
+
+  intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: gpu, ref: browsers }
+      - uses: actions/checkout@v4
+        with: { repository: Neperion/media, path: media }
+      - uses: actions/checkout@v4
+        with: { repository: Neperion/nox, path: nox }
+      - run: system_profiler SPDisplaysDataType || true
+      - name: Build Nox (from the seed for Apple silicon, there is none for Intel)
+        run: |
+          cd nox && mkdir -p bin && head -5 bootstrap/seed/aarch64-macos.c | cut -c1-300
+          time cc -O1 -w bootstrap/seed/aarch64-macos.c -o bin/nox0 $(sed -n '3s/.*\.c//p' bootstrap/seed/aarch64-macos.c | grep -o '\-l[a-z0-9_]*' | tr '\n' ' ')
+          time bin/nox0 build compiler/nox.nox --target x86_64-macos -O safe -o bin/nox
+          echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Tests (Metal)
+        working-directory: gpu
+        run: |
+          failed=
+          for t in compute kernels kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
+            echo "== $t"
+            nox run tests/$t.nox || failed="$failed $t"
+          done
+          for t in kernels kernel_textures shaders subgroups; do
+            echo "== $t -O fast"
+            nox run -O fast tests/$t.nox || failed="$failed $t-fast"
+          done
+          nox build examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window"
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
