@@ -181,7 +181,7 @@ Queue := w.WGPUQueue;
 Buffer := w.WGPUBuffer;
 Texture := w.WGPUTexture;
 TextureView := w.WGPUTextureView;
-Sampler := w.WGPUSampler;
+Sampler := usize;                        // a WGPUSampler (`builtin.gpu.Sampler`)
 ExternalTexture := w.WGPUExternalTexture;
 ShaderModule := w.WGPUShaderModule;
 BindGroupLayout := w.WGPUBindGroupLayout;
@@ -1130,11 +1130,11 @@ device_sampler := proc(d: Device, desc: *gpu.SamplerDescriptor) -> Sampler {
         s.compare = COMPARE_FUNCTION[gpu.CompareFunction.tag_of(c)];
     }
     s.maxAnisotropy = desc*.anisotropy;
-    return w.wgpuDeviceCreateSampler(d, s&);
+    return usize.from(w.wgpuDeviceCreateSampler(d, s&));
 };
 
 sampler_drop := proc(s: Sampler) {
-    w.wgpuSamplerRelease(s);
+    w.wgpuSamplerRelease(w.WGPUSampler.from(s));
 };
 
 // ------------------------------------------------------------ shaders, layouts, groups
@@ -1303,7 +1303,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
                 o*.offset = r.offset;
                 o*.size = r.size? orelse WHOLE_SIZE;
             }
-            .sampler => s: do { o*.sampler = s.raw }
+            .sampler => s: do { o*.sampler = w.WGPUSampler.from(s.raw) }
             .view => v: do { o*.textureView = v.raw }
             .external do { std.panic("gpu: external textures are a page's") }
             .buffers => list: do {
@@ -1315,7 +1315,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
                 at += list.len;
             }
             .samplers => list: do {
-                for s: in list, i: usize in 0.. { handles[at + i]* = usize.from(s*.raw) }
+                for s: in list, i: usize in 0.. { handles[at + i]* = s*.raw }
                 x*.samplers = ([*]w.WGPUSampler).from(handles[at..].ptr);
                 x*.samplerCount = list.len;
                 o*.nextInChain = x*.chain mut&;
