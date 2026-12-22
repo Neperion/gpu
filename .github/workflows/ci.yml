@@ -75,3 +75,44 @@ jobs:
           for f in tests/compute.nox tests/kernels.nox tests/kernel_textures.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
             nox build --target wasm32-freestanding "$f" -o /tmp/out.wasm --js /tmp/out.js
           done
+
+  macos:
+    runs-on: macos-15   # Apple silicon, its GPU (Metal) through Apple's virtual machine
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: gpu
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/media
+          path: media
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh --from seed
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Tests (Metal)
+        working-directory: gpu
+        run: |
+          failed=
+          for t in compute kernels kernel_textures render timer pipelines errors threads layout reload newer upload bundles arrays; do
+            echo "== $t"
+            nox run tests/$t.nox || failed="$failed $t"
+          done
+          for t in kernels kernel_textures; do
+            echo "== $t -O fast"
+            nox run -O fast tests/$t.nox || failed="$failed $t-fast"
+          done
+          nox build tools/shader_time.nox -o /tmp/shader_time && /tmp/shader_time tests/compute.wgsl tests/timer.wgsl || failed="$failed shader_time"
+          nox build examples/window.nox -o /tmp/window || failed="$failed window"
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
