@@ -158,6 +158,7 @@ read_back := proc.kernel(1)(
     tall: *gpu.StorageTexture2dArray(.rgba8uint),
     deep: *gpu.StorageTexture3d(.rgba16sint),
     row: *gpu.StorageTexture1d(.r32float),
+    line: *gpu.Texture1d(f32),           // the same (it can't be blended, but it can be loaded)
     out: *mut []f32,
 ) {
     set(out, 0, floats(marks.load([2, 3])?));
@@ -167,7 +168,8 @@ read_back := proc.kernel(1)(
     set(out, 3, [f32.from(n.x), f32.from(n.y), f32.from(n.z), f32.from(n.w)]);
     set(out, 4, row.load(3)?);
     set(out, 5, row.load(8)? orelse [7, 7, 7, 7]);
-    set(out, 6, [f32.from(tall.layers()), f32.from(tall.size().x), f32.from(deep.size().z), f32.from(row.size())]);
+    set(out, 6, line.load(5)?);
+    set(out, 7, [f32.from(tall.layers()), f32.from(tall.size().x), f32.from(deep.size().z), f32.from(row.size())]);
 };
 
 // ------------------------------------------------------------ checks
@@ -489,7 +491,7 @@ main := proc() -> Result(gpu.Error) {
     row_view := row.view();
     defer row_view.drop();
     t mut&.run(writes, (marks_view, tall_view, volume_view, row_view), 2, 2);
-    t mut&.run(read_back, (marks_view, tall_view, volume_view, row_view, out));
+    t mut&.run(read_back, (marks_view, tall_view, volume_view, row_view, row_view, out));
     try t mut&.compare("storage"&, out, [
         [106, 0, 0, 1],
         [3, 2, 6, 200],
@@ -497,6 +499,7 @@ main := proc() -> Result(gpu.Error) {
         [-2, -2, 300, -300],
         [1.5, 0, 0, 1],
         none,
+        [2.5, 0, 0, 1],
         [2, 8, 2, 8],
     ]&);
 
