@@ -751,7 +751,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
-| `tests/external.nox` | a page's canvas copied into a texture (as it is and flipped), and a VideoFrame of it read as an external texture by a shader in WGSL and a kernel in Nox (headless Chrome only: it needs the page's pictures from `tests/page/chrome.mjs`) |
+| `tests/external.nox` | a page's canvas copied into a texture (as it is and flipped), and a VideoFrame of it read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (headless Chrome only: it needs the page's pictures from `tests/page/chrome.mjs`) |
 | `tests/threads.nox` | four threads on one device, each with its own buffers, commands and read-backs through a shared pipeline, and its own error scopes (one thread's errors never land in another's); devices made and dropped on two threads at once; `-- ROUNDS` |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 

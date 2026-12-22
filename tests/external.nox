@@ -1,7 +1,7 @@
 // A page's pictures on the GPU: a canvas copied into a texture
 // (`queue.copy_external_image`, also flipped), and a VideoFrame of it
-// read as an external texture by a compute shader (`texture_external`),
-// one in WGSL and one in Nox.
+// read as an external texture (`texture_external`): by a compute shader in
+// WGSL, by a kernel in Nox, and by a fragment shader in Nox that draws it.
 // The page's pictures come from tests/page/chrome.mjs; elsewhere (the
 // desktop, Deno) it is skipped.
 std := import("std.nox");
@@ -32,6 +32,16 @@ copy_frame := proc.kernel(4, 4)(picture: *gpu.ExternalTexture, smooth: *gpu.Samp
     if i == 0 {
         out[32]* = 1 if picture.load([size.x, 0]) == null and picture.load([0, size.y]) == null else 0;
     }
+};
+
+// The frame drawn, a pixel for each texel, by a triangle larger than it.
+cover := proc.vertex(ids: gpu.VertexIds) -> gpu.Position {
+    return .{ .x = f32.from(ids.vertex % 2) * 4 - 1, .y = f32.from(ids.vertex / 2) * 4 - 1 };
+};
+
+show_frame := proc.fragment(picture: *gpu.ExternalTexture, smooth: *gpu.Sampler, at: gpu.Position) -> Vec(4, f32) {
+    size := picture.size();
+    return picture.sample(smooth, [at.x / f32.from(size.x), at.y / f32.from(size.y)]);
 };
 
 // The canvas's texel (x, y), packed as rgba8unorm bytes (r lowest).
@@ -175,6 +185,41 @@ main := proc() -> Result(gpu.Error) {
         return fail("a fault"&);
     }
     println(f"and by a kernel in Nox, errors: {device.errors()}");
+
+    // and drawn
+    drawing := device.drawing(cover, show_frame, .{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& });
+    defer drawing.drop();
+    third := device.external_texture(.{ .label = "frame"&, .source = frame });
+    defer third.drop();
+    groups := drawing.bind((), (third, smooth));
+    defer groups.drop();
+    screen := device.texture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8unorm, .usage = .{ .copy_src = true, .render_attachment = true } });
+    defer screen.drop();
+    view := screen.view(.{ });
+    defer view.drop();
+    drawn := device.buffer(.{ .size = 256 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer drawn.drop();
+    last := device.encoder();
+    draw := last.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+    draw.use(drawing, groups, ());
+    draw.draw(3, 1);
+    draw.end();
+    last.copy_texture_to_buffer(.{ .texture = screen }, .{ .buffer = drawn, .bytes_per_row = 256 }, .{ .width = 4, .height = 4 });
+    device.queue.submit([last.finish()]&);
+    try drawn.map(s, .read);
+    pixels: [256]u32 = undefined;
+    drawn.read(0, std.mem.mut_bytes_of(pixels mut&[..]));
+    drawn.unmap();
+    for y: u32 in 0..4 {
+        for x: u32 in 0..4 {
+            got := pixels[usize.from(y) * 64 + usize.from(x)];
+            if !near(got, expected(x, y)) {
+                println(f"pixel ({x}, {y}): {got#x}, not {expected(x, y)#x}");
+                return fail("a drawn frame"&);
+            }
+        }
+    }
+    println(f"and drawn by a fragment shader in Nox, errors: {device.errors()}");
     if device.errors() != 0 {
         return fail("errors"&);
     }
