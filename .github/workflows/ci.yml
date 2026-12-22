@@ -1,48 +1,27 @@
-name: Probe (Intel Mac programs)
+name: Probe (Safari on macOS 26)
 on:
   push:
     branches: [kernels-probe]
 
 jobs:
-  intel:
-    runs-on: macos-15
-    timeout-minutes: 40
+  safari:
+    runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: gpu
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/media
-          path: media
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/nox
-          ref: subgroups
-          path: nox
-      - id: nox
-        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        id: nox-cache
-        with:
-          path: nox/bin
-          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
-      - name: Build Nox
-        if: steps.nox-cache.outputs.cache-hit != 'true'
-        run: cd nox && sh bootstrap/build.sh --from seed
-      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
-      - name: Tests (Metal, x86-64 through Rosetta)
-        working-directory: gpu
+      - run: mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
+      - run: sudo safaridriver --enable
+      - name: as it is
+        run: cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js compute.wasm || true
+      - name: with the setting for virtual machines, everywhere it may be read
         run: |
-          arch -x86_64 /usr/bin/true && echo "Rosetta is here" || echo "no Rosetta"
-          failed=
-          for t in compute kernels kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
-            echo "== $t"
-            nox run --target x86_64-macos tests/$t.nox || failed="$failed $t"
-          done
-          for t in kernels kernel_textures shaders subgroups; do
-            echo "== $t -O fast"
-            nox run --target x86_64-macos -O fast tests/$t.nox || failed="$failed $t-fast"
-          done
-          nox build --target x86_64-macos examples/window.nox -o /tmp/window && file /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window"
-          echo "failed:$failed"; [ -z "$failed" ]
+          defaults write -g WebKitAllowWebGPUOnVMs -bool true
+          for d in com.apple.Safari com.apple.WebKit.GPU com.apple.WebKit.WebContent; do defaults write $d WebKitAllowWebGPUOnVMs -bool true || true; done
+          killall Safari cfprefsd || true
+          sysctl kern.hv_vmm_present; sw_vers
+          cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js *.wasm
+      - name: Firefox, and what it says
+        if: ${{ !cancelled() }}
+        run: |
+          export PATH="$GECKOWEBDRIVER:$PATH"
+          cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs firefox $GITHUB_WORKSPACE/probe/nox.js compute.wasm
