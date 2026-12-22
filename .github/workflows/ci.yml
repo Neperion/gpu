@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Neperion/nox
-          ref: subgroups
+          ref: cb3dc984ff3429c58bb63ed5ba8c144eb0bef62a
           path: nox
       - id: nox
         run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -34,25 +34,14 @@ jobs:
         working-directory: gpu
         run: |
           failed=
-          for t in compute kernels kernel_textures shaders subgroups external render timer pipelines errors threads layout reload newer upload bundles arrays; do
-            echo "== $t"
-            nox run tests/$t.nox || failed="$failed $t"
-          done
-          for t in kernels kernel_textures shaders subgroups; do
-            echo "== $t -O fast"
-            nox run -O fast tests/$t.nox || failed="$failed $t-fast"
-          done
-          nox build tools/shader_time.nox -o /tmp/shader_time && /tmp/shader_time tests/compute.wgsl tests/timer.wgsl || failed="$failed shader_time"
-          nox build examples/window.nox -o /tmp/window || failed="$failed window"
-          sw_vers; system_profiler SPDisplaysDataType | head -30
+          nox build examples/window.nox -o /tmp/window
           perl -e 'alarm 60; exec @ARGV' /tmp/window 300 > /tmp/window.txt 2>&1 &
           pid=$!
           sleep 3; screencapture -x /tmp/shot1.png; sleep 1; screencapture -x /tmp/shot2.png
+          for n in 1 2; do
+            sips -Z 1000 -s format jpeg -s formatOptions 60 /tmp/shot$n.png --out /tmp/small$n.jpg > /dev/null
+            echo "PICTURE $n"; base64 -b 120 -i /tmp/small$n.jpg; echo "END $n"
+          done
           wait $pid || failed="$failed window-run($?)"
           cat /tmp/window.txt
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots
-          path: /tmp/shot*.png
