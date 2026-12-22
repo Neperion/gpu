@@ -1,4 +1,4 @@
-name: Probe (Safari on macOS 26)
+name: Probe (Safari on macOS 26, again)
 on:
   push:
     branches: [kernels-probe]
@@ -11,17 +11,16 @@ jobs:
       - uses: actions/checkout@v4
       - run: mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
       - run: sudo safaridriver --enable
-      - name: as it is
-        run: cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js compute.wasm || true
-      - name: with the setting for virtual machines, everywhere it may be read
+      - name: which setting is enough
         run: |
-          defaults write -g WebKitAllowWebGPUOnVMs -bool true
-          for d in com.apple.Safari com.apple.WebKit.GPU com.apple.WebKit.WebContent; do defaults write $d WebKitAllowWebGPUOnVMs -bool true || true; done
-          killall Safari cfprefsd || true
-          sysctl kern.hv_vmm_present; sw_vers
-          cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js *.wasm
-      - name: Firefox, and what it says
+          try() { (cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js compute.wasm) || true; }
+          for d in com.apple.WebKit.GPU com.apple.WebKit.WebContent com.apple.Safari -g; do
+            echo "-- only $d"
+            defaults write $d WebKitAllowWebGPUOnVMs -bool true && try
+            [ $d = -g ] || defaults delete $d WebKitAllowWebGPUOnVMs
+          done
+      - name: page tests
+        run: cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js *.wasm
+      - name: video frames
         if: ${{ !cancelled() }}
-        run: |
-          export PATH="$GECKOWEBDRIVER:$PATH"
-          cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs firefox $GITHUB_WORKSPACE/probe/nox.js compute.wasm
+        run: node probe/frames.mjs safari
