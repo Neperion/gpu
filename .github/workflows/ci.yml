@@ -1,4 +1,4 @@
-name: Probe (Safari on macOS 26, third try)
+name: Probe (Safari on macOS 26, afternoon)
 on:
   push:
     branches: [kernels-probe]
