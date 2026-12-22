@@ -1,34 +1,37 @@
-name: Probe (Safari, this morning's programs beside the new ones, 2)
+name: Probe (Safari on three Macs)
 on:
   push:
     branches: [kernels-probe]
 
 jobs:
   safari:
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [1, 2, 3]
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: old and new
+      - name: as in gpu's checks
         run: |
-          mkdir /tmp/new /tmp/old && tar -xzf probe/pages.tgz -C /tmp/new && tar -xzf probe/pages-old.tgz -C /tmp/old
+          mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
           sudo safaridriver --enable
           defaults write -g WebKitAllowWebGPUOnVMs -bool true
-          short() { grep -v "^wrong\|^pixel\|^    at\|^error return\|^ *\^" | cut -c1-140; }
-          fresh() { killall Safari com.apple.WebKit.GPU 2>/dev/null || true; sleep 2; }
-          all() { echo "######## $(date +%T) $1"; node tests/page/browser.mjs safari probe/nox.js $2/*.wasm > /tmp/out.txt 2>&1 || true; grep "^== \|^exit code\|lost" /tmp/out.txt | tr '\n' ' ' ; echo; }
-          echo "######## $(date +%T) frames"; node probe/frames.mjs safari | cut -c1-200; fresh
-          all "old" /tmp/old; fresh
-          all "new" /tmp/new; fresh
-          all "old again" /tmp/old; fresh
-          all "new again" /tmp/new; fresh
-          short < /tmp/out.txt | head -80
-          for t in bundles compute kernels kernel_textures shaders external render upload pipelines; do
-            fresh; echo "######## $(date +%T) new $t alone"; node tests/page/browser.mjs safari probe/nox.js /tmp/new/$t.wasm 2>&1 | short | tail -8
-          done
-      - name: what the GPU process says
+          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
+      - name: about this Mac
         if: ${{ !cancelled() }}
         run: |
-          log show --last 6m --style compact --predicate '(process CONTAINS "WebKit.GPU" OR process CONTAINS "MTLCompiler" OR process == "kernel") AND (messageType == error OR messageType == fault OR eventMessage CONTAINS[c] "gpu")' 2>/dev/null | grep -v "TCC\|bootstrap look-up\|CoreAnalytics\|CarbonCore\|FSCache" | cut -c1-300 | cut -d' ' -f4- | sort | uniq -c | sort -rn | head -50
-          ls -la ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports
-          for f in $(ls ~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips 2>/dev/null | grep -i "webkit\|safari\|MTL" | head -3); do echo "== $f"; head -c 3500 "$f"; done
+          uptime; sysctl hw.model machdep.cpu.brand_string hw.memsize hw.ncpu; vm_stat | head -5
+          ps -Ao pid,pcpu,etime,comm -r | head -8
+      - name: where it broke, what the system says
+        if: ${{ failure() }}
+        run: |
+          log show --last 3m --style compact --predicate '(process CONTAINS "WebKit" OR process CONTAINS "MTLCompiler" OR process == "Safari" OR process == "kernel" OR process == "WindowServer")' 2>/dev/null > /tmp/log.txt
+          wc -l /tmp/log.txt
+          grep -i "gpu process\|crash\|terminat\|jetsam\|memorystatus\|MTLCommandBuffer\|command buffer\|IOGPU\|ParavirtualizedGraphics\|AppleParavirt\|hang\|timed out\|unresponsive\|exited\|Compilation FAILED\|WebGPU" /tmp/log.txt | grep -v "TCC\|sandbox.reporting" | cut -c1-330 | head -120
+      - name: once more, all started anew
+        if: ${{ failure() }}
+        run: |
+          killall Safari com.apple.WebKit.GPU || true; sleep 3
+          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm | grep "^== \|^exit code\|lost\|passed\|should"
