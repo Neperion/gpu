@@ -1,0 +1,28 @@
+// How long each WGSL file's compute pipeline takes to make:
+//   nox run probe/ctime.nox -O fast -- dx12|vulkan FILE...
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    args := std.process.args();
+    options.backend = .dx12 if (*str).from(args[1]*).eq("dx12"&) else .vulkan;
+    instance := gpu.Instance.new(options);
+    adapter := try instance.adapter(s, .{ });
+    device := try adapter.device(s, .{ .label = "test"& });
+    println(f"{adapter.backend().tag_name()}");
+    for arg: in args[2..args.len] {
+        path := (*str).from(arg*);
+        code := std.fs.read_file(s, std.heap.allocator, path).ok orelse return .map_failed;
+        module := device.shader(path, (*str).from(code));
+        timer := std.time.Timer.start(s);
+        pipeline := device.compute_pipeline(.{ .label = path, .module = module });
+        took := timer&.read(s) / 1_000_000;
+        pipeline.drop();
+        println(f"{took} ms  {path}");
+    }
+    println(f"errors: {device.errors()}");
+    return .ok;
+};
