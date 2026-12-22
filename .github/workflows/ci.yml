@@ -1,4 +1,4 @@
-name: Probe (Safari on three Macs)
+name: Probe (Safari on three Macs, once more)
 on:
   push:
     branches: [kernels-probe]
@@ -10,28 +10,36 @@ jobs:
       matrix:
         mac: [1, 2, 3]
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: as in gpu's checks
+      - name: about this Mac
         run: |
+          uptime; sysctl machdep.cpu.brand_string hw.memsize hw.ncpu; vm_stat | head -4; sw_vers
           mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
           sudo safaridriver --enable
           defaults write -g WebKitAllowWebGPUOnVMs -bool true
-          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
-      - name: about this Mac
-        if: ${{ !cancelled() }}
+      - name: as in gpu's checks
         run: |
-          uptime; sysctl hw.model machdep.cpu.brand_string hw.memsize hw.ncpu; vm_stat | head -5
-          ps -Ao pid,pcpu,etime,comm -r | head -8
+          date "+%Y-%m-%d %H:%M:%S" > /tmp/start
+          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
       - name: where it broke, what the system says
         if: ${{ failure() }}
         run: |
-          log show --last 3m --style compact --predicate '(process CONTAINS "WebKit" OR process CONTAINS "MTLCompiler" OR process == "Safari" OR process == "kernel" OR process == "WindowServer")' 2>/dev/null > /tmp/log.txt
-          wc -l /tmp/log.txt
-          grep -i "gpu process\|crash\|terminat\|jetsam\|memorystatus\|MTLCommandBuffer\|command buffer\|IOGPU\|ParavirtualizedGraphics\|AppleParavirt\|hang\|timed out\|unresponsive\|exited\|Compilation FAILED\|WebGPU" /tmp/log.txt | grep -v "TCC\|sandbox.reporting" | cut -c1-330 | head -120
-      - name: once more, all started anew
+          uptime
+          bash probe/look.sh "$(cat /tmp/start)"
+      - name: Metal without a browser
+        if: ${{ !cancelled() }}
+        run: xcrun swift probe/metal.swift; uptime
+      - name: once more when the Mac has calmed down
         if: ${{ failure() }}
         run: |
-          killall Safari com.apple.WebKit.GPU || true; sleep 3
-          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm | grep "^== \|^exit code\|lost\|passed\|should"
+          killall Safari com.apple.WebKit.GPU || true
+          for i in $(seq 40); do
+            l=$(sysctl -n vm.loadavg | awk '{print int($2)}'); [ "$l" -lt 4 ] && break; sleep 5
+          done
+          uptime
+          date "+%Y-%m-%d %H:%M:%S" > /tmp/start2
+          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm > /tmp/again.txt 2>&1 || true
+          grep "^== \|^exit code\|lost\|passed\|should\|FAILED" /tmp/again.txt
+          bash probe/look.sh "$(cat /tmp/start2)" | cut -c1-300 | head -60
