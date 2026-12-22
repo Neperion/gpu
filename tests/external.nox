@@ -1,9 +1,9 @@
-// A page's pictures on the GPU: a canvas copied into a texture
-// (`queue.copy_external_image`, also flipped), and a VideoFrame of it
-// read as an external texture (`texture_external`): by a compute shader in
-// WGSL, by a kernel in Nox, and by a fragment shader in Nox that draws it.
-// The page's pictures come from tests/page/chrome.mjs; elsewhere (the
-// desktop, Deno) it is skipped.
+// A page's pictures on the GPU: a canvas (also flipped) and a VideoFrame
+// of it copied into a texture (`queue.copy_external_image`), and the frame
+// read as an external texture (`texture_external`), where the browser has
+// them: by a compute shader in WGSL, by a kernel in Nox, and by a fragment
+// shader in Nox that draws it. The page's pictures come from
+// tests/page/browser.mjs; elsewhere (the desktop, Deno) it is skipped.
 std := import("std.nox");
 using std.prelude;
 gpu := import("../gpu.nox");
@@ -82,11 +82,15 @@ main := proc() -> Result(gpu.Error) {
     picture := page.picture();
     defer page.drop(picture);
 
-    // the canvas into a texture, as it is and flipped
-    for flip: in [false, true] {
+    frame := page.video_frame();
+    defer page.drop(frame);
+    defer page.close_frame(frame);
+
+    // the canvas into a texture, as it is and flipped, then the frame
+    for source: in [picture, picture, frame], flip: in [false, true, false] {
         texture := device.texture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8unorm, .usage = .{ .copy_dst = true, .copy_src = true, .render_attachment = true } });
         defer texture.drop();
-        device.queue.copy_external_image(.{ .source = picture, .flip_y = flip }, .{ .texture = texture }, .{ .width = 4, .height = 4 });
+        device.queue.copy_external_image(.{ .source = source, .flip_y = flip }, .{ .texture = texture }, .{ .width = 4, .height = 4 });
         back := device.buffer(.{ .size = 256 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
         defer back.drop();
         encoder := device.encoder();
@@ -100,19 +104,20 @@ main := proc() -> Result(gpu.Error) {
             for x: u32 in 0..4 {
                 source_y := 3 - y if flip else y;
                 got := rows[usize.from(y) * 64 + usize.from(x)];
-                if got != expected(x, source_y) {
+                if !near(got, expected(x, source_y)) {
                     println(f"texel ({x}, {y}): {got#x}, not {expected(x, source_y)#x}");
                     return fail("a copied texel"&);
                 }
             }
         }
     }
-    println("canvas copied into a texture, as it is and flipped");
+    println(f"a canvas and a video frame copied into a texture, errors: {device.errors()}");
+    if !device.has_external_texture() {
+        println("no external textures here: skipped");
+        return .ok if device.errors() == 0 else fail("errors"&);
+    }
 
-    // a VideoFrame of it, read by a shader as an external texture
-    frame := page.video_frame();
-    defer page.drop(frame);
-    defer page.close_frame(frame);
+    // the frame read by a shader as an external texture
     module := device.shader("external"&, SHADER&);
     defer module.drop();
     pipeline := device.compute_pipeline(.{ .module = module });

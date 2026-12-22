@@ -4,24 +4,138 @@ on:
     branches: [kernels-probe]
 
 jobs:
-  page:
+  test:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, browser: firefox }
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
     env:
+      # Mesa's lavapipe: Vulkan on the processor
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - uses: actions/checkout@v4
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
-      - if: matrix.browser == 'safari'
-        run: sudo safaridriver --enable && defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString
-      - if: matrix.browser == 'firefox'
-        run: which geckodriver firefox; geckodriver --version | head -1; echo "$GECKOWEBDRIVER" >> "$GITHUB_PATH"; ls /Applications | grep -i firefox || true
-      - run: mkdir /tmp/wt && tar -xzf probe/pages.tgz -C /tmp/wt
-      - run: |
-          cd /tmp/wt; timeout 600 node $GITHUB_WORKSPACE/tests/page/browser.mjs ${{ matrix.browser }} $GITHUB_WORKSPACE/probe/nox.js compute.wasm render.wasm kernels.wasm kernel_textures.wasm shaders.wasm subgroups.wasm timer.wasm surface.wasm pipelines.wasm errors.wasm layout.wasm newer.wasm upload.wasm bundles.wasm arrays.wasm external.wasm
+        with:
+          path: gpu
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/media
+          path: media
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          ref: subgroups
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev
+      - name: Packages for Windows and a page
+        if: runner.arch == 'X64'
+        run: |
+          sudo apt-get install -y gcc-mingw-w64-x86-64 clang lld
+          # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
+          v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
+          sudo apt-get install -y libclang-rt-$v-dev-wasm32
+      - name: Build for Windows and a page
+        if: runner.arch == 'X64'
+        working-directory: gpu
+        run: |
+          nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
+          nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
+          nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
+          nox build examples/window.nox --target wasm32-freestanding -o /tmp/window.wasm --js /tmp/window.js
+          mkdir /tmp/pages
+          cp ../nox/lib/js/nox.js /tmp/pages
+          for t in compute kernels kernel_textures shaders subgroups render timer surface pipelines errors layout newer upload bundles arrays external; do
+            nox build --target wasm32-freestanding tests/$t.nox -o /tmp/pages/$t.wasm --js /tmp/pages/$t.js
+          done
+      - uses: actions/upload-artifact@v4
+        if: runner.arch == 'X64'
+        with:
+          name: pages
+          path: /tmp/pages
+      - name: Tests in a page (Chrome and Firefox)
+        if: runner.arch == 'X64'
+        working-directory: gpu
+        run: |
+          export PATH="$CHROMEWEBDRIVER:$GECKOWEBDRIVER:$PATH"
+          node tests/page/browser.mjs chrome /tmp/pages/nox.js /tmp/pages/*.wasm
+          node tests/page/browser.mjs firefox /tmp/pages/nox.js /tmp/pages/*.wasm
+
+  # the same pages in Safari and Firefox on a Mac
+  macos-page:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pages
+          path: pages
+      - run: sudo safaridriver --enable
+      - name: Tests in a page (Safari and Firefox)
+        run: |
+          export PATH="$GECKOWEBDRIVER:$PATH"
+          failed=
+          for b in safari firefox; do
+            node tests/page/browser.mjs $b pages/nox.js pages/*.wasm || failed="$failed $b"
+          done
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          path: gpu
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          repository: Neperion/media
+          path: media
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          repository: Neperion/nox
+          ref: cb3dc984ff3429c58bb63ed5ba8c144eb0bef62a
+          path: nox
+      - id: nox
+        if: ${{ !cancelled() }}
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: ${{ !cancelled() }}
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: ${{ !cancelled() && steps.nox-cache.outputs.cache-hit != 'true' }}
+        run: cd nox && sh bootstrap/build.sh --from seed
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+        if: ${{ !cancelled() }}
+      - name: Tests (Metal)
+        if: ${{ !cancelled() }}
+        working-directory: gpu
+        run: |
+          failed=
+          nox build examples/window.nox -o /tmp/window
+          perl -e 'alarm 60; exec @ARGV' /tmp/window 300 > /tmp/window.txt 2>&1 &
+          pid=$!
+          sleep 3; screencapture -x /tmp/shot1.png; sleep 1; screencapture -x /tmp/shot2.png
+          for n in 1 2; do
+            sips -Z 1000 -s format jpeg -s formatOptions 60 /tmp/shot$n.png --out /tmp/small$n.jpg > /dev/null
+            echo "PICTURE $n"; base64 -b 120 -i /tmp/small$n.jpg; echo "END $n"
+          done
+          wait $pid || failed="$failed window-run($?)"
+          cat /tmp/window.txt
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi

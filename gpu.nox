@@ -1212,8 +1212,10 @@ Sampler := builtin.gpu.Sampler;
 // ------------------------------------------------------------ a page's video and pictures
 
 // Whether `external_texture` and `copy_external_image` are here: in a
-// page, yes; the desktop has neither (it has no video elements or
-// pictures of a page; `upload.texture_with` takes decoded texels).
+// page, yes (the first where the browser has it:
+// `Device.has_external_texture`); the desktop has neither (it has no
+// video elements or pictures of a page; `upload.texture_with` takes
+// decoded texels).
 has_external := web;
 
 // The colours an external picture's texels are given in.
@@ -1233,9 +1235,17 @@ ExternalTextureDescriptor := struct {
 // `BindGroupEntry.external` (a layout entry `.external_texture`). Made
 // again for each frame: from a video element it holds only until the
 // page's current task ends (the program waits, a frame is drawn), from
-// a VideoFrame until that frame is closed. A page's only.
+// a VideoFrame until that frame is closed. A page's only, and not in
+// every browser (`has_external_texture`).
 // (A kernel or shader takes one as a `*ExternalTexture`.)
 ExternalTexture := builtin.gpu.ExternalTexture;
+
+// Whether `external_texture` works here: in a page, where the browser has
+// it (Firefox 162 doesn't). Without it, `queue.copy_external_image` puts
+// a frame into a texture.
+Device.has_external_texture := proc(self: Self) -> bool {
+    return impl.device_has_external_texture(self.raw);
+};
 
 Device.external_texture := proc(self: Self, desc: ExternalTextureDescriptor) -> ExternalTexture {
     return .{ .raw = impl.device_external_texture(self.raw, desc&) };
