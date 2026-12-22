@@ -72,7 +72,7 @@ with V: type, F: type, X: type, Y: type {
 // Whether a parameter of a shader is what it gets for each vertex or pixel:
 // not a binding, nor its ids.
 is_value := proc(P: type) -> compl bool {
-    return !kernels.is_binding(P) and P != builtin.gpu.VertexIds and P != builtin.gpu.PixelIds;
+    return !kernels.is_binding(P) and P != builtin.gpu.VertexIds and P != builtin.gpu.PixelIds and P != builtin.gpu.SubgroupIds;
 };
 
 // How many vertex buffers a vertex shader of type `V` reads: one for each

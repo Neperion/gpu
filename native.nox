@@ -117,6 +117,7 @@ export {
     device_sampler,
     sampler_drop,
     ExternalTexture,
+    device_has_external_texture,
     device_external_texture,
     external_texture_drop,
     queue_copy_external_image,
@@ -185,7 +186,7 @@ Buffer := w.WGPUBuffer;
 Texture := w.WGPUTexture;
 TextureView := w.WGPUTextureView;
 Sampler := usize;                        // a WGPUSampler (`builtin.gpu.Sampler`)
-ExternalTexture := w.WGPUExternalTexture;
+ExternalTexture := usize;                // (never one here)
 ShaderModule := w.WGPUShaderModule;
 BindGroupLayout := w.WGPUBindGroupLayout;
 PipelineLayout := w.WGPUPipelineLayout;
@@ -1968,6 +1969,8 @@ queue_write_buffer := proc(q: Queue, b: Buffer, offset: u64, bytes: *[]u8) {
 
 // ---- a page's video and pictures: the desktop has none
 
+device_has_external_texture := proc(d: Device) -> bool { return false };
+
 device_external_texture := proc(d: Device, desc: *gpu.ExternalTextureDescriptor) -> ExternalTexture {
     std.panic("gpu: external textures are a page's (the desktop has no video elements)");
 };
@@ -2375,7 +2378,7 @@ FEATURE := [
     w.WGPUFeatureName_Float32Blendable,
     w.WGPUFeatureName_ClipDistances,
     w.WGPUFeatureName_DualSourceBlending,
-    w.WGPUFeatureName_Subgroups,
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_Subgroup),    // (v29 has WebGPU's own name only in its header)
     w.WGPUFeatureName_PrimitiveIndex,
     w.WGPUFeatureName_CoreFeaturesAndLimits,
     w.WGPUFeatureName_TextureFormatsTier1,

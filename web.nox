@@ -115,6 +115,7 @@ export {
     device_sampler,
     sampler_drop,
     ExternalTexture,
+    device_has_external_texture,
     device_external_texture,
     external_texture_drop,
     queue_copy_external_image,
@@ -185,7 +186,7 @@ Buffer := Object;
 Texture := Object;
 TextureView := Object;
 Sampler := usize;                        // the id of its Object (`builtin.gpu.Sampler`)
-ExternalTexture := Object;
+ExternalTexture := usize;                // the same (`builtin.gpu.ExternalTexture`)
 ShaderModule := Object;
 BindGroupLayout := Object;
 PipelineLayout := Object;
@@ -522,6 +523,7 @@ extern "gpu" begin_occlusion_query: proc(pass: Object, index: u32);
 extern "gpu" end_occlusion_query: proc(pass: Object);
 extern "gpu" submit: proc(queue: Object, commands: *[]Object);
 extern "gpu" write_buffer: proc(queue: Object, buffer: Object, offset: f64, data: js.Bytes);
+extern "gpu" has_external_texture: proc(device: Object) -> bool;
 extern "gpu" import_external_texture: proc(device: Object, desc: GPUExternalTextureDescriptor) -> Object;
 extern "gpu" copy_external_image: proc(queue: Object, source: GPUCopyExternalImageSourceInfo, dest: GPUCopyExternalImageDestInfo, size: GPUExtent3D);
 extern "gpu" write_texture: proc(queue: Object, dest: GPUTexelCopyTextureInfo, data: js.Bytes, layout: GPUTexelCopyBufferLayout, size: GPUExtent3D);
@@ -1107,7 +1109,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
             }
             .sampler => s: do { resource = .{ .sampler = .{ .id = u32.from(s.raw) } } }
             .view => v: do { resource = .{ .view = v.raw } }
-            .external => t: do { resource = .{ .external = t.raw } }
+            .external => t: do { resource = .{ .external = .{ .id = u32.from(t.raw) } } }
             else { std.panic("gpu: binding arrays are the desktop's (a page has none)") }
         }
         out* = .{ .binding = e*.binding, .resource = resource };
@@ -1609,12 +1611,16 @@ queue_write_buffer := proc(q: Queue, b: Buffer, offset: u64, bytes: *[]u8) {
 
 COLOR_SPACE: [2]*str = ["srgb"&, "display-p3"&];
 
+device_has_external_texture := proc(d: Device) -> bool {
+    return has_external_texture(d);
+};
+
 device_external_texture := proc(d: Device, desc: *gpu.ExternalTextureDescriptor) -> ExternalTexture {
-    return import_external_texture(d, .{ .label = desc*.label, .source = desc*.source, .colorSpace = COLOR_SPACE[gpu.PredefinedColorSpace.tag_of(desc*.color_space)] });
+    return usize.from(import_external_texture(d, .{ .label = desc*.label, .source = desc*.source, .colorSpace = COLOR_SPACE[gpu.PredefinedColorSpace.tag_of(desc*.color_space)] }).id);
 };
 
 external_texture_drop := proc(t: ExternalTexture) {
-    t.drop();
+    Object{ .id = u32.from(t) }.drop();
 };
 
 queue_copy_external_image := proc(q: Queue, source: *gpu.ExternalImage, dest: *gpu.ExternalImageDest, size: gpu.Extent3D) {
