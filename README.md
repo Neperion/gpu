@@ -87,6 +87,47 @@ device.queue.submit([encoder.finish()]&);
   recursion) is a compile error. The language reference's "GPU kernels"
   has the whole list.
 
+A kernel also takes textures and samplers, behind a pointer. `load` gives
+null outside the texture (all of it: `tests/kernel_textures.nox`):
+
+```nox
+// each pixel, the average of itself and the 4 to its right
+smear := proc.kernel(8, 8)(
+    photo: *gpu.Texture2d(f32),
+    out: *mut gpu.StorageTexture2d(.rgba8unorm),
+    id: gpu.Ids,
+) {
+    at: Vec(2, u32) = [id.global.x, id.global.y];
+    if !(at < photo.size()).all() {
+        return;
+    }
+    sum := Vec(4, f32).splat(0);
+    count: f32 = 0;
+    for dx: u32 in 0..5 {
+        sum += photo.load(at + [dx, 0])? orelse break;    // past the edge
+        count += 1;
+    }
+    out.store(at, sum / Vec(4, f32).splat(count));
+};
+```
+
+```nox
+smearer := device.kernel(smear);
+group := smearer.bind((photo.view(), smeared.view()));     // a view for a texture
+...
+pass.run(smearer, group, (width + 7) / 8, (height + 7) / 8);
+```
+
+- `bind` takes a tuple with an item for each parameter: a `TextureView`, a
+  `Sampler`, a `Buffer` or a `BufferRange`; or `[a, b]&` when they are all
+  buffers.
+- `photo.sample(smooth, at, 0)` blends as the sampler `smooth:
+  *gpu.Sampler` says. All of WGSL's texture types are there (arrays, cubes,
+  3D, depth, multisampled) but external ones.
+- What the kernel does with each texture and sampler decides its binding's
+  layout. An `f32` texture it only loads can be of any float format; one it
+  samples has to be filterable (`r32float` needs a feature for that).
+
 In debug and safe builds a kernel keeps Nox's checks. An invocation whose
 index is out of bounds, or whose integers overflow, writes nothing more,
 and the program can ask:
@@ -255,6 +296,13 @@ Windows, and keep Direct3D 12 as a fallback for machines without a working
 Vulkan driver.
 What a cache would take, and what it gave when built and measured, is in
 [docs/pipeline-cache/](docs/pipeline-cache/README.md).
+
+WGSL's `textureNumLayers` is wrong on Direct3D 12: wgpu 29 answers with the
+number of mip levels, and a storage texture's shader doesn't compile
+(fixed in wgpu 30). In WGSL of your own, pass the number in a uniform;
+kernels written in Nox are told by the library. A texture that one group
+binds both as a read-only storage texture and as an ordinary one loses the
+Direct3D 12 device (wgpu 31 still does it): bind it one way.
 
 ### Windows
 
@@ -614,6 +662,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
+| `tests/kernel_textures.nox` | each kind of texture read, sampled and written by kernels in Nox (mipmaps, arrays, cubes, 3D, depth, multisampled, storage formats), reads outside them, and the checks reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
@@ -654,7 +703,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
-- `tools/kernel_time.nox`: three kernels in Nox timed beside the same in WGSL by hand.
+- `tools/kernel_time.nox`: four kernels in Nox timed beside the same in WGSL by hand.
 
 ## Not yet
 
@@ -666,7 +715,8 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - Ray queries: wgpu-native v29 has the feature, but no calls to build the
   acceleration structures they search.
 - 64-bit atomic min and max (not in wgpu-native v29).
-- Vertex and fragment shaders in Nox, and textures in kernels.
+- Vertex and fragment shaders in Nox, and external textures (a video's
+  frames) in kernels.
 - wgpu-native starts workgroup memory (`var<workgroup>` in WGSL) with
   whatever was there, where WebGPU says zeros and a page gives zeros.
   Clear it yourself in a WGSL shader; a kernel in Nox does.

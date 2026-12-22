@@ -25,6 +25,8 @@ export {
     Buffer,
     Texture,
     TextureView,
+    view_layers,
+    miscounts_layers,
     Sampler,
     ShaderModule,
     BindGroupLayout,
@@ -182,7 +184,7 @@ Queue := Object;
 Buffer := Object;
 Texture := Object;
 TextureView := Object;
-Sampler := Object;
+Sampler := usize;                        // the id of its Object (`builtin.gpu.Sampler`)
 ExternalTexture := Object;
 ShaderModule := Object;
 BindGroupLayout := Object;
@@ -875,6 +877,16 @@ texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureVie
     return create_view(t, v);
 };
 
+// (a page's WebGPU counts the layers of a texture right, so kernels don't
+// ask for these)
+view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
+    return 0;
+};
+
+miscounts_layers := proc(d: Device) -> bool {
+    return false;
+};
+
 view_drop := proc(v: TextureView) {
     v.drop();
 };
@@ -895,11 +907,11 @@ device_sampler := proc(d: Device, desc: *gpu.SamplerDescriptor) -> Sampler {
     if desc*.compare? => c: {
         s.compare = COMPARE_FUNCTION[gpu.CompareFunction.tag_of(c)];
     }
-    return create_sampler(d, s);
+    return usize.from(create_sampler(d, s).id);
 };
 
 sampler_drop := proc(s: Sampler) {
-    s.drop();
+    Object{ .id = u32.from(s) }.drop();
 };
 
 // ------------------------------------------------------------ shaders, layouts, groups
@@ -1093,7 +1105,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
                 }
                 resource = .{ .buffer = b };
             }
-            .sampler => s: do { resource = .{ .sampler = s.raw } }
+            .sampler => s: do { resource = .{ .sampler = .{ .id = u32.from(s.raw) } } }
             .view => v: do { resource = .{ .view = v.raw } }
             .external => t: do { resource = .{ .external = t.raw } }
             else { std.panic("gpu: binding arrays are the desktop's (a page has none)") }

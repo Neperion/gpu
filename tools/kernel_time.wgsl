@@ -63,3 +63,22 @@ fn scan(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     }
     sums[id.x] = tile[k];
 }
+
+@group(0) @binding(0) var colors: texture_2d<f32>;
+@group(0) @binding(1) var softer: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn soften(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = vec2<i32>(textureDimensions(colors));
+    let at = vec2<i32>(id.xy);
+    if (any(at >= size)) {
+        return;
+    }
+    var sum = vec4<f32>(0.0);
+    for (var dy = -3; dy <= 3; dy++) {
+        for (var dx = -3; dx <= 3; dx++) {
+            sum += textureLoad(colors, clamp(at + vec2<i32>(dx, dy), vec2<i32>(0), size - 1), 0);
+        }
+    }
+    textureStore(softer, at, sum / 49.0);
+}

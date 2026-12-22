@@ -1,0 +1,546 @@
+// Textures in kernels: each kind of texture read, sampled and written, in
+// kernels and in the procedures they call; reads outside one give null;
+// and what a failed check reports. `-- BACKEND` (vulkan, dx12, ...) picks
+// one.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+math := std.math;
+
+// ------------------------------------------------------------ read and write
+
+WIDTH := 20;
+HEIGHT := 13;
+
+// What `out` gets at `x`, `y`: the average of the pixels from there to the
+// right, 5 at most, by `gain`.
+smeared := proc(photo: *gpu.Texture2d(f32), at: Vec(2, u32), gain: f32) -> Vec(4, f32) {
+    sum := Vec(4, f32).splat(0);
+    count: f32 = 0;
+    for dx: u32 in 0..5 {
+        sum += photo.load(at + [dx, 0])? orelse break;    // past the edge
+        count += 1;
+    }
+    return sum * Vec(4, f32).splat(gain / count);
+};
+
+put := proc(out: *mut gpu.StorageTexture2d(.rgba8unorm), at: Vec(2, u32), color: Vec(4, f32)) {
+    if (at < out.size()).all() {
+        out.store(at, color);
+    }
+};
+
+smear := proc.kernel(8, 8)(photo: *gpu.Texture2d(f32), out: *mut gpu.StorageTexture2d(.rgba8unorm), gain: *f32, id: gpu.Ids) {
+    at: Vec(2, u32) = [id.global.x, id.global.y];
+    if (at < photo.size()).all() {
+        put(out, at, smeared(photo, at, gain*));
+    }
+};
+
+// ------------------------------------------------------------ each kind
+
+// Results by number, so that the test can say which is wrong.
+set := proc(out: *mut []f32, at: usize, v: Vec(4, f32)) {
+    for k: usize in 0..4 {
+        out[at * 4 + k]* = v[k];
+    }
+};
+
+floats := proc(v: Vec(4, u32)) -> Vec(4, f32) {
+    return [f32.from(v.x), f32.from(v.y), f32.from(v.z), f32.from(v.w)];
+};
+
+reads := proc.kernel(1)(
+    line: *gpu.Texture1d(u32),
+    photo: *gpu.Texture2d(f32),
+    ids: *gpu.Texture2dArray(u32),
+    grid: *gpu.Texture3d(i32),
+    many: *gpu.TextureMultisampled2d(f32),
+    out: *mut []f32,
+) {
+    outside: Vec(4, u32) = [7, 7, 7, 7];
+    set(out, 0, floats(line.load(5)? orelse outside));
+    set(out, 1, floats(line.load(8)? orelse outside));
+    set(out, 2, photo.load([3, 2])?);
+    set(out, 3, photo.load([4, 5], 1)?);
+    set(out, 4, photo.load([10, 5], 1)? orelse [7, 7, 7, 7]);         // (level 1 is 10 x 6)
+    set(out, 5, photo.load([0, 0], 2)? orelse [7, 7, 7, 7]);
+    set(out, 6, floats(ids.load([1, 2], 2)?));
+    set(out, 7, floats(ids.load([1, 2], 3)? orelse outside));
+    set(out, 8, floats(ids.load([1, 4], 0)? orelse outside));
+    n := grid.load([3, 1, 1])?;
+    set(out, 9, [f32.from(n.x), f32.from(n.y), f32.from(n.z), f32.from(n.w)]);
+    set(out, 10, [1, 0, 0, 0] if grid.load([0, 0, 2])? => _ else [7, 7, 7, 7]);
+    set(out, 11, many.load([1, 1], 3)?);
+    set(out, 12, many.load([1, 1], 4)? orelse [7, 7, 7, 7]);
+    small := photo.size(1);
+    set(out, 13, [f32.from(small.x), f32.from(small.y), f32.from(photo.levels()), f32.from(line.size())]);
+    deep := grid.size();
+    set(out, 14, [f32.from(deep.x), f32.from(deep.y), f32.from(deep.z), f32.from(many.samples())]);
+    set(out, 15, [f32.from(ids.layers()), f32.from(ids.size().y), f32.from(ids.levels()), f32.from(many.size().x)]);
+};
+
+samples := proc.kernel(1)(
+    photo: *gpu.Texture2d(f32),
+    linear: *gpu.Sampler,
+    nearest: *gpu.Sampler,
+    sky: *gpu.TextureCube(f32),
+    skies: *gpu.TextureCubeArray(f32),
+    layers: *gpu.Texture2dArray(f32),
+    ids: *gpu.Texture2dArray(u32),
+    corner: *Vec(2, f32),
+    out: *mut []f32,
+) {
+    at := corner*;                       // where pixels 1 and 2 meet, both ways
+    set(out, 0, photo.sample(linear, at, 0));
+    set(out, 1, photo.sample(linear, [0.45, 0.75], 1));               // (the middle of a pixel of level 1)
+    set(out, 2, photo.sample_grad(linear, [0.45, 0.75], [2.0 / 20.0, 0], [0, 2.0 / 13.0]));
+    set(out, 3, photo.gather(linear, at, 0));
+    set(out, 4, photo.gather(linear, at, 1));
+    set(out, 5, floats(ids.gather(nearest, [0.5, 0.5], 1, 0)));
+    set(out, 6, [sky.sample(linear, [1, 0, 0], 0).x, sky.sample(linear, [-1, 0, 0], 0).x, sky.sample(linear, [0, 1, 0], 0).x, sky.sample(linear, [0, -1, 0], 0).x]);
+    set(out, 7, [sky.sample(linear, [0, 0, 1], 0).x, sky.sample(linear, [0, 0, -1], 0).x, skies.sample(linear, [0, 0, 1], 1, 0).x, f32.from(skies.layers())]);
+    set(out, 8, layers.sample(linear, [0.5, 0.5], 3, 0));
+};
+
+lit := proc(shadow: *gpu.DepthTexture2d, compare: *gpu.Sampler, depth: f32) -> f32 {
+    return shadow.compare(compare, [0.5, 0.5], depth);
+};
+
+depths := proc.kernel(1)(
+    shadow: *gpu.DepthTexture2d,
+    cascades: *gpu.DepthTexture2dArray,
+    around: *gpu.DepthTextureCube,
+    lamps: *gpu.DepthTextureCubeArray,
+    many: *gpu.DepthTextureMultisampled2d,
+    plain: *gpu.Sampler,
+    compare: *gpu.Sampler,
+    out: *mut []f32,
+) {
+    set(out, 0, [shadow.load([1, 1])?, shadow.load([4, 1])? orelse 7, cascades.load([1, 1], 2)?, cascades.load([1, 1], 12)? orelse 7]);
+    set(out, 1, [shadow.sample(plain, [0.5, 0.5], 0), cascades.sample(plain, [0.5, 0.5], 3, 0), around.sample(plain, [0, 0, -1], 0), lamps.sample(plain, [1, 0, 0], 1, 0)]);
+    set(out, 2, [lit(shadow, compare, 0.05), lit(shadow, compare, 0.07), cascades.compare(compare, [0.5, 0.5], 1, 0.1), around.compare(compare, [0, 1, 0], 0.2)]);
+    set(out, 3, shadow.gather(plain, [0.5, 0.5]));
+    set(out, 4, cascades.gather_compare(compare, [0.5, 0.5], 4, 0.3));
+    set(out, 5, [many.load([1, 1], 1)?, many.load([1, 1], 4)? orelse 7, f32.from(many.samples()), f32.from(lamps.layers())]);
+};
+
+// ------------------------------------------------------------ storage textures
+
+count := proc(marks: *mut gpu.StorageTexture2d(.r32uint), at: Vec(2, u32)) {
+    if marks.load(at)? => n: {
+        marks.store(at, n + [at.x + 1, 0, 0, 0]);
+    }
+};
+
+writes := proc.kernel(4, 4)(
+    marks: *mut gpu.StorageTexture2d(.r32uint),
+    tall: *mut gpu.StorageTexture2dArray(.rgba8uint),
+    deep: *mut gpu.StorageTexture3d(.rgba16sint),
+    row: *mut gpu.StorageTexture1d(.r32float),
+    id: gpu.Ids,
+) {
+    x := id.global.x;
+    y := id.global.y;
+    count(marks, [x, y]);
+    gpu.texture_barrier();
+    count(marks, [x, y]);
+    tall.store([x, y], 1, [x, y, x * y, 200]);
+    deep.store([x, y, 1], [i32.from(x) - 3, -i32.from(y), 300, -300]);
+    if y == 0 {
+        row.store(x, [f32.from(x) / 2, 0, 0, 0]);
+    }
+};
+
+read_back := proc.kernel(1)(
+    marks: *gpu.Texture2d(u32),
+    tall: *gpu.StorageTexture2dArray(.rgba8uint),
+    deep: *gpu.StorageTexture3d(.rgba16sint),
+    row: *gpu.StorageTexture1d(.r32float),
+    line: *gpu.Texture1d(f32),           // the same format (it can't be blended, but it can be loaded)
+    out: *mut []f32,
+) {
+    set(out, 0, floats(marks.load([2, 3])?));
+    set(out, 1, floats(tall.load([3, 2], 1)?));
+    set(out, 2, floats(tall.load([3, 2], 2)? orelse [7, 7, 7, 7]));
+    n := deep.load([1, 2, 1])?;
+    set(out, 3, [f32.from(n.x), f32.from(n.y), f32.from(n.z), f32.from(n.w)]);
+    set(out, 4, row.load(3)?);
+    set(out, 5, row.load(8)? orelse [7, 7, 7, 7]);
+    set(out, 6, line.load(5)?);
+    set(out, 7, [f32.from(tall.layers()), f32.from(tall.size().x), f32.from(deep.size().z), f32.from(row.size())]);
+};
+
+// ------------------------------------------------------------ checks
+
+FAULTS: [3]*str = ["store outside the texture"&, "store outside the texture"&, "attempt to unwrap null"&];
+
+faulty := proc.kernel(16)(marks: *mut gpu.StorageTexture2d(.r32uint), tall: *mut gpu.StorageTexture2dArray(.rgba8uint), how: *u32, done: *mut []u32, id: gpu.Ids) {
+    i := id.global.x;
+    if i == 5 {
+        if how* == 1 {
+            marks.store([8, 0], [1, 0, 0, 0]);
+        } else if how* == 2 {
+            tall.store([0, 0], 2, [1, 0, 0, 0]);
+        } else if how* == 3 {
+            _ = marks.load([0, 8])?;
+        }
+    }
+    if i < 8 {
+        marks.store([i, 0], [how* * 10 + i, 0, 0, 0]);
+    }
+    done[i]* = 1;
+};
+
+// ------------------------------------------------------------ the test
+
+Test := struct { device: gpu.Device, s: std.Stream, failed: u32 = 0 };
+
+Test.wrong := proc(this: *mut Self, what: Format) {
+    this*.failed += 1;
+    if this*.failed <= 20 {
+        println(f"wrong: {what}");
+    }
+};
+
+Test.no_fault := proc(this: *mut Self, name: *str) -> Result(gpu.Error) {
+    if (try this*.device.kernel_fault(this*.s))? => f: {
+        this.wrong(f"{name}: {f}");
+    }
+    return .ok;
+};
+
+with X: type {
+    Test.run := proc(this: *mut Self, k: compl, items: X, x: u32 = 1, y: u32 = 1) {
+        kernel := this*.device.kernel(k);
+        defer kernel.drop();
+        group := kernel.bind(items);
+        defer group.drop();
+        encoder := this*.device.encoder();
+        pass := encoder.compute_pass();
+        pass.run(kernel, group, x, y);
+        pass.end();
+        this*.device.queue.submit([encoder.finish()]&);
+    };
+}
+
+with T: type {
+    Test.read := proc(this: *mut Self, from: gpu.Buffer, out: *mut []T) -> Result(gpu.Error) {
+        size := u64.from(out.len * T.size);
+        back := this*.device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer back.drop();
+        encoder := this*.device.encoder();
+        encoder.copy_buffer_to_buffer(from, 0, back, 0, size);
+        this*.device.queue.submit([encoder.finish()]&);
+        try back.map(this*.s, .read);
+        back.read(0, std.mem.mut_bytes_of(out));
+        back.unmap();
+        return .ok;
+    };
+}
+
+// What `reads`, `samples`, ... wrote to `out`, and what they should have
+// (within a step of 8 bits, which is what some filters round to).
+Test.compare := proc(this: *mut Self, name: *str, out: gpu.Buffer, want: *[][4]f32) -> Result(gpu.Error) {
+    got: [64]f32 = undefined;
+    try this.read(out, got mut&[..]);
+    try this.no_fault(name);
+    for v: in want, k: usize in 0.. {
+        for x: in v*, j: usize in 0.. {
+            if !(math.fabs(got[k * 4 + j] - x) < 0.0045) {
+                this.wrong(f"{name} {k}.{j}: {got[k * 4 + j]}, not {x}");
+            }
+        }
+    }
+    return .ok;
+};
+
+// Sets each layer of a depth texture, `(layer + 1) / 16`.
+fill_depths := proc(device: gpu.Device, texture: gpu.Texture, layers: u32) {
+    encoder := device.encoder();
+    for layer: u32 in 0..layers {
+        view := texture.view(.{ .dimension = .d2, .base_layer = layer, .layer_count = 1 });
+        defer view.drop();
+        pass := encoder.render_pass(.{
+            .colors = std.mem.empty(gpu.ColorAttachment),
+            .depth_stencil = .{ .view = view, .depth_clear = f32.from(layer + 1) / 16 },
+        });
+        pass.end();
+    }
+    device.queue.submit([encoder.finish()]&);
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    for a: in std.process.args() {
+        for v: in gpu.Backend.variants {
+            if (*str).from(a*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
+    device := try adapter.device(s, .{ .label = "test"& });
+    defer device.drop();
+    t := Test{ .device = device, .s = s };
+    bound: gpu.TextureUsage = .{ .texture_binding = true, .copy_dst = true };
+    stored: gpu.TextureUsage = .{ .texture_binding = true, .storage_binding = true, .copy_src = true };
+    out := device.buffer(.{ .label = "out"&, .size = 256, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+    defer out.drop();
+
+    // a picture with two mipmap levels
+    pixels: [WIDTH * HEIGHT][4]u8 = undefined;
+    for p: in pixels mut&, k: usize in 0.. {
+        x := k % WIDTH;
+        y := k / WIDTH;
+        p* = [u8.from(x * 10), u8.from(y * 15), u8.from((x + y) * 5), 255];
+    }
+    photo := device.texture_with(.{ .label = "photo"&, .size = .{ .width = WIDTH, .height = HEIGHT }, .format = .rgba8unorm, .usage = bound, .mip_levels = 2 }, std.mem.bytes_of(pixels&[..]));
+    defer photo.drop();
+    smaller: [10 * 6][4]u8 = undefined;
+    for p: in smaller mut&, k: usize in 0.. {
+        p* = [200, u8.from(k % 10 * 20), u8.from(k / 10 * 30), 128];
+    }
+    device.queue.write_texture(.{ .texture = photo, .mip = 1 }, std.mem.bytes_of(smaller&[..]), .{ .bytes_per_row = 40, .rows_per_image = 6 }, .{ .width = 10, .height = 6 });
+    photo_view := photo.view();
+    defer photo_view.drop();
+
+    // read and write
+    smear_out := device.texture(.{ .size = .{ .width = WIDTH, .height = HEIGHT }, .format = .rgba8unorm, .usage = stored });
+    defer smear_out.drop();
+    smear_view := smear_out.view();
+    defer smear_view.drop();
+    half: [1]f32 = [0.5];
+    gain := device.buffer_with("gain"&, .{ .storage = true }, std.mem.bytes_of(half&[..]));
+    defer gain.drop();
+    t mut&.run(smear, (photo_view, smear_view, gain), 3, 2);
+    rows := device.buffer(.{ .label = "rows"&, .size = 256 * HEIGHT, .usage = .{ .copy_dst = true, .copy_src = true } });
+    defer rows.drop();
+    {
+        encoder := device.encoder();
+        encoder.copy_texture_to_buffer(.{ .texture = smear_out }, .{ .buffer = rows, .bytes_per_row = 256, .rows_per_image = HEIGHT }, .{ .width = WIDTH, .height = HEIGHT });
+        device.queue.submit([encoder.finish()]&);
+    }
+    copied: [256 * HEIGHT]u8 = undefined;
+    try t mut&.read(rows, copied mut&[..]);
+    try t mut&.no_fault("smear"&);
+    for y: usize in 0..HEIGHT, x: usize in 0..WIDTH {
+        for c: usize in 0..4 {
+            sum: f32 = 0;
+            many := math.min(5, WIDTH - x);
+            for dx: usize in 0..many {
+                sum += f32.from(pixels[y * WIDTH + x + dx][c]);
+            }
+            want := sum / f32.from(many) / 2;
+            got := f32.from(copied[y * 256 + x * 4 + c]);
+            if math.fabs(got - want) > 1.01 {
+                t mut&.wrong(f"smear {x},{y}.{c}: {got}, not {want}");
+            }
+        }
+    }
+
+    // each kind
+    squares: [8]u32 = undefined;
+    for v: in squares mut&, k: u32 in 0.. {
+        v* = k * k;
+    }
+    line := device.texture_with(.{ .size = .{ .width = 8, .height = 1 }, .format = .r32uint, .usage = bound, .dimension = .d1 }, std.mem.bytes_of(squares&[..]));
+    defer line.drop();
+    numbers: [4 * 4 * 3]u32 = undefined;
+    for v: in numbers mut&, k: u32 in 0.. {
+        v* = k % 4 + k / 4 % 4 * 10 + k / 16 * 100;
+    }
+    ids := device.texture_with(.{ .size = .{ .width = 4, .height = 4, .depth = 3 }, .format = .r32uint, .usage = bound }, std.mem.bytes_of(numbers&[..]));
+    defer ids.drop();
+    cells: [4 * 3 * 2]i32 = undefined;
+    for v: in cells mut&, k: i32 in 0.. {
+        v* = -(k % 4 + k / 4 % 3 * 10 + k / 12 * 100);
+    }
+    grid := device.texture_with(.{ .size = .{ .width = 4, .height = 3, .depth = 2 }, .format = .r32sint, .usage = bound, .dimension = .d3 }, std.mem.bytes_of(cells&[..]));
+    defer grid.drop();
+    drawn: gpu.TextureUsage = .{ .texture_binding = true, .render_attachment = true };
+    many := device.texture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8unorm, .usage = drawn, .samples = 4 });
+    defer many.drop();
+    deep_many := device.texture(.{ .size = .{ .width = 4, .height = 4 }, .format = .depth32float, .usage = drawn, .samples = 4 });
+    defer deep_many.drop();
+    many_view := many.view();
+    defer many_view.drop();
+    deep_view := deep_many.view();
+    defer deep_view.drop();
+    {
+        encoder := device.encoder();
+        pass := encoder.render_pass(.{
+            .colors = [gpu.ColorAttachment{ .view = many_view, .clear = .{ .r = 0.2, .g = 0.4, .b = 0.6, .a = 1 } }]&,
+            .depth_stencil = .{ .view = deep_view, .depth_clear = 0.75 },
+        });
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+    }
+    line_view := line.view();
+    defer line_view.drop();
+    ids_view := ids.view();
+    defer ids_view.drop();
+    grid_view := grid.view();
+    defer grid_view.drop();
+    t mut&.run(reads, (line_view, photo_view, ids_view, grid_view, many_view, out));
+    byte := proc(r: f32, g: f32, b: f32, a: f32) -> [4]f32 {
+        return [r / 255, g / 255, b / 255, a / 255];
+    };
+    none: [4]f32 = [7, 7, 7, 7];
+    try t mut&.compare("reads"&, out, [
+        [25, 0, 0, 1],
+        none,
+        byte(30, 30, 25, 255),
+        byte(200, 80, 150, 128),
+        none,
+        none,
+        [221, 0, 0, 1],
+        none,
+        none,
+        [-113, 0, 0, 1],
+        none,
+        [0.2, 0.4, 0.6, 1],
+        none,
+        [10, 6, 2, 8],
+        [4, 3, 2, 4],
+        [3, 4, 1, 4],
+    ]&);
+
+    // sampled
+    faces: [12 * 4][4]u8 = undefined;
+    for p: in faces mut&, k: usize in 0.. {
+        p* = [u8.from(k / 4 * 20), 0, 0, 255];
+    }
+    sky := device.texture_with(.{ .size = .{ .width = 2, .height = 2, .depth = 12 }, .format = .rgba8unorm, .usage = bound }, std.mem.bytes_of(faces&[..]));
+    defer sky.drop();
+    sky_view := sky.view(.{ .dimension = .cube, .layer_count = 6 });
+    defer sky_view.drop();
+    skies_view := sky.view(.{ .dimension = .cube_array });
+    defer skies_view.drop();
+    layers_view := sky.view(.{ .dimension = .d2_array });
+    defer layers_view.drop();
+    linear := device.sampler(.{ .mag = .linear, .min = .linear });
+    defer linear.drop();
+    nearest := device.sampler();
+    defer nearest.drop();
+    meeting: [2]f32 = [2.0 / 20.0, 2.0 / 13.0];
+    corner := device.buffer_with("corner"&, .{ .storage = true }, std.mem.bytes_of(meeting&[..]));
+    defer corner.drop();
+    t mut&.run(samples, (photo_view, linear, nearest, sky_view, skies_view, layers_view, ids_view, corner, out));
+    try t mut&.compare("samples"&, out, [
+        byte(15, 22.5, 15, 255),
+        byte(200, 80, 120, 128),
+        byte(200, 80, 120, 128),
+        byte(10, 20, 20, 10),
+        byte(30, 30, 15, 15),
+        [121, 122, 112, 111],
+        byte(0, 20, 40, 60),
+        [80.0 / 255.0, 100.0 / 255.0, 200.0 / 255.0, 2],
+        byte(60, 0, 0, 255),
+    ]&);
+
+    // depths
+    shadows := device.texture(.{ .size = .{ .width = 4, .height = 4, .depth = 12 }, .format = .depth32float, .usage = drawn });
+    defer shadows.drop();
+    fill_depths(device, shadows, 12);
+    shadow_view := shadows.view(.{ .dimension = .d2, .layer_count = 1 });
+    defer shadow_view.drop();
+    cascades_view := shadows.view(.{ .dimension = .d2_array });
+    defer cascades_view.drop();
+    around_view := shadows.view(.{ .dimension = .cube, .layer_count = 6 });
+    defer around_view.drop();
+    lamps_view := shadows.view(.{ .dimension = .cube_array });
+    defer lamps_view.drop();
+    compare := device.sampler(.{ .compare = .less });
+    defer compare.drop();
+    t mut&.run(depths, (shadow_view, cascades_view, around_view, lamps_view, deep_view, nearest, compare, out));
+    try t mut&.compare("depths"&, out, [
+        [1.0 / 16.0, 7, 3.0 / 16.0, 7],
+        [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 7.0 / 16.0],
+        [1, 0, 1, 0],
+        [1.0 / 16.0, 1.0 / 16.0, 1.0 / 16.0, 1.0 / 16.0],
+        [1, 1, 1, 1],
+        [0.75, 7, 4, 2],
+    ]&);
+
+    // storage textures
+    hundreds: [64]u32 = [100].repeat(64);
+    marks := device.texture_with(.{ .size = .{ .width = 8, .height = 8 }, .format = .r32uint, .usage = stored }, std.mem.bytes_of(hundreds&[..]));
+    defer marks.drop();
+    tall := device.texture(.{ .size = .{ .width = 8, .height = 8, .depth = 2 }, .format = .rgba8uint, .usage = stored });
+    defer tall.drop();
+    deep := device.texture(.{ .size = .{ .width = 8, .height = 8, .depth = 2 }, .format = .rgba16sint, .usage = stored, .dimension = .d3 });
+    defer deep.drop();
+    row := device.texture(.{ .size = .{ .width = 8, .height = 1 }, .format = .r32float, .usage = stored, .dimension = .d1 });
+    defer row.drop();
+    marks_view := marks.view();
+    defer marks_view.drop();
+    tall_view := tall.view();
+    defer tall_view.drop();
+    volume_view := deep.view();
+    defer volume_view.drop();
+    row_view := row.view();
+    defer row_view.drop();
+    // (its own texture: wgpu loses a Direct3D 12 device when one texture is
+    // both read as a storage texture and as an ordinary one)
+    halves: [8]f32 = [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5];
+    half := device.texture_with(.{ .size = .{ .width = 8, .height = 1 }, .format = .r32float, .usage = bound, .dimension = .d1 }, std.mem.bytes_of(halves&[..]));
+    defer half.drop();
+    half_view := half.view();
+    defer half_view.drop();
+    t mut&.run(writes, (marks_view, tall_view, volume_view, row_view), 2, 2);
+    t mut&.run(read_back, (marks_view, tall_view, volume_view, row_view, half_view, out));
+    try t mut&.compare("storage"&, out, [
+        [106, 0, 0, 1],
+        [3, 2, 6, 200],
+        none,
+        [-2, -2, 300, -300],
+        [1.5, 0, 0, 1],
+        none,
+        [2.5, 0, 0, 1],
+        [2, 8, 2, 8],
+    ]&);
+
+    // what fails says so
+    if builtin.mode == .debug or builtin.mode == .safe {
+        for what: in FAULTS, k: u32 in 1.. {
+            which: [1]u32 = [k];
+            how := device.buffer_with("how"&, .{ .storage = true }, std.mem.bytes_of(which&[..]));
+            defer how.drop();
+            finished: [16]u32 = [0].repeat(16);
+            done := device.buffer_with("done"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(finished&[..]));
+            defer done.drop();
+            t mut&.run(faulty, (marks_view, tall_view, how, done));
+            if (try device.kernel_fault(s))? => f: {
+                if !f.what.eq(what) or !f.kernel.eq("faulty"&) or f.id.x != 5 or f.count != 1 {
+                    t mut&.wrong(f"fault {k}: {f}, not '{what}'");
+                }
+            } else {
+                t mut&.wrong(f"fault {k}: none");
+            }
+            // (it wrote nothing after it; the others went on)
+            try t mut&.read(done, finished mut&[..]);
+            for x: in finished, i: in 0.. {
+                if x != u32.from(i != 5) {
+                    t mut&.wrong(f"fault {k}, item {i}: {x}");
+                }
+            }
+        }
+    }
+
+    if t.failed > 0 or device.errors() > 0 {
+        println(f"{t.failed} wrong, errors: {device.errors()}");
+        return .map_failed;
+    }
+    println("kernel textures: as they should be");
+    return .ok;
+};

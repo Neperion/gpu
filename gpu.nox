@@ -97,6 +97,23 @@ export {
     Ids,
     barrier,
     storage_barrier,
+    texture_barrier,
+    Texture1d,
+    Texture2d,
+    Texture2dArray,
+    Texture3d,
+    TextureCube,
+    TextureCubeArray,
+    TextureMultisampled2d,
+    DepthTexture2d,
+    DepthTexture2dArray,
+    DepthTextureCube,
+    DepthTextureCubeArray,
+    DepthTextureMultisampled2d,
+    StorageTexture1d,
+    StorageTexture2d,
+    StorageTexture2dArray,
+    StorageTexture3d,
     // struct layouts checked against WGSL's
     check_layout,
     layout_difference,
@@ -217,6 +234,26 @@ KernelFault := kernels.KernelFault;
 Ids := builtin.gpu.Ids;
 barrier := builtin.gpu.barrier;
 storage_barrier := builtin.gpu.storage_barrier;
+texture_barrier := builtin.gpu.texture_barrier;
+
+// The textures a kernel is given (`*Texture2d(f32)`, `*mut
+// StorageTexture2d(.rgba8unorm)`); its samplers are `*Sampler`s.
+Texture1d := builtin.gpu.Texture1d;
+Texture2d := builtin.gpu.Texture2d;
+Texture2dArray := builtin.gpu.Texture2dArray;
+Texture3d := builtin.gpu.Texture3d;
+TextureCube := builtin.gpu.TextureCube;
+TextureCubeArray := builtin.gpu.TextureCubeArray;
+TextureMultisampled2d := builtin.gpu.TextureMultisampled2d;
+DepthTexture2d := builtin.gpu.DepthTexture2d;
+DepthTexture2dArray := builtin.gpu.DepthTexture2dArray;
+DepthTextureCube := builtin.gpu.DepthTextureCube;
+DepthTextureCubeArray := builtin.gpu.DepthTextureCubeArray;
+DepthTextureMultisampled2d := builtin.gpu.DepthTextureMultisampled2d;
+StorageTexture1d := builtin.gpu.StorageTexture1d;
+StorageTexture2d := builtin.gpu.StorageTexture2d;
+StorageTexture2dArray := builtin.gpu.StorageTexture2dArray;
+StorageTexture3d := builtin.gpu.StorageTexture3d;
 
 // ------------------------------------------------------------ errors
 
@@ -1058,10 +1095,13 @@ Swizzle.text := proc(self: Self) -> [4]u8 {
     };
 };
 
-TextureView := struct { raw: impl.TextureView };
+TextureView := struct {
+    raw: impl.TextureView,
+    layers: u32 = 0,                     // for kernels, where the GPU counts them wrong (kernel.nox)
+};
 
 Texture.view := proc(self: Self, d: TextureViewDescriptor = .{ }) -> TextureView {
-    return .{ .raw = impl.texture_view(self.raw, d&) };
+    return .{ .raw = impl.texture_view(self.raw, d&), .layers = impl.view_layers(self.raw, d&) };
 };
 
 TextureView.drop := proc(self: Self) {
@@ -1082,7 +1122,8 @@ SamplerDescriptor := struct {
     anisotropy: u16 = 1,
 };
 
-Sampler := struct { raw: impl.Sampler };
+// (A kernel takes one as a `*Sampler`.)
+Sampler := builtin.gpu.Sampler;
 
 // ------------------------------------------------------------ a page's video and pictures
 

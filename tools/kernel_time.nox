@@ -46,6 +46,23 @@ blur := proc.kernel(8, 8)(picture: *[]f32, blurred: *mut []f32, id: gpu.Ids) {
     blurred[id.global.y * WIDTH + id.global.x]* = sum / 49;
 };
 
+// The same blur of a texture, colors and all.
+soften := proc.kernel(8, 8)(picture: *gpu.Texture2d(f32), blurred: *mut gpu.StorageTexture2d(.rgba8unorm), id: gpu.Ids) {
+    size := picture.size();
+    if id.global.x >= size.x or id.global.y >= size.y {
+        return;
+    }
+    sum := Vec(4, f32).splat(0);
+    for dy: i32 in -3..=3 {
+        for dx: i32 in -3..=3 {
+            x := u32.from(math.clamp(i32.from(id.global.x) + dx, 0, i32.from(size.x) - 1));
+            y := u32.from(math.clamp(i32.from(id.global.y) + dy, 0, i32.from(size.y) - 1));
+            sum += picture.load([x, y])?;
+        }
+    }
+    blurred.store([id.global.x, id.global.y], sum / 49);
+};
+
 static.group tile: [256]u32;
 
 // The running sums of each 256 numbers.
@@ -66,12 +83,103 @@ scan := proc.kernel(256)(numbers: *[]u32, sums: *mut []u32, id: gpu.Ids) {
 
 Times := struct { device: gpu.Device, module: gpu.ShaderModule, s: std.Stream, rounds: u32 };
 
-// Runs `k` and the WGSL shader of its name `rounds` times each on `input`
-// and prints their times.
+// Runs `k` with `ours` and the WGSL shader of its name with what
+// `theirs` binds, `rounds` times each, into `timer`.
+Times.run := proc(this: *mut Self, k: compl, timer: *mut gpu.Timer, ours: gpu.BindGroup, theirs: *[2]gpu.BindGroupEntry, x: u32, y: u32) -> Result(gpu.Error) {
+    device := this*.device;
+    name := builtin.gpu.kernel(k).name;
+    kernel := device.kernel(k);
+    defer kernel.drop();
+    pipeline := device.compute_pipeline(.{ .label = name, .module = this*.module, .entry = name });
+    defer pipeline.drop();
+    group := device.bind_group(name, pipeline.bind_group_layout(0), theirs);
+    defer group.drop();
+    for round: in 0..this*.rounds {
+        encoder := device.encoder();
+        for nox: in [round % 2 == 0, round % 2 == 1] {
+            pass := encoder.compute_pass(.{ .timestamps = timer.span("nox"& if nox else "wgsl"&) });
+            if nox {
+                pass.run(kernel, ours, x, y);
+            } else {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group);
+                pass.dispatch(x, y);
+            }
+            pass.end();
+        }
+        timer.resolve(encoder);
+        device.queue.submit([encoder.finish()]&);
+        timer.collect();
+    }
+    return timer.flush(this*.s);
+};
+
+Times.print := proc(this: *mut Self, name: *str, timer: *gpu.Timer, same: bool) -> Result(gpu.Error) {
+    wgsl := timer.mean("wgsl"&)? orelse 0.0;
+    nox := timer.mean("nox"&)? orelse 0.0;
+    println(f"{name#<10}{wgsl#9.3} ms {nox#9.3} ms   {nox / wgsl#.2}x   {"same results"& if same else "OTHER RESULTS"&}");
+    if (try this*.device.kernel_fault(this*.s))? => fault: {
+        println(f"  {fault}");
+    }
+    return .ok;
+};
+
+// Times `k` on a picture of random pixels, against the WGSL shader of
+// its name.
+Times.compare_textures := proc(this: *mut Self, k: compl, pixels: *[]u8, width: u32) -> Result(gpu.Error) {
+    device := this*.device;
+    height := u32.from(pixels.len / 4) / width;
+    size := gpu.Extent3D{ .width = width, .height = height };
+    given := device.texture_with(.{ .size = size, .format = .rgba8unorm, .usage = .{ .texture_binding = true, .copy_dst = true } }, pixels);
+    defer given.drop();
+    given_view := given.view();
+    defer given_view.drop();
+    outs: [2]gpu.Texture = undefined;
+    views: [2]gpu.TextureView = undefined;
+    backs: [2]gpu.Buffer = undefined;
+    for out: in outs mut&, view: in views mut&, back: in backs mut& {
+        out* = device.texture(.{ .size = size, .format = .rgba8unorm, .usage = .{ .storage_binding = true, .copy_src = true } });
+        view* = out*.view();
+        back* = device.buffer(.{ .label = "back"&, .size = pixels.len, .usage = .{ .map_read = true, .copy_dst = true } });
+    }
+    defer {
+        for out: in outs, view: in views, back: in backs {
+            view.drop();
+            out.drop();
+            back.drop();
+        }
+    }
+    kernel := device.kernel(k);
+    defer kernel.drop();
+    ours := kernel.bind((given_view, views[0]));
+    defer ours.drop();
+    timer := gpu.Timer.new(device)? orelse std.panic("no timer");
+    defer timer mut&.drop();
+    try this.run(k, timer mut&, ours, [gpu.BindGroupEntry.view(0, given_view), gpu.BindGroupEntry.view(1, views[1])]&, width / 8, height / 8);
+    encoder := device.encoder();
+    for out: in outs, back: in backs {
+        encoder.copy_texture_to_buffer(.{ .texture = out }, .{ .buffer = back, .bytes_per_row = width * 4, .rows_per_image = height }, size);
+    }
+    device.queue.submit([encoder.finish()]&);
+    a := std.heap.allocator;
+    results: [2]*mut []u8 = undefined;
+    for back: in backs, r: in results mut& {
+        r* = room(u8, pixels.len);
+        try back.map(this*.s, .read);
+        back.read(0, r*);
+        back.unmap();
+    }
+    same := results[0].eq(results[1]);
+    for r: in results {
+        a.free(r);
+    }
+    return this.print(builtin.gpu.kernel(k).name, timer&, same);
+};
+
+// Times `k` on `input`, against the WGSL shader of its name.
 with T: type {
     Times.compare := proc(this: *mut Self, k: compl, input: *[]T, x: u32, y: u32 = 1) -> Result(gpu.Error) {
         device := this*.device;
-        name := builtin.gpu.kernel(k).name;
         size := u64.from(input.len * T.size);
         given := device.buffer_with("input"&, .{ .storage = true }, std.mem.bytes_of(input));
         defer given.drop();
@@ -91,30 +199,9 @@ with T: type {
         defer kernel.drop();
         ours := kernel.bind([given, outs[0]]&);
         defer ours.drop();
-        pipeline := device.compute_pipeline(.{ .label = name, .module = this*.module, .entry = name });
-        defer pipeline.drop();
-        theirs := device.bind_group(name, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, given), gpu.BindGroupEntry.buffer(1, outs[1])]&);
-        defer theirs.drop();
         timer := gpu.Timer.new(device)? orelse std.panic("no timer");
         defer timer mut&.drop();
-        for round: in 0..this*.rounds {
-            encoder := device.encoder();
-            for nox: in [round % 2 == 0, round % 2 == 1] {
-                pass := encoder.compute_pass(.{ .timestamps = timer mut&.span("nox"& if nox else "wgsl"&) });
-                if nox {
-                    pass.run(kernel, ours, x, y);
-                } else {
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, theirs);
-                    pass.dispatch(x, y);
-                }
-                pass.end();
-            }
-            timer mut&.resolve(encoder);
-            device.queue.submit([encoder.finish()]&);
-            timer mut&.collect();
-        }
-        try timer mut&.flush(this*.s);
+        try this.run(k, timer mut&, ours, [gpu.BindGroupEntry.buffer(0, given), gpu.BindGroupEntry.buffer(1, outs[1])]&, x, y);
         encoder := device.encoder();
         for out: in outs, back: in backs {
             encoder.copy_buffer_to_buffer(out, 0, back, 0, size);
@@ -132,13 +219,7 @@ with T: type {
         for r: in results {
             a.free(r);
         }
-        wgsl := timer&.mean("wgsl"&)? orelse 0.0;
-        nox := timer&.mean("nox"&)? orelse 0.0;
-        println(f"{name#<10}{wgsl#9.3} ms {nox#9.3} ms   {nox / wgsl#.2}x   {"same results"& if same else "OTHER RESULTS"&}");
-        if (try device.kernel_fault(this*.s))? => fault: {
-            println(f"  {fault}");
-        }
-        return .ok;
+        return this.print(builtin.gpu.kernel(k).name, timer&, same);
     };
 }
 
@@ -203,6 +284,13 @@ main := proc() -> Result(gpu.Error) {
         p* = random mut&.random().float(f32);
     }
     try t mut&.compare(blur, picture, WIDTH / 8, 1024 / 8);
+
+    pixels := room(u8, 1024 * 1024 * 4);
+    defer a.free(pixels);
+    for p: in pixels {
+        p* = u8.truncate(random mut&.next());
+    }
+    try t mut&.compare_textures(soften, pixels, 1024);
 
     numbers := room(u32, 256 * 8192);
     defer a.free(numbers);
