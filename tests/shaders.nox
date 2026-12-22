@@ -183,15 +183,9 @@ powers := proc.fragment(seen: *mut []u32, at: gpu.Position) -> Vec(4, f32) {
 
 beside := proc.fragment(levels: *gpu.Texture2d(f32), smooth: *gpu.Sampler, out: *mut []f32, at: gpu.Position) -> Vec(4, f32) {
     uv: Vec(2, f32) = [at.x / 16, at.y / 16];        // 4 texels a pixel: level 2
-    // (before the `if`: every pixel has to get to them)
-    right := gpu.dpdx(at.x * 3);
-    down := gpu.dpdy(at.x + at.y * 2);
-    both := gpu.fwidth(at.x * 3 - at.y);
-    if u32.from(at.x) == 9 and u32.from(at.y) == 7 {
-        out[0]* = right;
-        out[1]* = down;
-        out[2]* = both;
-    }
+    // 3, 2 and 4
+    slopes := gpu.dpdx(at.x * 3) * 100 + gpu.dpdy(at.x + at.y * 2) * 10 + gpu.fwidth(at.x * 3 - at.y);
+    out[u32.from(at.y) * SIZE + u32.from(at.x)]* = slopes;
     wide: ?f32 = null;
     if at.x > 32 {
         wide = 5;
@@ -592,7 +586,7 @@ Test.levels := proc(this: *mut Self) -> Result(gpu.Error) {
     defer view.drop();
     smooth := device.sampler(.{ .address_u = .repeat, .address_v = .repeat, .mag = .linear, .min = .linear, .mipmap = .linear });
     defer smooth.drop();
-    out := device.buffer(.{ .size = 16, .usage = .{ .storage = true, .copy_src = true } });
+    out := device.buffer(.{ .size = PIXELS * 4, .usage = .{ .storage = true, .copy_src = true } });
     defer out.drop();
     target := this.target(.rgba8unorm);
     defer target.drop();
@@ -609,10 +603,13 @@ Test.levels := proc(this: *mut Self) -> Result(gpu.Error) {
             this.wrong(f"levels, pixel {k % SIZE} {k / SIZE}: {p*#d}, not {want#d}");
         }
     }
-    slopes: [4]f32 = undefined;
+    slopes: [PIXELS]f32 = undefined;
     try this.read(out, slopes mut&[..]);
-    if slopes[0] != 3 or slopes[1] != 2 or slopes[2] != 4 {
-        this.wrong(f"slopes: {slopes[0]} {slopes[1]} {slopes[2]}, not 3 2 4");
+    for it: in slopes&, k: u32 in 0.. {
+        if it* != 324 {
+            this.wrong(f"slopes, pixel {k % SIZE} {k / SIZE}: {it*}, not 324");
+            break;
+        }
     }
 
     heights := this.target(.r32float);
