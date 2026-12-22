@@ -6,9 +6,9 @@ one API on the desktop and in a page, with timers for passes. Shaders
 
 | Where | Through | State |
 |---|---|---|
-| Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on Mesa's lavapipe) |
+| Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on Mesa's lavapipe, on x86-64 and AArch64) |
 | Windows | wgpu-native (Direct3D 12 or Vulkan) | works (cross-built with MinGW, run on an NVIDIA GPU) |
-| macOS | wgpu-native (Metal) | written, not yet run there |
+| macOS | wgpu-native (Metal) | works (tested on Apple silicon, on GitHub's virtual Macs) |
 | Page (`--target wasm32-freestanding`) | the browser's WebGPU (`js/gpu.js`) | works (Chrome, Deno) |
 
 ## Getting started
