@@ -1,35 +1,9 @@
-name: Probe (Safari on macOS 26, and Intel Macs)
+name: Probe (the desktop tests on an Intel Mac)
 on:
   push:
     branches: [kernels-probe]
 
 jobs:
-  safari:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26-intel]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - run: mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
-      - run: sudo safaridriver --enable
-      - run: system_profiler SPDisplaysDataType || true
-      - name: Safari started once before, as it is slow the first time
-        run: |
-          defaults write -g WebKitAllowWebGPUOnVMs -bool true
-          time open -a Safari; sleep 60; ps aux | grep -i "[s]afari" | cut -c1-150 | head; uptime
-          killall Safari || true; sleep 3
-          for k in 1 2 3 4; do
-            (cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js compute.wasm) && break
-          done
-      - name: page tests
-        run: cd /tmp/pages && node $GITHUB_WORKSPACE/tests/page/browser.mjs safari $GITHUB_WORKSPACE/probe/nox.js *.wasm
-      - name: video frames
-        if: ${{ !cancelled() }}
-        run: node probe/frames.mjs safari
-
   intel:
     runs-on: macos-15-intel
     timeout-minutes: 40
@@ -46,7 +20,7 @@ jobs:
           cd nox && mkdir -p bin && head -5 bootstrap/seed/aarch64-macos.c | cut -c1-300
           sed -i.arm "s/\"yield\"/\"pause\"/g" bootstrap/seed/aarch64-macos.c
           time cc -std=gnu11 -fwrapv -fno-strict-aliasing -ffp-contract=off -w -O1 bootstrap/seed/aarch64-macos.c -o bin/nox0 -lm
-          time bin/nox0 build compiler/nox.nox --target x86_64-macos -O safe -o bin/nox
+          time bin/nox0 build compiler/nox.nox --target x86_64-macos --cc cc -O safe -o bin/nox
           echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
       - name: Tests (Metal)
         working-directory: gpu
