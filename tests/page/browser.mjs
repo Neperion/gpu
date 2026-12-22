@@ -16,7 +16,15 @@ const [browser, noxPath, ...programs] = process.argv.slice(2);
 const DRIVERS = {
     firefox: {
         command: (port) => ["geckodriver", "--port", String(port)],
-        wants: { browserName: "firefox", "moz:firefoxOptions": { args: ["-headless"], prefs: { "dom.webgpu.enabled": true } } },
+        wants: {
+            browserName: "firefox",
+            "moz:firefoxOptions": {
+                args: ["-headless"],
+                // (on Linux it has WebGPU only when asked, and a driver on
+                // the processor, such as lavapipe, is on its blocklist)
+                prefs: { "dom.webgpu.enabled": true, "gfx.webgpu.ignore-blocklist": true },
+            },
+        },
     },
     safari: {
         command: (port) => ["safaridriver", "-p", String(port)],
