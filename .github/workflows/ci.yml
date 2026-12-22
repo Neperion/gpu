@@ -48,6 +48,8 @@ jobs:
           nox run -O fast tests/kernels.nox
           nox run tests/kernel_textures.nox
           nox run -O fast tests/kernel_textures.nox
+          nox run tests/shaders.nox
+          nox run -O fast tests/shaders.nox
           nox run tests/render.nox
           nox run tests/timer.nox
           nox run tests/pipelines.nox
@@ -72,6 +74,6 @@ jobs:
           nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
           nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
           nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
-          for f in tests/compute.nox tests/kernels.nox tests/kernel_textures.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
+          for f in tests/compute.nox tests/kernels.nox tests/kernel_textures.nox tests/shaders.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
             nox build --target wasm32-freestanding "$f" -o /tmp/out.wasm --js /tmp/out.js
           done
