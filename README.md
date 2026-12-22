@@ -1,9 +1,8 @@
 # gpu
 
 The GPU for Nox programs, shaped like [WebGPU](https://www.w3.org/TR/webgpu/):
-one API on the desktop and in a page, with timers for passes. Compute
-shaders are written in Nox (kernels) or in WGSL, vertex and fragment
-shaders in WGSL.
+one API on the desktop and in a page, with timers for passes. Shaders
+(compute, vertex and fragment) are written in Nox or in WGSL.
 
 | Where | Through | State |
 |---|---|---|
@@ -87,13 +86,54 @@ device.queue.submit([encoder.finish()]&);
   recursion) is a compile error. The language reference's "GPU kernels"
   has the whole list.
 
+A kernel also takes textures and samplers, behind a pointer. `load` gives
+null outside the texture (all of it: `tests/kernel_textures.nox`):
+
+```nox
+// each pixel, the average of itself and the 4 to its right
+smear := proc.kernel(8, 8)(
+    photo: *gpu.Texture2d(f32),
+    out: *mut gpu.StorageTexture2d(.rgba8unorm),
+    id: gpu.Ids,
+) {
+    at: Vec(2, u32) = [id.global.x, id.global.y];
+    if !(at < photo.size()).all() {
+        return;
+    }
+    sum := Vec(4, f32).splat(0);
+    count: f32 = 0;
+    for dx: u32 in 0..5 {
+        sum += photo.load(at + [dx, 0])? orelse break;    // past the edge
+        count += 1;
+    }
+    out.store(at, sum / Vec(4, f32).splat(count));
+};
+```
+
+```nox
+smearer := device.kernel(smear);
+group := smearer.bind((photo.view(), smeared.view()));     // a view for a texture
+...
+pass.run(smearer, group, (width + 7) / 8, (height + 7) / 8);
+```
+
+- `bind` takes a tuple with an item for each parameter: a `TextureView`, a
+  `Sampler`, a `Buffer` or a `BufferRange`; or `[a, b]&` when they are all
+  buffers.
+- `photo.sample(smooth, at, 0)` blends as the sampler `smooth:
+  *gpu.Sampler` says. All of WGSL's texture types are there (arrays, cubes,
+  3D, depth, multisampled) but external ones.
+- What the kernel does with each texture and sampler decides its binding's
+  layout. An `f32` texture it only loads can be of any float format; one it
+  samples has to be filterable (`r32float` needs a feature for that).
+
 In debug and safe builds a kernel keeps Nox's checks. An invocation whose
 index is out of bounds, or whose integers overflow, writes nothing more,
 and the program can ask:
 
 ```nox
 if (try device.kernel_fault(s))? => fault: {
-    println(f"{fault}");
+    println(f"{fault&.fmt()}");
 }
 ```
 
@@ -107,6 +147,66 @@ WebGPU's default limit is 8 for a shader). `-O fast` has neither.
 
 `builtin.gpu.kernel(move).wgsl` is the shader's text, to read or to use
 with `device.shader` yourself.
+
+### Vertex and fragment shaders in Nox
+
+A vertex shader says where each corner of a triangle lands, a fragment
+shader the color of each pixel in it:
+
+```nox
+Camera := struct { size: Vec(2, f32), away: Vec(2, f32) };
+Quad := struct { at: Vec(2, f32), uv: Vec(2, f32) };
+Corner := struct { place: gpu.Position, uv: Vec(2, f32) };
+
+place := proc.vertex(camera: *Camera, quad: Quad, moved: Vec(2, f32)) -> Corner {
+    at := (quad.at + moved - camera*.away) / camera*.size;
+    return .{ .place = .{ .x = at.x * 2 - 1, .y = 1 - at.y * 2 }, .uv = quad.uv };
+};
+
+shade := proc.fragment(photo: *gpu.Texture2d(f32), smooth: *gpu.Sampler, corner: Corner) -> Vec(4, f32) {
+    return photo.sample(smooth, corner.uv);
+};
+```
+
+```nox
+quads := device.drawing(place, shade, .{
+    .targets = [gpu.ColorTarget{ .format = .bgra8unorm, .blend = gpu.BlendState.alpha_blending() }]&,
+    .steps = [gpu.VertexStepMode{ .vertex }, .instance]&,
+});
+groups := quads.bind((camera_buffer,), (photo_view, sampler));
+...
+pass.use(quads, groups, (corners, moves));     // two vertex buffers: a `Quad` a corner, a `moved` an instance
+pass.draw(4, moves_count);
+```
+
+- A pointer is a binding, as in a kernel, and each shader has its own list
+  of them; `()` for one that has none. A value of the vertex shader is
+  read from a vertex buffer: `use` takes one for each, laid out as the
+  struct is. `steps` says which of them go by instance (without it, none).
+- The fragment shader takes what the vertex shader returns: a struct with a
+  field of type `gpu.Position`, or that alone. It returns a color, a struct
+  of a color for each target (a `gpu.Depth` among them is the pixel's
+  depth), or nothing. For a pass that only writes depth, that is
+  `proc.fragment() { }`.
+- `use` sets the pipeline, both groups and the vertex buffers, in a pass or
+  a render bundle. Then draw as ever: `draw`, `draw_indexed`,
+  `draw_indirect`. The options are a render pipeline's (`primitive`,
+  `depth_stencil`, `multisample`).
+- Without a level, `sample` lets the GPU pick the mipmap (in a fragment
+  shader). `gpu.VertexIds`, `gpu.PixelIds`, `gpu.discard()` and `gpu.dpdx`
+  are in the language reference's "Vertex and fragment shaders".
+
+The checks and `device.kernel_fault` are a kernel's. A pixel that fails one
+stays as it was; a triangle with a corner that does isn't drawn:
+
+```
+src/quads.nox:9:18: index out of bounds in vertex shader 'place' (vertex 2, instance 1)
+```
+
+A page's vertex shaders can't write to a buffer, so there such a triangle
+is missing without a word. On the desktop, debug and safe builds ask for a
+device whose shaders can (`Feature.vertex_writable_storage`) where there is
+one.
 
 ### Compute shaders in WGSL
 
@@ -255,6 +355,13 @@ Windows, and keep Direct3D 12 as a fallback for machines without a working
 Vulkan driver.
 What a cache would take, and what it gave when built and measured, is in
 [docs/pipeline-cache/](docs/pipeline-cache/README.md).
+
+WGSL's `textureNumLayers` is wrong on Direct3D 12: wgpu 29 answers with the
+number of mip levels, and a storage texture's shader doesn't compile
+(fixed in wgpu 30). In WGSL of your own, pass the number in a uniform;
+kernels written in Nox are told by the library. A texture that one group
+binds both as a read-only storage texture and as an ordinary one loses the
+Direct3D 12 device (wgpu 31 still does it): bind it one way.
 
 ### Windows
 
@@ -614,6 +721,8 @@ export can give the page a GPU object as it is: `extern device := proc()
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
+| `tests/kernel_textures.nox` | each kind of texture read, sampled and written by kernels in Nox (mipmaps, arrays, cubes, 3D, depth, multisampled, storage formats), reads outside them, and the checks reported |
+| `tests/shaders.nox` | vertex and fragment shaders in Nox: every kind of value from vertex buffers and on to the pixel, textures sampled without a level and in a vertex shader, two colors and a depth as results, discarded pixels, front and back, samples, a render bundle, and the checks of both reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
@@ -650,11 +759,12 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   commands one function each.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
 - `kernel.nox`: kernels written in Nox: their pipelines and bind groups, and what their checks report.
+- `drawing.nox`: vertex and fragment shaders written in Nox: a pipeline of the two, their groups and vertex buffers.
 - `build.nox`: wgpu-native, a release for each desktop system.
 - `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
-- `tools/kernel_time.nox`: three kernels in Nox timed beside the same in WGSL by hand.
+- `tools/kernel_time.nox`: four kernels in Nox timed beside the same in WGSL by hand.
 
 ## Not yet
 
@@ -666,7 +776,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - Ray queries: wgpu-native v29 has the feature, but no calls to build the
   acceleration structures they search.
 - 64-bit atomic min and max (not in wgpu-native v29).
-- Vertex and fragment shaders in Nox, and textures in kernels.
+- External textures (a video's frames) in kernels and shaders written in Nox.
 - wgpu-native starts workgroup memory (`var<workgroup>` in WGSL) with
   whatever was there, where WebGPU says zeros and a page gives zeros.
   Clear it yourself in a WGSL shader; a kernel in Nox does.
@@ -676,5 +786,6 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   Nox does.
 - Direct3D 12 without `dxcompiler.dll` compiles with FXC, which refuses
   some WGSL in loops: a write by a computed index to an item of a vector,
-  or of an array in a struct. Write the whole vector, or a copy of the
-  array; a kernel in Nox does.
+  or of an array in a struct (write the whole vector, or a copy of the
+  array), and a `switch` on a variable that its cases set, as in a state
+  machine (write `switch state | 0u`). A kernel in Nox does so.

@@ -1,7 +1,8 @@
 // Kernels: compute shaders written in Nox (`proc.kernel(64)(...)`), which
 // the compiler writes as WGSL (`builtin.gpu.kernel(k)`). gpu.nox's
 // methods (`Device.kernel`, `ComputePass.run`, `Device.kernel_fault`) are
-// these.
+// these. What vertex and fragment shaders in Nox share with them (their
+// bindings, what failed checks say) is here too; drawing.nox has the rest.
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
@@ -11,59 +12,149 @@ export {
     Kernel,
     kernel,
     KernelFault,
+    FaultStage,
     fault,
     forget,
+    // for drawing.nox
+    Bindings,
+    is_binding,
+    bindings_of,
+    prepare,
+    know,
+    Known,
 }
 
-// How many buffers a kernel of type `K` takes: its parameters but the ids.
-buffers_of := proc(K: type) -> compl usize {
+require := builtin.require;
+
+// Whether a parameter is a binding: a pointer (the others are a kernel's or
+// shader's ids, and what a shader gets for each vertex or pixel).
+is_binding := proc(P: type) -> compl bool {
+    return P.kind == .pointer or P.kind == .slice;
+};
+
+// How many bindings a kernel or shader of type `K` has.
+bindings_of := proc(K: type) -> compl usize {
     n: usize = 0;
     for P: in K.params {
-        if P != builtin.gpu.Ids {
+        if is_binding(P) {
             n += 1;
         }
     }
     return n;
 };
 
-// A kernel ready to run: its pipeline, and the layout of its buffers.
-Kernel := proc(K: type) -> type {
+// Whether a kernel's parameter is a texture, and whether a sampler; a
+// buffer is neither.
+is_texture := proc(P: type) -> compl bool {
+    return P.kind == .pointer and P.child.has.decl("layout");
+};
+
+is_sampler := proc(P: type) -> compl bool {
+    return P.kind == .pointer and P.child == gpu.Sampler;
+};
+
+// Whether what `bind` is given fits the bindings of a kernel or shader of
+// type `K`: a tuple with one for each, or an array of buffers when they are
+// all buffers.
+fits := proc(K: type, X: type) -> compl bool {
+    if X.kind == .pointer {
+        if X.child.kind != .array {
+            return false;
+        } else if X.child.child != gpu.Buffer or X.child.len != bindings_of(K) {
+            return false;
+        }
+        for P: in K.params {
+            if is_texture(P) or is_sampler(P) {
+                return false;
+            }
+        }
+        return true;
+    } else if X.kind == .tuple {
+        n: usize = 0;
+        for P: in K.params {
+            if is_binding(P) {
+                for f: in X.fields {
+                    if f.index == n and !fits_one(P, f.value_type) {
+                        return false;
+                    }
+                }
+                n += 1;
+            }
+        }
+        return n == X.len;
+    } else {
+        return X.kind == .void and bindings_of(K) == 0;
+    }
+};
+
+fits_one := proc(P: type, G: type) -> compl bool {
+    if is_texture(P) {
+        return G == gpu.TextureView;
+    } else if is_sampler(P) {
+        return G == gpu.Sampler;
+    } else {
+        return G == gpu.Buffer or G == gpu.BufferRange;
+    }
+};
+
+// The bindings of a kernel or shader of type `K`: how they are laid out,
+// and what the library adds after them.
+Bindings := proc(K: type) -> type {
     return struct {
         device: gpu.Device,
-        pipeline: gpu.ComputePipeline,
         layout: gpu.BindGroupLayout,
+        record: bool,                    // the fault record (a build with run-time checks)
+        told: bool,                      // its textures' layers (`told_layers`)
+    };
+};
+
+// A kernel ready to run: its pipeline, and the layout of its bindings.
+Kernel := proc(K: type) -> type {
+    return struct {
+        pipeline: gpu.ComputePipeline,
+        bindings: Bindings(K),
         size: [3]u32,                    // of a workgroup
-        checks: bool,                    // whether it has run-time checks
     };
 };
 
 with K: type {
     Kernel(K).drop := proc(self: Self) {
         self.pipeline.drop();
-        self.layout.drop();
+        self.bindings.layout.drop();
     };
 
-    // Its buffers, in the order of its parameters (the ids are not one).
-    Kernel(K).bind := proc(self: Self, buffers: *[buffers_of(K)]gpu.Buffer) -> gpu.BindGroup {
-        ranges: [buffers_of(K)]gpu.BufferRange = undefined;
-        for r: in ranges mut&, b: in buffers {
-            r* = .{ .buffer = b* };
-        }
-        return self.bind_ranges(ranges&);
-    };
-
-    // The same, each a part of a buffer.
-    Kernel(K).bind_ranges := proc(self: Self, ranges: *[buffers_of(K)]gpu.BufferRange) -> gpu.BindGroup {
-        entries: [buffers_of(K) + 1]gpu.BindGroupEntry = undefined;
+    // Parts of buffers, in the order of its parameters (the ids are not
+    // one), for a kernel that takes only buffers.
+    Kernel(K).bind_ranges := proc(self: Self, ranges: *[bindings_of(K)]gpu.BufferRange) -> gpu.BindGroup {
+        entries: [bindings_of(K) + 2]gpu.BindGroupEntry = undefined;
         for e: in entries mut&, r: in ranges, k: u32 in 0.. {
             e* = .{ .binding = k, .resource = .{ .buffer = r* } };
         }
-        n := buffers_of(K);
-        if self.checks {
-            entries[n] = gpu.BindGroupEntry.buffer(u32.from(n), record(self.device));
+        return self.bindings.group(entries mut&);
+    };
+
+    // The group of `entries`, all but the last two filled in: the fault
+    // record and the textures' layers go there.
+    Bindings(K).group := proc(self: Self, entries: *mut [bindings_of(K) + 2]gpu.BindGroupEntry) -> gpu.BindGroup {
+        n := bindings_of(K);
+        if self.record {
+            entries[n]* = gpu.BindGroupEntry.buffer(u32.from(n), record(self.device));
             n += 1;
         }
-        return self.device.bind_group(""&, self.layout, entries&[..n]);
+        if !self.told {
+            return self.device.bind_group(""&, self.layout, entries[..n]);
+        }
+        layers: [(bindings_of(K) + 3) / 4 * 4]u32 = [0].repeat((bindings_of(K) + 3) / 4 * 4);
+        for e: in entries[..bindings_of(K)], count: in layers mut&[..bindings_of(K)] {
+            switch e*.resource {
+                .view => v: do { count* = v.layers }
+                else { }
+            }
+        }
+        buffer := self.device.buffer_with("texture layers"&, .{ .uniform = true }, std.mem.as_bytes(layers&));
+        defer buffer.drop();             // (the group keeps it)
+        entries[n]* = gpu.BindGroupEntry.buffer(u32.from(n), buffer);
+        return self.device.bind_group(""&, self.layout, entries[..n + 1]);
     };
 
     // How many workgroups `n` items take, one item an invocation (along x).
@@ -72,29 +163,154 @@ with K: type {
     };
 }
 
+with K: type, X: type {
+    require(fits(K, X), "`bind` takes a tuple with an item for each parameter of the kernel or shader that is a pointer: a `gpu.TextureView` for a texture, a `gpu.Sampler` for a sampler, a `gpu.Buffer` or `gpu.BufferRange` for a buffer (`bind((view, sampler, buffer))`), or `[a, b]&` when they are all buffers");
+
+    // What it works on, in the order of its parameters (the ids are not
+    // one): `bind((photo_view, smooth, sizes))`, or `bind([a, b]&)` when
+    // it takes only buffers.
+    Kernel(K).bind := proc(self: Self, items: X) -> gpu.BindGroup {
+        return self.bindings.bind(items);
+    };
+
+    Bindings(K).bind := proc(self: Self, items: X) -> gpu.BindGroup {
+        entries: [bindings_of(K) + 2]gpu.BindGroupEntry = undefined;
+        if X.kind == .pointer {
+            for b: in items, k: u32 in 0.. {
+                entries[k] = gpu.BindGroupEntry.buffer(k, b*);
+            }
+        } else if X.kind == .tuple {
+            for f: in X.fields, k: u32 in 0.. {
+                if f.value_type == gpu.TextureView {
+                    entries[k] = gpu.BindGroupEntry.view(k, f.get(items));
+                } else if f.value_type == gpu.Sampler {
+                    entries[k] = gpu.BindGroupEntry.sampler(k, f.get(items));
+                } else if f.value_type == gpu.Buffer {
+                    entries[k] = gpu.BindGroupEntry.buffer(k, f.get(items));
+                } else {
+                    entries[k] = .{ .binding = k, .resource = .{ .buffer = f.get(items) } };
+                }
+            }
+        }
+        return self.group(entries mut&);
+    };
+}
+
+// How the library lays out a parameter of type `P`, a pointer, with which
+// the kernel or shader does `use`.
+layout_of := proc(P: type, use: builtin.gpu.Use) -> gpu.BindingLayout {
+    if is_sampler(P) {
+        return .{ .sampler = .comparison if use == .compare else .non_filtering if use == .nearest else .filtering };
+    } else if is_texture(P) {
+        t := P.child.layout();
+        dimension := dimension_of(t.dimension);
+        if t.format? => format: {
+            access: gpu.StorageTextureAccess = .write_only if use == .write else .read_only if use == .read else .read_write;
+            return .{ .storage_texture = .{ .access = access, .format = format_of(format), .dimension = dimension } };
+        }
+        texels: gpu.TextureSampleType = .uint if t.texels == .uint else .sint if t.texels == .sint else .depth if t.texels == .depth else .float if use == .sample else .unfilterable_float;
+        return .{ .texture = .{ .sample_type = texels, .dimension = dimension, .multisampled = t.multisampled } };
+    } else {
+        return .{ .buffer = .{ .kind = .storage if P.mutable else .read_only_storage } };
+    }
+};
+
+dimension_of := proc(d: builtin.gpu.Dimension) -> gpu.TextureViewDimension {
+    switch d {
+        .d1 do { return .d1 }
+        .d2 do { return .d2 }
+        .d2_array do { return .d2_array }
+        .cube do { return .cube }
+        .cube_array do { return .cube_array }
+        .d3 do { return .d3 }
+    }
+};
+
+format_of := proc(format: builtin.gpu.TexelFormat) -> gpu.TextureFormat {
+    switch format {
+        .r8unorm do { return .r8unorm }
+        .r8snorm do { return .r8snorm }
+        .r8uint do { return .r8uint }
+        .r8sint do { return .r8sint }
+        .r16unorm do { return .r16unorm }
+        .r16snorm do { return .r16snorm }
+        .r16uint do { return .r16uint }
+        .r16sint do { return .r16sint }
+        .r16float do { return .r16float }
+        .rg8unorm do { return .rg8unorm }
+        .rg8snorm do { return .rg8snorm }
+        .rg8uint do { return .rg8uint }
+        .rg8sint do { return .rg8sint }
+        .r32uint do { return .r32uint }
+        .r32sint do { return .r32sint }
+        .r32float do { return .r32float }
+        .rg16unorm do { return .rg16unorm }
+        .rg16snorm do { return .rg16snorm }
+        .rg16uint do { return .rg16uint }
+        .rg16sint do { return .rg16sint }
+        .rg16float do { return .rg16float }
+        .rgba8unorm do { return .rgba8unorm }
+        .rgba8snorm do { return .rgba8snorm }
+        .rgba8uint do { return .rgba8uint }
+        .rgba8sint do { return .rgba8sint }
+        .bgra8unorm do { return .bgra8unorm }
+        .rgb10a2uint do { return .rgb10a2uint }
+        .rgb10a2unorm do { return .rgb10a2unorm }
+        .rg11b10ufloat do { return .rg11b10ufloat }
+        .rg32uint do { return .rg32uint }
+        .rg32sint do { return .rg32sint }
+        .rg32float do { return .rg32float }
+        .rgba16unorm do { return .rgba16unorm }
+        .rgba16snorm do { return .rgba16snorm }
+        .rgba16uint do { return .rgba16uint }
+        .rgba16sint do { return .rgba16sint }
+        .rgba16float do { return .rgba16float }
+        .rgba32uint do { return .rgba32uint }
+        .rgba32sint do { return .rgba32sint }
+        .rgba32float do { return .rgba32float }
+    }
+};
+
+// A kernel or shader `name` of type `K` for `device`: its bindings, in
+// group `group`, and its module. `faults`: `wgsl` has the fault record.
+prepare := proc(K: type, device: gpu.Device, name: *str, wgsl: *str, uses: *[]builtin.gpu.Use, stages: gpu.ShaderStages, group: u32, faults: bool) -> (Bindings(K), gpu.ShaderModule) {
+    entries: [bindings_of(K) + 2]gpu.LayoutEntry = undefined;
+    n: u32 = 0;
+    for P: in K.params {
+        if is_binding(P) {
+            entries[n] = .{ .binding = n, .visibility = stages, .resource = layout_of(P, uses[n]*) };
+            n += 1;
+        }
+    }
+    if faults {
+        entries[n] = gpu.LayoutEntry.buffer(n, stages, .storage);
+        n += 1;
+    }
+    told := gpu.backend.miscounts_layers(device.raw) and wgsl.contains("textureNumLayers("&);
+    if told {
+        entries[n] = gpu.LayoutEntry.buffer(n, stages, .uniform);
+        n += 1;
+    }
+    layout := device.bind_group_layout(name, entries&[..n]);
+    text: String = .{ };
+    defer text mut&.drop(std.heap.allocator);
+    if told {
+        text = told_layers(wgsl, bindings_of(K), group, n - 1).ok orelse panic("gpu: no memory for a shader's WGSL");
+    }
+    module := device.shader(name, text.text if told else wgsl);
+    return (Bindings(K){ .device = device, .layout = layout, .record = faults, .told = told }, module);
+};
+
 // `k`, a `proc.kernel(...)`, compiled for `device`.
 kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
     made := builtin.gpu.kernel(k);
     static known: Known = .{ };
-    number := know(known mut&, made.name, made.checks);
-    entries: [buffers_of(k.type) + 1]gpu.LayoutEntry = undefined;
-    n: u32 = 0;
-    for P: in k.type.params {
-        if P != builtin.gpu.Ids {
-            entries[n] = gpu.LayoutEntry.buffer(n, .{ .compute = true }, .storage if P.mutable else .read_only_storage);
-            n += 1;
-        }
-    }
+    number := know(known mut&, .kernel, made.name, made.checks);
     checks := made.checks.len > 0;
-    if checks {
-        entries[n] = gpu.LayoutEntry.buffer(n, .{ .compute = true }, .storage);
-        n += 1;
-    }
-    layout := device.bind_group_layout(made.name, entries&[..n]);
-    whole := device.pipeline_layout(made.name, [layout]&);
-    defer whole.drop();
-    module := device.shader(made.name, made.wgsl);
+    (bindings:, module:) = prepare(k.type, device, made.name, made.wgsl, made.uses, .{ .compute = true }, 0, checks);
     defer module.drop();
+    whole := device.pipeline_layout(made.name, [bindings.layout]&);
+    defer whole.drop();
     constants := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(number) }];
     pipeline := device.compute_pipeline(.{
         .label = made.name,
@@ -102,18 +318,43 @@ kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
         .module = module,
         .constants = constants&[..] if checks else std.mem.empty(gpu.Constant),
     });
-    return .{ .device = device, .pipeline = pipeline, .layout = layout, .size = made.size, .checks = checks };
+    return .{ .pipeline = pipeline, .bindings = bindings, .size = made.size };
+};
+
+// wgpu 29 counts the layers of a texture array wrong on Direct3D 12: for a
+// sampled texture it answers how many mip levels there are, and for a
+// storage texture it writes HLSL that doesn't compile (gpu.backend's
+// `miscounts_layers`). So there `bind` tells the shader: `nox_layers`, the
+// binding after the others, has a number for each of them, and this is the
+// shader's WGSL with each `textureNumLayers(photos)` read from it.
+told_layers := proc(wgsl: *str, bindings: u32, group: u32, at: u32) -> Result(AllocError, String) {
+    a := std.heap.allocator;
+    out := try String.from(a, wgsl);
+    for n: u32 in 0..bindings {
+        start := try f"@binding({n}) var ".allocate(a);
+        defer a.free(start);
+        found := wgsl.index_of(start)? orelse continue;    // (`var<storage>`, a buffer)
+        rest := wgsl.part(found + start.len, wgsl.len);
+        name := rest.part(0, rest.index_of(":"&)? orelse continue);
+        asked := try f"textureNumLayers({name})".allocate(a);
+        defer a.free(asked);
+        told := try f"nox_layers[{n / 4}][{n % 4}]".allocate(a);
+        defer a.free(told);
+        try out mut&.replace(a, asked, told);
+    }
+    try out mut&.print(a, f"@group({group}) @binding({at}) var<uniform> nox_layers: array<vec4<u32>, {(bindings + 3) / 4}>;\n");
+    return out;
 };
 
 // ------------------------------------------------------------ faults
 
-// The kernels of the program, by number (1 the first `kernel` made): a
-// fault record names one.
-Known := struct { number: u32 = 0, name: *str = ""&, checks: *str = ""&, next: ?*mut Known = null };
+// The kernels and shaders of the program, by number (1 the first one made):
+// a fault record names one.
+Known := struct { number: u32 = 0, stage: FaultStage = .kernel, name: *str = ""&, checks: *str = ""&, next: ?*mut Known = null };
 static kernels: ?*mut Known = null;
 static kernel_count: u32 = 0;
 
-// Each device's fault record, made for its first kernel with checks.
+// Each device's fault record, made for its first kernel or shader with checks.
 Record := struct { device: gpu.Device, buffer: gpu.Buffer };
 static records: [32]?Record = [null].repeat(32);
 static tables: std.atomic.SpinLock = .{ };
@@ -132,12 +373,12 @@ unlock := proc() {
     }
 };
 
-know := proc(known: *mut Known, name: *str, checks: *str) -> u32 {
+know := proc(known: *mut Known, stage: FaultStage, name: *str, checks: *str) -> u32 {
     lock();
     defer unlock();
     if known*.number == 0 {
         kernel_count += 1;
-        known* = .{ .number = kernel_count, .name = name, .checks = checks, .next = kernels };
+        known* = .{ .number = kernel_count, .stage = stage, .name = name, .checks = checks, .next = kernels };
         kernels = known;
     }
     return known*.number;
@@ -184,18 +425,35 @@ forget := proc(device: gpu.Device) {
     }
 };
 
-// A check that failed in a kernel: the first one since the last look.
+// What a check failed in.
+FaultStage := union { kernel:, vertex:, fragment: };
+
+// A check that failed in a kernel or shader written in Nox: the first one
+// since the last look.
 KernelFault := struct {
-    kernel: *str,                        // the kernel's name
+    kernel: *str,                        // the kernel's or shader's name
+    stage: FaultStage,
     place: *str,                         // of the check in the source: "src/sim.nox:12:9"
     what: *str,                          // "index out of bounds"
-    id: Vec(3, u32),                     // the invocation (`at.global`)
+    id: Vec(3, u32),                     // the invocation (`at.global`); the vertex and the instance; or the pixel
     count: u32,                          // how many invocations failed a check
 };
 
-KernelFault.format := proc(this: *Self, out: *mut Formatter) {
+// In words: `f"{fault&.fmt()}"` is "src/sim.nox:12:9: index out of bounds
+// in kernel 'move' (invocation 1000, 0, 0; 23 more failed)".
+KernelFault.fmt := proc(this: *Self) -> Format {
+    return Format.from(this, write_fault&);
+};
+
+write_fault := proc(this: *KernelFault, out: *mut Formatter) {
     others := this*.count - 1;
-    out.print(f"{this*.place}: {this*.what} in kernel '{this*.kernel}' (invocation {this*.id.x}, {this*.id.y}, {this*.id.z}");
+    id := this*.id;
+    out.print(f"{this*.place}: {this*.what} in ");
+    switch this*.stage {
+        .kernel do { out.print(f"kernel '{this*.kernel}' (invocation {id.x}, {id.y}, {id.z}") }
+        .vertex do { out.print(f"vertex shader '{this*.kernel}' (vertex {id.x}, instance {id.y}") }
+        .fragment do { out.print(f"fragment shader '{this*.kernel}' (pixel {id.x}, {id.y}") }
+    }
     if others > 0 {
         out.print(f"; {others} more failed");
     }
@@ -217,13 +475,14 @@ fault := proc(device: gpu.Device, s: std.Stream) -> Result(gpu.Error, ?KernelFau
     if words[0] == 0 {
         return null;
     }
-    found := KernelFault{ .kernel = ""&, .place = ""&, .what = ""&, .id = [words[3], words[4], words[5]], .count = words[0] };
+    found := KernelFault{ .kernel = ""&, .stage = .kernel, .place = ""&, .what = ""&, .id = [words[3], words[4], words[5]], .count = words[0] };
     lock();
     defer unlock();
     at := kernels;
     while at? => k: {
         if k*.number == words[1] {
             found.kernel = k*.name;
+            found.stage = k*.stage;
             lines := k*.checks.split("\n"&);
             for _ in 1..words[2] {
                 _ = lines mut&.next();

@@ -10,6 +10,7 @@
 // $WGPU an unpacked release.
 std := import("std.nox");
 using std.prelude;
+builtin := import("builtin");
 gpu := import("gpu.nox");
 w := import("webgpu/wgpu.h");
 Stream := std.Stream;
@@ -24,6 +25,8 @@ export {
     Buffer,
     Texture,
     TextureView,
+    view_layers,
+    miscounts_layers,
     Sampler,
     ShaderModule,
     BindGroupLayout,
@@ -181,7 +184,7 @@ Queue := w.WGPUQueue;
 Buffer := w.WGPUBuffer;
 Texture := w.WGPUTexture;
 TextureView := w.WGPUTextureView;
-Sampler := w.WGPUSampler;
+Sampler := usize;                        // a WGPUSampler (`builtin.gpu.Sampler`)
 ExternalTexture := w.WGPUExternalTexture;
 ShaderModule := w.WGPUShaderModule;
 BindGroupLayout := w.WGPUBindGroupLayout;
@@ -295,6 +298,7 @@ answer := proc(user: ?[*mut]u8, ok: bool, value: usize) {
 // instructions at a time, never across a call into wgpu).
 static instances: [8]Instance = [null].repeat(8);
 static devices: [32]Device = [null].repeat(32);
+static device_backends: [32]gpu.Backend = undefined;
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
 static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
 static tables: std.atomic.SpinLock = .{ };
@@ -644,10 +648,17 @@ set_lost := proc(i: usize, state: u32, message: *str) {
 };
 
 adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Result(gpu.Error, Device) {
-    features: [32]w.WGPUFeatureName = undefined;
-    assert(options*.features.len <= features.len);
-    for f: in options*.features, out: in features mut&[0..options*.features.len] {
+    features: [40]w.WGPUFeatureName = undefined;
+    count := options*.features.len;
+    assert(count < features.len);
+    writes := builtin.mode == .debug or builtin.mode == .safe;
+    for f: in options*.features, out: in features mut&[0..count] {
         out* = FEATURE[gpu.Feature.tag_of(f*)];
+        writes = writes and f* != .vertex_writable_storage;
+    }
+    if writes and adapter_has(a, .vertex_writable_storage) {
+        features[count] = FEATURE[gpu.Feature.tag_of(.vertex_writable_storage)];
+        count += 1;
     }
     // the device's place in `devices`, for its count of errors (kept for
     // it from here on)
@@ -666,7 +677,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     lost_states[index] mut&.store(NOT_LOST, .relaxed);
     desc := std.mem.zeroes(w.WGPUDeviceDescriptor);
     desc.label = view(options*.label);
-    desc.requiredFeatureCount = options*.features.len;
+    desc.requiredFeatureCount = count;
     desc.requiredFeatures = features[&];
     limits := std.mem.zeroes(w.WGPULimits);
     native := std.mem.zeroes(w.WGPUNativeLimits);
@@ -694,6 +705,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
             device := Device.from(found);
             tables mut&.lock();
             devices[index] = device;
+            device_backends[index] = adapter_backend(a);
             tables mut&.unlock();
             return device;
         }
@@ -1111,6 +1123,22 @@ texture_view := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> TextureVie
     return w.wgpuTextureCreateView(t, v&);
 };
 
+// The layers of a view of a texture array, as WGSL counts them (whole cubes).
+view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
+    layers := desc*.layer_count? orelse w.wgpuTextureGetDepthOrArrayLayers(t) - desc*.base_layer;
+    if desc*.dimension? => d: and d == .cube_array {
+        return layers / 6;
+    }
+    return layers;
+};
+
+// Whether `textureNumLayers` is wrong on this device: wgpu 29 on Direct3D 12
+// (kernel.nox works around it; wgpu 30 has it right).
+miscounts_layers := proc(d: Device) -> bool {
+    i := device_index(d)? orelse return false;
+    return device_backends[i] == .dx12;
+};
+
 view_drop := proc(v: TextureView) {
     w.wgpuTextureViewRelease(v);
 };
@@ -1130,11 +1158,11 @@ device_sampler := proc(d: Device, desc: *gpu.SamplerDescriptor) -> Sampler {
         s.compare = COMPARE_FUNCTION[gpu.CompareFunction.tag_of(c)];
     }
     s.maxAnisotropy = desc*.anisotropy;
-    return w.wgpuDeviceCreateSampler(d, s&);
+    return usize.from(w.wgpuDeviceCreateSampler(d, s&));
 };
 
 sampler_drop := proc(s: Sampler) {
-    w.wgpuSamplerRelease(s);
+    w.wgpuSamplerRelease(w.WGPUSampler.from(s));
 };
 
 // ------------------------------------------------------------ shaders, layouts, groups
@@ -1303,7 +1331,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
                 o*.offset = r.offset;
                 o*.size = r.size? orelse WHOLE_SIZE;
             }
-            .sampler => s: do { o*.sampler = s.raw }
+            .sampler => s: do { o*.sampler = w.WGPUSampler.from(s.raw) }
             .view => v: do { o*.textureView = v.raw }
             .external do { std.panic("gpu: external textures are a page's") }
             .buffers => list: do {
@@ -1315,7 +1343,7 @@ device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entri
                 at += list.len;
             }
             .samplers => list: do {
-                for s: in list, i: usize in 0.. { handles[at + i]* = usize.from(s*.raw) }
+                for s: in list, i: usize in 0.. { handles[at + i]* = s*.raw }
                 x*.samplers = ([*]w.WGPUSampler).from(handles[at..].ptr);
                 x*.samplerCount = list.len;
                 o*.nextInChain = x*.chain mut&;
@@ -2366,6 +2394,7 @@ FEATURE := [
     w.WGPUFeatureName.from(w.WGPUNativeFeature_UniformBufferAndStorageTextureArrayNonUniformIndexing),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_ShaderF64),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_ShaderInt64),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_VertexWritableStorage),
 ];
 NO_FEATURE := w.WGPUFeatureName.from(0);
 COMPONENT := [
