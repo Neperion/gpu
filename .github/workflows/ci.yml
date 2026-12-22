@@ -120,6 +120,10 @@ jobs:
           sudo safaridriver --enable
           # in a virtual machine Safari has a graphics card only when asked
           defaults write -g WebKitAllowWebGPUOnVMs -bool true
+          # not the bundles: on many of GitHub's Macs, Apple's driver for virtual
+          # machines hangs on Metal's indirect command buffers (without a browser
+          # too), which Safari makes them from, and then runs nothing more
+          rm /tmp/pages/bundles.wasm
           node tests/page/browser.mjs safari /tmp/pages/nox.js /tmp/pages/*.wasm
 
   macos:
