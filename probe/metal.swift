@@ -1,7 +1,13 @@
 // Throwaway: does Metal itself compile and run a kernel on this Mac?
 import Metal
 let device = MTLCreateSystemDefaultDevice()!
-print("metal:", device.name)
+print("metal:", device.name, device.architecture.name, "tier", device.argumentBuffersSupport.rawValue, "unified", device.hasUnifiedMemory, "set", device.recommendedMaxWorkingSetSize, "largest", device.maxBufferLength)
+for (name, family) in [("apple", 1000), ("mac", 2000), ("common", 3000), ("metal", 5000)] {
+    var has: [Int] = []
+    for n in 1...12 { if let f = MTLGPUFamily(rawValue: family + n), device.supportsFamily(f) { has.append(n) } }
+    print("metal: family", name, has)
+}
+print("metal: timestamps", device.counterSets?.map { $0.name } as Any, "bc", device.supportsBCTextureCompression, "barycentric", device.supportsShaderBarycentricCoordinates, "threads", device.maxThreadsPerThreadgroup)
 let text = """
 #include <metal_stdlib>
 using namespace metal;
