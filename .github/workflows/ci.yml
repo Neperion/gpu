@@ -44,7 +44,7 @@ jobs:
       - name: Build Nox (from the seed for Apple silicon, there is none for Intel)
         run: |
           cd nox && mkdir -p bin && head -5 bootstrap/seed/aarch64-macos.c | cut -c1-300
-          time cc -O1 -w bootstrap/seed/aarch64-macos.c -o bin/nox0 $(sed -n '3s/.*\.c//p' bootstrap/seed/aarch64-macos.c | grep -o '\-l[a-z0-9_]*' | tr '\n' ' ')
+          time cc -std=gnu11 -fwrapv -fno-strict-aliasing -ffp-contract=off -w -O1 bootstrap/seed/aarch64-macos.c -o bin/nox0 -lm
           time bin/nox0 build compiler/nox.nox --target x86_64-macos -O safe -o bin/nox
           echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
       - name: Tests (Metal)
