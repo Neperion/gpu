@@ -134,7 +134,7 @@ and the program can ask:
 
 ```nox
 if (try device.kernel_fault(s))? => fault: {
-    println(f"{fault}");
+    println(f"{fault&.fmt()}");
 }
 ```
 

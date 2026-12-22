@@ -10,6 +10,7 @@
 // $WGPU an unpacked release.
 std := import("std.nox");
 using std.prelude;
+builtin := import("builtin");
 gpu := import("gpu.nox");
 w := import("webgpu/wgpu.h");
 Stream := std.Stream;
@@ -647,10 +648,17 @@ set_lost := proc(i: usize, state: u32, message: *str) {
 };
 
 adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Result(gpu.Error, Device) {
-    features: [32]w.WGPUFeatureName = undefined;
-    assert(options*.features.len <= features.len);
-    for f: in options*.features, out: in features mut&[0..options*.features.len] {
+    features: [40]w.WGPUFeatureName = undefined;
+    count := options*.features.len;
+    assert(count < features.len);
+    writes := builtin.mode == .debug or builtin.mode == .safe;
+    for f: in options*.features, out: in features mut&[0..count] {
         out* = FEATURE[gpu.Feature.tag_of(f*)];
+        writes = writes and f* != .vertex_writable_storage;
+    }
+    if writes and adapter_has(a, .vertex_writable_storage) {
+        features[count] = FEATURE[gpu.Feature.tag_of(.vertex_writable_storage)];
+        count += 1;
     }
     // the device's place in `devices`, for its count of errors (kept for
     // it from here on)
@@ -669,7 +677,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     lost_states[index] mut&.store(NOT_LOST, .relaxed);
     desc := std.mem.zeroes(w.WGPUDeviceDescriptor);
     desc.label = view(options*.label);
-    desc.requiredFeatureCount = options*.features.len;
+    desc.requiredFeatureCount = count;
     desc.requiredFeatures = features[&];
     limits := std.mem.zeroes(w.WGPULimits);
     native := std.mem.zeroes(w.WGPUNativeLimits);
@@ -2386,6 +2394,7 @@ FEATURE := [
     w.WGPUFeatureName.from(w.WGPUNativeFeature_UniformBufferAndStorageTextureArrayNonUniformIndexing),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_ShaderF64),
     w.WGPUFeatureName.from(w.WGPUNativeFeature_ShaderInt64),
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_VertexWritableStorage),
 ];
 NO_FEATURE := w.WGPUFeatureName.from(0);
 COMPONENT := [

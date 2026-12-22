@@ -1031,7 +1031,7 @@ Test.wrong := proc(this: *mut Self, what: Format) {
 
 Test.no_fault := proc(this: *mut Self, name: *str) -> Result(gpu.Error) {
     if (try this*.device.kernel_fault(this*.s))? => f: {
-        this.wrong(f"{name}: {f}");
+        this.wrong(f"{name}: {f&.fmt()}");
     }
     return .ok;
 };
@@ -1151,7 +1151,7 @@ main := proc() -> Result(gpu.Error) {
             try t mut&.run(faulty, nothing&, items mut&, 3);
             if (try device.kernel_fault(s))? => f: {
                 if !f.what.eq(what) or !f.kernel.eq("faulty"&) or f.id.x != 17 or f.count != 1 {
-                    t mut&.wrong(f"fault {k}: {f}, not '{what}'");
+                    t mut&.wrong(f"fault {k}: {f&.fmt()}, not '{what}'");
                 }
             } else {
                 t mut&.wrong(f"fault {k}: none");

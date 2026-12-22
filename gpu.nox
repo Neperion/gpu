@@ -43,6 +43,7 @@ impl := import("web.nox") if web else import("native.nox");
 layout := import("layout.nox");
 upload := import("upload.nox");
 kernels := import("kernel.nox");
+drawings := import("drawing.nox");
 
 export {
     Error,
@@ -94,6 +95,7 @@ export {
     // kernels: compute shaders written in Nox
     Kernel,
     KernelFault,
+    FaultStage,
     Ids,
     barrier,
     storage_barrier,
@@ -114,6 +116,18 @@ export {
     StorageTexture2d,
     StorageTexture2dArray,
     StorageTexture3d,
+    // vertex and fragment shaders written in Nox
+    Drawing,
+    DrawingOptions,
+    DrawingGroups,
+    Position,
+    Depth,
+    VertexIds,
+    PixelIds,
+    discard,
+    dpdx,
+    dpdy,
+    fwidth,
     // struct layouts checked against WGSL's
     check_layout,
     layout_difference,
@@ -231,12 +245,25 @@ mip_levels := upload.mip_levels;
 
 Kernel := kernels.Kernel;
 KernelFault := kernels.KernelFault;
+FaultStage := kernels.FaultStage;
 Ids := builtin.gpu.Ids;
 barrier := builtin.gpu.barrier;
 storage_barrier := builtin.gpu.storage_barrier;
 texture_barrier := builtin.gpu.texture_barrier;
 
-// The textures a kernel is given (`*Texture2d(f32)`, `*mut
+Drawing := drawings.Drawing;
+DrawingOptions := drawings.DrawingOptions;
+DrawingGroups := drawings.DrawingGroups;
+Position := builtin.gpu.Position;
+Depth := builtin.gpu.Depth;
+VertexIds := builtin.gpu.VertexIds;
+PixelIds := builtin.gpu.PixelIds;
+discard := builtin.gpu.discard;
+dpdx := builtin.gpu.dpdx;
+dpdy := builtin.gpu.dpdy;
+fwidth := builtin.gpu.fwidth;
+
+// The textures a kernel or shader is given (`*Texture2d(f32)`, `*mut
 // StorageTexture2d(.rgba8unorm)`); its samplers are `*Sampler`s.
 Texture1d := builtin.gpu.Texture1d;
 Texture2d := builtin.gpu.Texture2d;
@@ -515,6 +542,10 @@ Feature := union {
     // more number types in WGSL
     shader_f64:,                         // f64
     shader_int64:,                       // i64, u64 (not their atomics)
+    // a vertex shader may write to storage buffers and textures. A debug or
+    // safe build asks for it by itself where the adapter has it: the checks
+    // of vertex shaders in Nox write down what failed (`kernel_fault`)
+    vertex_writable_storage:,
 };
 
 // What an adapter must be able to do: `.core` is all of WebGPU;
@@ -1779,13 +1810,34 @@ Device.kernel := proc(self: Self, k: compl) -> Kernel(k.type) {
     return kernels.kernel(self, k);
 };
 
-// The first check that failed in a kernel (an index out of bounds, an
-// integer overflow, ...) since the last call, or null. The invocation it
+// The first check that failed in a kernel or shader written in Nox (an index
+// out of bounds, an integer overflow, ...) since the last call, or null. The invocation it
 // failed in writes nothing more; the program goes on, so ask when the
 // results matter, once the commands are submitted. It waits for the GPU;
 // in a `-O fast` build there are no checks, and nothing to wait for.
 Device.kernel_fault := proc(self: Self, s: std.Stream) -> Result(Error, ?KernelFault) {
     return kernels.fault(self, s);
+};
+
+// A vertex and a fragment shader written in Nox, ready to draw with on this
+// device:
+//
+//   Corner := struct { place: gpu.Position, uv: Vec(2, f32) };
+//
+//   place := proc.vertex(camera: *Camera, quad: Quad) -> Corner { ... };
+//   shade := proc.fragment(photo: *gpu.Texture2d(f32), smooth: *gpu.Sampler, at: Corner) -> Vec(4, f32) {
+//       return photo.sample(smooth, at.uv);
+//   };
+//
+//   quads := device.drawing(place, shade, .{ .targets = [.{ .format = .rgba8unorm }]& });
+//   groups := quads.bind((camera,), (photo_view, smooth));   // what each points to, in order
+//   pass.use(quads, groups, (corners,));                     // a vertex buffer for each value `place` takes
+//   pass.draw(6);
+//
+// The fragment shader takes what the vertex shader returns. The compiler
+// writes both as WGSL, with a debug or safe build's checks (`kernel_fault`).
+Device.drawing := proc(self: Self, vertex: compl, fragment: compl, options: DrawingOptions) -> Drawing(vertex.type, fragment.type) {
+    return drawings.drawing(self, vertex, fragment, options);
 };
 
 // ------------------------------------------------------------ pipelines
@@ -2229,6 +2281,15 @@ CommandEncoder.render_pass := proc(self: Self, d: RenderPassDescriptor) -> Rende
     return .{ .raw = impl.encoder_render_pass(self.raw, d&) };
 };
 
+// Draws with a vertex and a fragment shader written in Nox from here on:
+// `groups` is what they point to (`Drawing.bind`), `vertices` a tuple with
+// a `Buffer` or `BufferRange` for each value the vertex shader takes.
+with V: type, F: type, X: type {
+    RenderPass.use := proc(self: Self, drawing: Drawing(V, F), groups: DrawingGroups, vertices: X) {
+        drawings.use(self, drawing, groups, vertices);
+    };
+}
+
 RenderPass.set_pipeline := proc(self: Self, pipeline: RenderPipeline) {
     impl.render_set_pipeline(self.raw, pipeline.raw);
 };
@@ -2632,6 +2693,13 @@ RenderBundle := struct { raw: impl.RenderBundle };
 Device.bundle_encoder := proc(self: Self, d: RenderBundleDescriptor) -> RenderBundleEncoder {
     return .{ .raw = impl.device_bundle_encoder(self.raw, d&) };
 };
+
+// (as `RenderPass.use`)
+with V: type, F: type, X: type {
+    RenderBundleEncoder.use := proc(self: Self, drawing: Drawing(V, F), groups: DrawingGroups, vertices: X) {
+        drawings.use(self, drawing, groups, vertices);
+    };
+}
 
 RenderBundleEncoder.set_pipeline := proc(self: Self, pipeline: RenderPipeline) {
     impl.bundle_set_pipeline(self.raw, pipeline.raw);
