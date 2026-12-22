@@ -116,6 +116,32 @@ export {
     StorageTexture2d,
     StorageTexture2dArray,
     StorageTexture3d,
+    // what the invocations of a kernel or a fragment shader that run together share
+    SubgroupIds,
+    subgroup_add,
+    subgroup_mul,
+    subgroup_min,
+    subgroup_max,
+    subgroup_and,
+    subgroup_or,
+    subgroup_xor,
+    subgroup_exclusive_add,
+    subgroup_exclusive_mul,
+    subgroup_inclusive_add,
+    subgroup_inclusive_mul,
+    subgroup_all,
+    subgroup_any,
+    subgroup_ballot,
+    subgroup_broadcast,
+    subgroup_broadcast_first,
+    subgroup_shuffle,
+    subgroup_shuffle_xor,
+    subgroup_shuffle_up,
+    subgroup_shuffle_down,
+    quad_broadcast,
+    quad_swap_x,
+    quad_swap_y,
+    quad_swap_diagonal,
     // vertex and fragment shaders written in Nox
     Drawing,
     DrawingOptions,
@@ -250,6 +276,33 @@ Ids := builtin.gpu.Ids;
 barrier := builtin.gpu.barrier;
 storage_barrier := builtin.gpu.storage_barrier;
 texture_barrier := builtin.gpu.texture_barrier;
+
+// Subgroups (`Feature.subgroups`; lib/builtin/gpu.nox says what each does).
+SubgroupIds := builtin.gpu.SubgroupIds;
+subgroup_add := builtin.gpu.subgroup_add;
+subgroup_mul := builtin.gpu.subgroup_mul;
+subgroup_min := builtin.gpu.subgroup_min;
+subgroup_max := builtin.gpu.subgroup_max;
+subgroup_and := builtin.gpu.subgroup_and;
+subgroup_or := builtin.gpu.subgroup_or;
+subgroup_xor := builtin.gpu.subgroup_xor;
+subgroup_exclusive_add := builtin.gpu.subgroup_exclusive_add;
+subgroup_exclusive_mul := builtin.gpu.subgroup_exclusive_mul;
+subgroup_inclusive_add := builtin.gpu.subgroup_inclusive_add;
+subgroup_inclusive_mul := builtin.gpu.subgroup_inclusive_mul;
+subgroup_all := builtin.gpu.subgroup_all;
+subgroup_any := builtin.gpu.subgroup_any;
+subgroup_ballot := builtin.gpu.subgroup_ballot;
+subgroup_broadcast := builtin.gpu.subgroup_broadcast;
+subgroup_broadcast_first := builtin.gpu.subgroup_broadcast_first;
+subgroup_shuffle := builtin.gpu.subgroup_shuffle;
+subgroup_shuffle_xor := builtin.gpu.subgroup_shuffle_xor;
+subgroup_shuffle_up := builtin.gpu.subgroup_shuffle_up;
+subgroup_shuffle_down := builtin.gpu.subgroup_shuffle_down;
+quad_broadcast := builtin.gpu.quad_broadcast;
+quad_swap_x := builtin.gpu.quad_swap_x;
+quad_swap_y := builtin.gpu.quad_swap_y;
+quad_swap_diagonal := builtin.gpu.quad_swap_diagonal;
 
 Drawing := drawings.Drawing;
 DrawingOptions := drawings.DrawingOptions;
@@ -1181,7 +1234,8 @@ ExternalTextureDescriptor := struct {
 // again for each frame: from a video element it holds only until the
 // page's current task ends (the program waits, a frame is drawn), from
 // a VideoFrame until that frame is closed. A page's only.
-ExternalTexture := struct { raw: impl.ExternalTexture };
+// (A kernel or shader takes one as a `*ExternalTexture`.)
+ExternalTexture := builtin.gpu.ExternalTexture;
 
 Device.external_texture := proc(self: Self, desc: ExternalTextureDescriptor) -> ExternalTexture {
     return .{ .raw = impl.device_external_texture(self.raw, desc&) };

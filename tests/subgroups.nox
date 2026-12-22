@@ -1,0 +1,399 @@
+// What the invocations of a subgroup share (`gpu.subgroup_add` and the
+// rest), in a kernel and in a fragment shader, against the same worked out
+// on the CPU from what each invocation had. Skipped where the device has
+// no subgroups.
+//
+//   nox run tests/subgroups.nox [-- vulkan]
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+
+ITEMS := 256;
+GROUP := 64;
+SIZE := 32;
+
+// What an invocation found out.
+Seen := struct {
+    ballot: Vec(4, u32),
+    pair: Vec(2, i32),
+    real: f32,
+    key: u32,                    // the smallest global id in its subgroup
+    index: u32,
+    size: u32,
+    sum: u32,
+    product: u32,
+    least: u32,
+    most: u32,
+    both: u32,
+    either: u32,
+    odd: u32,
+    before: u32,
+    upto: u32,
+    before_product: u32,
+    upto_product: u32,
+    third: u32,
+    first: u32,
+    far: u32,
+    twin: u32,
+    previous: u32,
+    next: u32,
+    quad: Vec(4, u32),
+    some: u32,                   // of those that got into an `if`
+    all: u32,
+    any: u32,
+    late: u32,                   // `subgroup_any` after an `and`
+};
+
+share := proc.kernel(GROUP)(data: *[]u32, out: *mut []Seen, id: gpu.Ids, sub: gpu.SubgroupIds) {
+    i := id.global.x;
+    x := data[i]*;
+    small := x % 3 + 1;
+    seen: Seen = std.mem.zeroes(Seen);
+    seen.key = gpu.subgroup_min(i);
+    seen.index = sub.index;
+    seen.size = sub.size;
+    seen.sum = gpu.subgroup_add(x);
+    seen.product = gpu.subgroup_mul(1 + x % 2 if sub.index < 16 else 1);
+    seen.least = gpu.subgroup_min(x);
+    seen.most = gpu.subgroup_max(x);
+    seen.both = gpu.subgroup_and(x | 0xf0);
+    seen.either = gpu.subgroup_or(x);
+    seen.odd = gpu.subgroup_xor(x);
+    seen.before = gpu.subgroup_exclusive_add(x);
+    seen.upto = gpu.subgroup_inclusive_add(x);
+    seen.before_product = gpu.subgroup_exclusive_mul(small if sub.index < 16 else 1);
+    seen.upto_product = gpu.subgroup_inclusive_mul(small if sub.index < 16 else 1);
+    seen.third = gpu.subgroup_broadcast(x, 2);
+    seen.first = gpu.subgroup_broadcast_first(x);
+    seen.far = gpu.subgroup_shuffle(x, sub.size - 1 - sub.index);
+    seen.twin = gpu.subgroup_shuffle_xor(x, 1);
+    seen.previous = gpu.subgroup_shuffle_up(x, 1);
+    seen.next = gpu.subgroup_shuffle_down(x, 1);
+    pair: Vec(2, i32) = [i32.from(x), -i32.from(i)];
+    seen.pair = gpu.subgroup_add(pair);
+    seen.real = gpu.subgroup_add(f32.from(x) * 0.5);
+    seen.quad = [gpu.quad_broadcast(sub.index, 2), gpu.quad_swap_x(sub.index), gpu.quad_swap_y(sub.index), gpu.quad_swap_diagonal(sub.index)];
+    seen.ballot = gpu.subgroup_ballot(x % 2 == 1);
+    one: u32 = 1;
+    if x % 2 == 1 {
+        seen.some = gpu.subgroup_add(one);
+    }
+    seen.all = 1 if gpu.subgroup_all(x < 990) else 0;
+    seen.any = 1 if gpu.subgroup_any(x >= 990) else 0;
+    seen.late = 1 if x % 2 == 1 and gpu.subgroup_any(x % 5 == 0) else 0;
+    out[i]* = seen;
+};
+
+// A procedure that shares: the index of each odd item among the odd ones
+// of its workgroup, by subgroups that take turns at the count.
+static.group taken: u32;
+
+place_of := proc(taken: *mut u32, is_mine: bool) -> u32 {
+    mine: u32 = 1 if is_mine else 0;
+    all := gpu.subgroup_add(mine);
+    start: u32 = 0;
+    one: u32 = 1;
+    if gpu.subgroup_inclusive_add(one) == 1 {
+        start = builtin.atomic_rmw(taken, .add, all, .relaxed);
+    }
+    return gpu.subgroup_broadcast_first(start) + gpu.subgroup_exclusive_add(mine);
+};
+
+pack := proc.kernel(GROUP)(data: *[]u32, out: *mut []u32, id: gpu.Ids) {
+    // (Chrome's software GPU, in a kernel without a barrier, gives each
+    // subgroup workgroup memory of its own)
+    gpu.barrier();
+    x := data[id.global.x]*;
+    at := place_of(taken mut&, x % 2 == 1);
+    if x % 2 == 1 {
+        out[id.group.x * GROUP + at]* = x;
+    }
+};
+
+cover := proc.vertex(ids: gpu.VertexIds) -> gpu.Position {
+    return .{ .x = f32.from(ids.vertex % 2) * 4 - 1, .y = f32.from(ids.vertex / 2) * 4 - 1 };
+};
+
+// Pixels: what the quad's others have.
+beside := proc.fragment(at: gpu.Position, sub: gpu.SubgroupIds) -> Vec(4, f32) {
+    x := gpu.quad_swap_x(at.x) - at.x;
+    y := gpu.quad_swap_y(at.y) - at.y;
+    across := gpu.quad_swap_diagonal(at.x + at.y * 100) - at.x - at.y * 100;
+    right := x == 1 and u32.from(at.x) % 2 == 0 or x == -1 and u32.from(at.x) % 2 == 1;
+    below := y == 1 and u32.from(at.y) % 2 == 0 or y == -1 and u32.from(at.y) % 2 == 1;
+    known := gpu.subgroup_max(sub.index) < sub.size;
+    color := Vec(4, f32).splat(1);
+    if !right {
+        color.x = 0;
+    }
+    if !below {
+        color.y = 0;
+    }
+    if across != x + y * 100 {
+        color.z = 0;
+    }
+    if !known {
+        color.w = 0;
+    }
+    return color;
+};
+
+Test := struct { device: gpu.Device, s: std.Stream, failed: u32 = 0 };
+
+Test.wrong := proc(this: *mut Self, what: Format) {
+    this*.failed += 1;
+    if this*.failed <= 20 {
+        println(f"wrong: {what}");
+    }
+};
+
+with T: type {
+    Test.read := proc(this: *mut Self, from: gpu.Buffer, out: *mut []T) -> Result(gpu.Error) {
+        size := u64.from(out.len * T.size);
+        back := this*.device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer back.drop();
+        encoder := this*.device.encoder();
+        encoder.copy_buffer_to_buffer(from, 0, back, 0, size);
+        this*.device.queue.submit([encoder.finish()]&);
+        try back.map(this*.s, .read);
+        back.read(0, std.mem.mut_bytes_of(out));
+        back.unmap();
+        return .ok;
+    };
+}
+
+Test.is := proc(this: *mut Self, i: usize, what: *str, got: u32, want: u32) {
+    if got != want {
+        this.wrong(f"invocation {i}, {what}: {got}, not {want}");
+    }
+};
+
+// What `share` gave, against what the members of each subgroup had.
+Test.check := proc(this: *mut Self, data: *[ITEMS]u32, seen: *[ITEMS]Seen) {
+    for s: in seen, i: usize in 0.. {
+        // its subgroup, by index
+        members: [128]?usize = [null].repeat(128);
+        count: u32 = 0;
+        for other: in seen, k: usize in 0.. {
+            if other*.key == s*.key {
+                if other*.index >= s*.size or members[other*.index] != null {
+                    this.wrong(f"invocation {k}: index {other*.index} of {s*.size}");
+                    return;
+                }
+                members[other*.index] = k;
+                count += 1;
+            }
+        }
+        if i == 0 {
+            println(f"subgroups of {s*.size}, {count} in the first");
+        }
+        sum: u32 = 0;
+        product: u32 = 1;
+        least: u32 = u32.max;
+        most: u32 = 0;
+        both: u32 = u32.max;
+        either: u32 = 0;
+        odd: u32 = 0;
+        some: u32 = 0;
+        five := false;
+        big := false;
+        first: ?u32 = null;
+        minus: i32 = 0;
+        ballot: [4]u32 = [0, 0, 0, 0];
+        for m: in members&, at: u32 in 0.. {
+            k := m*? orelse continue;
+            x := data[k]*;
+            small := x % 3 + 1 if at < 16 else 1;
+            if k == i {
+                this.is(i, "before"&, s*.before, sum);
+                this.is(i, "upto"&, s*.upto, sum + x);
+                want: u32 = 1;
+                for other: in members&[..usize.from(at)] {
+                    if other*? => o: {
+                        want *= data[o]* % 3 + 1 if seen[o]*.index < 16 else 1;
+                    }
+                }
+                this.is(i, "before_product"&, s*.before_product, want);
+                this.is(i, "upto_product"&, s*.upto_product, want * small);
+            }
+            sum += x;
+            product *= 1 + x % 2 if at < 16 else 1;
+            least = std.math.min(least, x);
+            most = std.math.max(most, x);
+            both &= x | 0xf0;
+            either |= x;
+            odd ^= x;
+            minus -= i32.from(k);
+            if x % 2 == 1 {
+                some += 1;
+                five = five or x % 5 == 0;
+                ballot[at / 32] |= u32.from(1) << (at % 32);
+            }
+            big = big or x >= 990;
+            if first == null {
+                first = x;
+            }
+        }
+        this.is(i, "sum"&, s*.sum, sum);
+        this.is(i, "product"&, s*.product, product);
+        this.is(i, "least"&, s*.least, least);
+        this.is(i, "most"&, s*.most, most);
+        this.is(i, "both"&, s*.both, both);
+        this.is(i, "either"&, s*.either, either);
+        this.is(i, "odd"&, s*.odd, odd);
+        this.is(i, "first"&, s*.first, first?);
+        this.is(i, "all"&, s*.all, 0 if big else 1);
+        this.is(i, "any"&, s*.any, 1 if big else 0);
+        mine := data[i]* % 2 == 1;
+        this.is(i, "some"&, s*.some, some if mine else 0);
+        this.is(i, "late"&, s*.late, 1 if mine and five else 0);
+        if s*.pair.x != i32.from(sum) or s*.pair.y != minus {
+            this.wrong(f"invocation {i}, pair: {s*.pair.x} {s*.pair.y}, not {sum} {minus}");
+        }
+        if s*.real != f32.from(sum) * 0.5 {
+            this.wrong(f"invocation {i}, real: {s*.real}, not {f32.from(sum) * 0.5}");
+        }
+        for k: usize in 0..4 {
+            this.is(i, "ballot"&, s*.ballot[k], ballot[k]);
+        }
+        // those that name another invocation, where it is there
+        at := s*.index;
+        for what: in ["third"&, "far"&, "twin"&, "previous"&, "next"&], got: in [s*.third, s*.far, s*.twin, s*.previous, s*.next], from: in [2, s*.size - 1 - at, at ^ 1, u32.wrapping.sub(at, 1), at + 1] {
+            if from < 128 and from < s*.size and members[from] != null {
+                this.is(i, what, got, data[members[from]?]*);
+            }
+        }
+        if s*.size >= 4 and count == s*.size {
+            for what: in ["quad_broadcast"&, "quad_swap_x"&, "quad_swap_y"&, "quad_swap_diagonal"&], k: usize in 0.., from: in [at / 4 * 4 + 2, at ^ 1, at ^ 2, at ^ 3] {
+                this.is(i, what, s*.quad[k], from);
+            }
+        }
+    }
+};
+
+Test.shared := proc(this: *mut Self) -> Result(gpu.Error) {
+    device := this*.device;
+    random := std.random.Xoshiro256.new(11);
+    data: [ITEMS]u32 = undefined;
+    for x: in data mut& {
+        x* = u32.truncate(random mut&.next() % 1000);
+    }
+    numbers := device.buffer_with("data"&, .{ .storage = true }, std.mem.bytes_of(data&[..]));
+    defer numbers.drop();
+    out := device.buffer(.{ .label = "seen"&, .size = ITEMS * Seen.size, .usage = .{ .storage = true, .copy_src = true } });
+    defer out.drop();
+    kernel := device.kernel(share);
+    defer kernel.drop();
+    group := kernel.bind((numbers, out));
+    defer group.drop();
+    packed := device.buffer(.{ .label = "packed"&, .size = ITEMS * 4, .usage = .{ .storage = true, .copy_src = true } });
+    defer packed.drop();
+    packing := device.kernel(pack);
+    defer packing.drop();
+    pack_group := packing.bind((numbers, packed));
+    defer pack_group.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.run(kernel, group, ITEMS / GROUP);
+    pass.run(packing, pack_group, ITEMS / GROUP);
+    pass.end();
+    device.queue.submit([encoder.finish()]&);
+    seen: [ITEMS]Seen = undefined;
+    try this.read(out, seen mut&[..]);
+    this.check(data&, seen&);
+
+    // each workgroup's odd items, in some order, then zeros
+    rows: [ITEMS]u32 = undefined;
+    try this.read(packed, rows mut&[..]);
+    for g: usize in 0..ITEMS / GROUP {
+        count: usize = 0;
+        sum: u32 = 0;
+        for x: in data&[g * GROUP..(g + 1) * GROUP] {
+            if x* % 2 == 1 {
+                count += 1;
+                sum += x*;
+            }
+        }
+        for x: in rows&[g * GROUP..(g + 1) * GROUP], k: usize in 0.. {
+            if (x* % 2 == 1) != (k < count) {
+                this.wrong(f"packed: item {k} of group {g} is {x*}, with {count} odd ones");
+            }
+            sum = u32.wrapping.sub(sum, x*);
+        }
+        if sum != 0 {
+            this.wrong(f"packed: group {g} has other items");
+        }
+    }
+    if (try device.kernel_fault(this*.s))? => f: {
+        this.wrong(f"a fault: {f&.fmt()}");
+    }
+    return .ok;
+};
+
+Test.pixels := proc(this: *mut Self) -> Result(gpu.Error) {
+    device := this*.device;
+    target := device.texture(.{ .label = "target"&, .size = .{ .width = SIZE, .height = SIZE }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer target.drop();
+    drawing := device.drawing(cover, beside, .{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& });
+    defer drawing.drop();
+    groups := drawing.bind((), ());
+    defer groups.drop();
+    row: u32 = 256;
+    rows := device.buffer(.{ .label = "rows"&, .size = row * SIZE, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer rows.drop();
+    encoder := device.encoder();
+    pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = target.view(), .clear = .{ } }]& });
+    pass.use(drawing, groups, ());
+    pass.draw(3);
+    pass.end();
+    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = rows, .bytes_per_row = row, .rows_per_image = SIZE }, .{ .width = SIZE, .height = SIZE });
+    device.queue.submit([encoder.finish()]&);
+    try rows.map(this*.s, .read);
+    for y: u32 in 0..SIZE {
+        got: [SIZE][4]u8 = undefined;
+        rows.read(y * row, std.mem.mut_bytes_of(got mut&[..]));
+        for p: in got&, x: u32 in 0.. {
+            if p* != [255, 255, 255, 255] {
+                this.wrong(f"pixel {x} {y}: {p*#d}");
+            }
+        }
+    }
+    rows.unmap();
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    for a: in std.process.args() {
+        for v: in gpu.Backend.variants {
+            if (*str).from(a*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
+    if !adapter.has(.subgroups) {
+        println("no subgroups here: skipped");
+        return .ok;
+    }
+    device := try adapter.device(s, .{ .label = "test"&, .features = [gpu.Feature{ .subgroups }]& });
+    defer device.drop();
+    t := Test{ .device = device, .s = s };
+    try t mut&.shared();
+    try t mut&.pixels();
+    if t.failed > 0 or device.errors() > 0 {
+        println(f"{t.failed} wrong, errors: {device.errors()}");
+        return .map_failed;
+    }
+    println("subgroups: as they should be");
+    return .ok;
+};

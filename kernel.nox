@@ -53,6 +53,11 @@ is_sampler := proc(P: type) -> compl bool {
     return P.kind == .pointer and P.child == gpu.Sampler;
 };
 
+// Whether it is a frame of a page's video.
+is_external := proc(P: type) -> compl bool {
+    return P.kind == .pointer and P.child == gpu.ExternalTexture;
+};
+
 // Whether what `bind` is given fits the bindings of a kernel or shader of
 // type `K`: a tuple with one for each, or an array of buffers when they are
 // all buffers.
@@ -64,7 +69,7 @@ fits := proc(K: type, X: type) -> compl bool {
             return false;
         }
         for P: in K.params {
-            if is_texture(P) or is_sampler(P) {
+            if is_texture(P) or is_sampler(P) or is_external(P) {
                 return false;
             }
         }
@@ -92,6 +97,8 @@ fits_one := proc(P: type, G: type) -> compl bool {
         return G == gpu.TextureView;
     } else if is_sampler(P) {
         return G == gpu.Sampler;
+    } else if is_external(P) {
+        return G == gpu.ExternalTexture;
     } else {
         return G == gpu.Buffer or G == gpu.BufferRange;
     }
@@ -164,7 +171,7 @@ with K: type {
 }
 
 with K: type, X: type {
-    require(fits(K, X), "`bind` takes a tuple with an item for each parameter of the kernel or shader that is a pointer: a `gpu.TextureView` for a texture, a `gpu.Sampler` for a sampler, a `gpu.Buffer` or `gpu.BufferRange` for a buffer (`bind((view, sampler, buffer))`), or `[a, b]&` when they are all buffers");
+    require(fits(K, X), "`bind` takes a tuple with an item for each parameter of the kernel or shader that is a pointer: a `gpu.TextureView` for a texture, a `gpu.Sampler` for a sampler, a `gpu.ExternalTexture` for a video's frame, a `gpu.Buffer` or `gpu.BufferRange` for a buffer (`bind((view, sampler, buffer))`), or `[a, b]&` when they are all buffers");
 
     // What it works on, in the order of its parameters (the ids are not
     // one): `bind((photo_view, smooth, sizes))`, or `bind([a, b]&)` when
@@ -185,6 +192,8 @@ with K: type, X: type {
                     entries[k] = gpu.BindGroupEntry.view(k, f.get(items));
                 } else if f.value_type == gpu.Sampler {
                     entries[k] = gpu.BindGroupEntry.sampler(k, f.get(items));
+                } else if f.value_type == gpu.ExternalTexture {
+                    entries[k] = gpu.BindGroupEntry.external(k, f.get(items));
                 } else if f.value_type == gpu.Buffer {
                     entries[k] = gpu.BindGroupEntry.buffer(k, f.get(items));
                 } else {
@@ -201,6 +210,8 @@ with K: type, X: type {
 layout_of := proc(P: type, use: builtin.gpu.Use) -> gpu.BindingLayout {
     if is_sampler(P) {
         return .{ .sampler = .comparison if use == .compare else .non_filtering if use == .nearest else .filtering };
+    } else if is_external(P) {
+        return .external_texture;
     } else if is_texture(P) {
         t := P.child.layout();
         dimension := dimension_of(t.dimension);

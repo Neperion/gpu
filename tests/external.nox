@@ -1,6 +1,7 @@
 // A page's pictures on the GPU: a canvas copied into a texture
 // (`queue.copy_external_image`, also flipped), and a VideoFrame of it
-// read as an external texture by a compute shader (`texture_external`).
+// read as an external texture by a compute shader (`texture_external`),
+// one in WGSL and one in Nox.
 // The page's pictures come from tests/page/chrome.mjs; elsewhere (the
 // desktop, Deno) it is skipped.
 std := import("std.nox");
@@ -9,6 +10,29 @@ gpu := import("../gpu.nox");
 page := import("external_page.nox") if gpu.has_external else import("external_none.nox");
 
 SHADER := "@group(0) @binding(0) var picture: texture_external;\n@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n@compute @workgroup_size(4, 4)\nfn main(@builtin(global_invocation_id) id: vec3u) {\n    out[id.y * 4u + id.x] = pack4x8unorm(textureLoad(picture, id.xy));\n}\n";
+
+// The same in Nox: each texel read, then sampled in its middle, and
+// whether there is none past the edge.
+packed := proc(c: Vec(4, f32)) -> u32 {
+    all: u32 = 0;
+    for k: u32 in 0..4 {
+        all |= u32.from(c[k] * 255 + 0.5) << (8 * k);
+    }
+    return all;
+};
+
+copy_frame := proc.kernel(4, 4)(picture: *gpu.ExternalTexture, smooth: *gpu.Sampler, out: *mut []u32, id: gpu.Ids) {
+    at: Vec(2, u32) = [id.global.x, id.global.y];
+    size := picture.size();
+    color := picture.load(at)? orelse return;
+    i := at.y * size.x + at.x;
+    out[i]* = packed(color);
+    middle: Vec(2, f32) = [(f32.from(at.x) + 0.5) / f32.from(size.x), (f32.from(at.y) + 0.5) / f32.from(size.y)];
+    out[16 + i]* = packed(picture.sample(smooth, middle));
+    if i == 0 {
+        out[32]* = 1 if picture.load([size.x, 0]) == null and picture.load([0, size.y]) == null else 0;
+    }
+};
 
 // The canvas's texel (x, y), packed as rgba8unorm bytes (r lowest).
 expected := proc(x: u32, y: u32) -> u32 {
@@ -113,6 +137,44 @@ main := proc() -> Result(gpu.Error) {
         }
     }
     println(f"a video frame read as an external texture, errors: {device.errors()}");
+
+    // the same with the kernel
+    kernel := device.kernel(copy_frame);
+    defer kernel.drop();
+    smooth := device.sampler(.{ .mag = .linear, .min = .linear });
+    defer smooth.drop();
+    found := device.buffer(.{ .size = 33 * 4, .usage = .{ .storage = true, .copy_src = true } });
+    defer found.drop();
+    found_back := device.buffer(.{ .size = 33 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer found_back.drop();
+    again := device.external_texture(.{ .label = "frame"&, .source = frame });
+    defer again.drop();
+    kernel_group := kernel.bind((again, smooth, found));
+    defer kernel_group.drop();
+    second := device.encoder();
+    kernel_pass := second.compute_pass();
+    kernel_pass.run(kernel, kernel_group, 1);
+    kernel_pass.end();
+    second.copy_buffer_to_buffer(found, 0, found_back, 0, 33 * 4);
+    device.queue.submit([second.finish()]&);
+    try found_back.map(s, .read);
+    read: [33]u32 = undefined;
+    found_back.read(0, std.mem.mut_bytes_of(read mut&[..]));
+    found_back.unmap();
+    for t: in read&[..32], i: u32 in 0.. {
+        if !near(t*, expected(i % 4, i % 16 / 4)) {
+            println(f"frame texel {i % 16} in a kernel{" (sampled)"& if i >= 16 else ""&}: {t*#x}, not {expected(i % 4, i % 16 / 4)#x}");
+            return fail("an external texel in a kernel"&);
+        }
+    }
+    if read[32] != 1 {
+        return fail("a texel past the edge"&);
+    }
+    if (try device.kernel_fault(s))? => f: {
+        println(f"{f&.fmt()}");
+        return fail("a fault"&);
+    }
+    println(f"and by a kernel in Nox, errors: {device.errors()}");
     if device.errors() != 0 {
         return fail("errors"&);
     }
