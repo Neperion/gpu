@@ -1,4 +1,4 @@
-name: Probe (Safari on macOS 26, cold and warm, again)
+name: Probe (Safari, this morning's programs beside the new ones)
 on:
   push:
     branches: [kernels-probe]
@@ -6,32 +6,29 @@ on:
 jobs:
   safari:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
-      - name: cold, then warm
+      - name: old and new
         run: |
+          mkdir /tmp/new /tmp/old && tar -xzf probe/pages.tgz -C /tmp/new && tar -xzf probe/pages-old.tgz -C /tmp/old
           sudo safaridriver --enable
-          one() { echo "---- $(date +%T) $1"; node tests/page/browser.mjs safari probe/nox.js /tmp/pages/compute.wasm || true; }
           defaults write -g WebKitAllowWebGPUOnVMs -bool true
-          one "only -g, first start"
-          one "only -g, second start"
-          sleep 30
-          one "only -g, half a minute later"
-          ls -la ~/Library/Logs/DiagnosticReports | tail -5
-          killall Safari cfprefsd || true
-          one "preferences read again"
-          for d in com.apple.Safari com.apple.WebKit.GPU com.apple.WebKit.WebContent; do defaults write $d WebKitAllowWebGPUOnVMs -bool true || true; done
-          killall Safari cfprefsd || true
-          one "set for each program too"
+          short() { grep -v "^wrong\|^pixel\|^    at\|^error return\|^ *\^" | cut -c1-140; }
+          fresh() { killall Safari com.apple.WebKit.GPU 2>/dev/null || true; sleep 2; }
+          all() { echo "######## $(date +%T) $1"; node tests/page/browser.mjs safari probe/nox.js $2/*.wasm > /tmp/out.txt 2>&1 || true; grep "^== \|^exit code\|lost" /tmp/out.txt | tr '\n' ' ' ; echo; }
+          echo "######## $(date +%T) frames"; node probe/frames.mjs safari | cut -c1-200; fresh
+          all "old" /tmp/old; fresh
+          all "new" /tmp/new; fresh
+          all "old again" /tmp/old; fresh
+          all "new again" /tmp/new; fresh
+          short < /tmp/out.txt | head -80
+          for t in bundles compute kernels kernel_textures shaders external render upload pipelines; do
+            fresh; echo "######## $(date +%T) new $t alone"; node tests/page/browser.mjs safari probe/nox.js /tmp/new/$t.wasm 2>&1 | short | tail -8
+          done
       - name: what the GPU process says
+        if: ${{ !cancelled() }}
         run: |
-          log show --last 4m --style compact --predicate 'process CONTAINS "WebKit.GPU" OR process CONTAINS "MTLCompiler"' 2>/dev/null | grep -i "error\|fail\|crash\|lost\|invalid\|denied\|sandbox" | cut -c1-260 | sort -k5 -u | head -40
-          for f in ~/Library/Logs/DiagnosticReports/*; do echo "== $f"; head -c 1500 "$f"; done | head -60
-      - name: page tests
-        if: ${{ !cancelled() }}
-        run: node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
-      - name: video frames
-        if: ${{ !cancelled() }}
-        run: node probe/frames.mjs safari
+          log show --last 6m --style compact --predicate '(process CONTAINS "WebKit.GPU" OR process CONTAINS "MTLCompiler" OR process == "kernel") AND (messageType == error OR messageType == fault OR eventMessage CONTAINS[c] "gpu")' 2>/dev/null | grep -v "TCC\|bootstrap look-up\|CoreAnalytics\|CarbonCore\|FSCache" | cut -c1-300 | cut -d' ' -f4- | sort | uniq -c | sort -rn | head -50
+          ls -la ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports
+          for f in $(ls ~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips 2>/dev/null | grep -i "webkit\|safari\|MTL" | head -3); do echo "== $f"; head -c 3500 "$f"; done
