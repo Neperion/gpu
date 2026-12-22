@@ -1,0 +1,94 @@
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+builtin := import("builtin");
+
+walk := proc(x: u32) -> u32 {
+    n := x;
+    steps: u32 = 0;
+    while true {
+        if n <= 1 or steps > 60 {
+            return steps + 1000;
+        }
+        steps += 1;
+        if n % 2 == 0 {
+            n = n / 2;
+        } else if n > 100_000 {
+            return steps;
+        } else {
+            n = n * 3 + 1;
+        }
+    }
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    if std.process.args().len > 1 {
+        options.backend = .dx12;
+    }
+    instance := gpu.Instance.new(options);
+    adapter := try instance.adapter(s, .{ });
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
+    device := try adapter.device(s, .{ .label = "test"& });
+    for (what:, code:) in VARIANTS {
+        n: usize = 1024;
+        values: [1024]u32 = undefined;
+        for v: in values mut&[..], i: u32 in 0.. {
+            v* = i * 7;
+        }
+        data := device.buffer(.{ .label = "data"&, .size = n * 4, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+        out := device.buffer(.{ .label = "out"&, .size = n * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+        device.queue.write(data, 0, values[..]&);
+        text: [2000]u8 = undefined;
+        device.push_error_scope(.validation);
+        device.push_error_scope(.internal);
+        module := device.shader(what, code);
+        pipeline := device.compute_pipeline(.{ .label = what, .module = module });
+        failed := false;
+        for _ in 0..2 {
+            if (try device.pop_error_scope(s, text mut&[..]))? => e: {
+                failed = true;
+                at := e.message.index_of("error:"&)? orelse 0;
+                println(f"{what}: REFUSED {e.message.part(at, e.message.len)#s}");
+            }
+        }
+        if failed {
+            continue;
+        }
+        group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group);
+        pass.dispatch(16);
+        pass.end();
+        encoder.copy_buffer_to_buffer(data, 0, out, 0, n * 4);
+        device.queue.submit([encoder.finish()]&);
+        try out.map(s, .read);
+        got: [1024]u32 = undefined;
+        out.read(0, std.mem.mut_bytes_of(got mut&[..]));
+        out.unmap();
+        wrong: u32 = 0;
+        for g: in got&[..], i: u32 in 0.. {
+            wrong += u32.from(g* != walk(i * 7));
+        }
+        println(f"{what}: compiles, {wrong} wrong");
+    }
+    return .ok;
+};
+
+VARIANTS := [
+ ("named-continue"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\n\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); s = a; continue; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; s = b; continue;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; let c = Phase(0u, n / 2u); s = c; continue;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); s = d; continue;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("direct-continue"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\n\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { s = Phase(3u, 0u); continue; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\ns = down; continue;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; s = Phase(0u, n / 2u); continue;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } s = Phase(0u, (n * 3u) + 1u); continue;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("named-break"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\n\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); s = a; break; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; s = b; break;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; let c = Phase(0u, n / 2u); s = c; break;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); s = d; break;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("direct-break"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\n\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { s = Phase(3u, 0u); break; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\ns = down; break;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; s = Phase(0u, n / 2u); break;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } s = Phase(0u, (n * 3u) + 1u); break;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("member-continue"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\n\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); s.tag = a.tag; s.check = a.check; continue; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; s.tag = b.tag; s.check = b.check; continue;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; let c = Phase(0u, n / 2u); s.tag = c.tag; s.check = c.check; continue;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); s.tag = d.tag; s.check = d.check; continue;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("member-break"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\n\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); s.tag = a.tag; s.check = a.check; break; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; s.tag = b.tag; s.check = b.check; break;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; let c = Phase(0u, n / 2u); s.tag = c.tag; s.check = c.check; break;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); s.tag = d.tag; s.check = d.check; break;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("next-continue"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x); var next = s;\nloop {\nleave = false;\ns = next;\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); next = a; continue; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; next = b; continue;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; let c = Phase(0u, n / 2u); next = c; continue;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); next = d; continue;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("next-break"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x); var next = s;\nloop {\nleave = false;\n\nswitch s.tag {\ncase 0u: {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); next = a; break; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; next = b; break;\n}\ncase 1u: {\nlet n = s.check; steps = steps + 1u; let c = Phase(0u, n / 2u); next = c; break;\n}\ncase 2u: {\nlet n = s.check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); next = d; break;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\ns = next;\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("scalars-continue"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s_tag = 0u; var s_check = x;\nloop {\nleave = false;\n\nswitch s_tag {\ncase 0u: {\nlet n = s_check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); s_tag = a.tag; s_check = a.check; continue; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; s_tag = b.tag; s_check = b.check; continue;\n}\ncase 1u: {\nlet n = s_check; steps = steps + 1u; let c = Phase(0u, n / 2u); s_tag = c.tag; s_check = c.check; continue;\n}\ncase 2u: {\nlet n = s_check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); s_tag = d.tag; s_check = d.check; continue;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("ifs-named"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\n\nlet t = s.tag;\nif t == 0u {\nlet n = s.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); s = a; continue; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; s = b; continue;\n}else if t == 1u {\nlet n = s.check; steps = steps + 1u; let c = Phase(0u, n / 2u); s = c; continue;\n}else if t == 2u {\nlet n = s.check; steps = steps + 1u; if n > 100000u { break; } let d = Phase(0u, (n * 3u) + 1u); s = d; continue;\n}else {\nsteps = steps + 1000u; break;\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+ ("copy-continue"&, "struct Phase { tag: u32, check: u32, }\n@group(0) @binding(0) var<storage, read_write> data: array<u32>;\nfn walk(x: u32) -> u32 {\nvar steps = 0u;\nvar leave: bool; var s = Phase(0u, x);\nloop {\nleave = false;\nlet c = s;\nswitch c.tag {\ncase 0u: {\nlet n = c.check;\nif (n <= 1u) || (steps > 60u) { let a = Phase(3u, 0u); s = a; continue; }\nvar down: Phase;\nif (n % 2u) == 0u { down = Phase(1u, n); } else { down = Phase(2u, n); }\nlet b = down; s = b; continue;\n}\ncase 1u: {\nlet n = c.check; steps = steps + 1u; let c = Phase(0u, n / 2u); s = c; continue;\n}\ncase 2u: {\nlet n = c.check; steps = steps + 1u; if n > 100000u { leave = true; break; } let d = Phase(0u, (n * 3u) + 1u); s = d; continue;\n}\ncase 3u, default: {\nsteps = steps + 1000u; leave = true;\n}\n}\nif leave { break; }\n\n}\nreturn steps;\n}\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = walk(data[id.x]); }\n"&),
+];
