@@ -613,7 +613,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | Test | What |
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
-| `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, enums, optionals, slices, floats, vectors, matrices), workgroup memory, atomics, and each kind of failed check reported |
+| `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |

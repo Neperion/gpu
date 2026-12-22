@@ -279,6 +279,511 @@ places_kernel := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
     places(at.global.x, data, out);
 };
 
+// ------------------------------------------------------------ unions with payloads, `Result`, `try`
+
+Line := struct { from: Vec(2, f32), to: Vec(2, f32) };
+Shape := union { dot:, circle: f32, square: f32, line: Line, count: u32, tag: i32 };
+
+shape_of := proc(x: u32) -> Shape {
+    n := x % 100;
+    switch x % 7 {
+        0 do {
+            return .dot;
+        }
+        1 do {
+            return .{ .circle = f32.from(n) };
+        }
+        2 do {
+            return .{ .square = f32.from(n) * 0.5 };
+        }
+        3 do {
+            return .{ .line = .{ .from = [f32.from(n), 1], .to = [2, f32.from(n)] } };
+        }
+        4, 5 do {
+            return .{ .count = n };
+        }
+        else {
+            return .{ .@"tag" = -i32.from(n) };
+        }
+    }
+};
+
+Shape.size := proc(this: *Self) -> f32 {
+    switch this* {
+        .dot do {
+            return 0.5;
+        }
+        .circle, .square => r: do {
+            return r * 2;
+        }
+        .line => l: do {
+            d := l.to - l.from;
+            return d.x * d.x + d.y * d.y;
+        }
+        .count => n: do {
+            return f32.from(n);
+        }
+        .@"tag" => t: do {
+            return f32.from(t) - 0.25;
+        }
+    }
+};
+
+// (its captures point into the shape)
+Shape.grow := proc(this: *mut Self, by_how: f32) {
+    switch this* {
+        .circle, .square mut& => r: do {
+            r* += by_how;
+        }
+        .line mut& => l: do {
+            l*.to.y -= by_how;
+        }
+        .count mut& => n: do {
+            if n* > 50 {
+                this*.circle = by_how;
+            } else {
+                n* += 1;
+            }
+        }
+        else { }
+    }
+};
+
+Low := union { odd:, large: u32 };
+High := union { low: Low, spent: Vec(2, u32) };
+Wide := union { large: u32, zero:, odd: };
+
+half := proc(x: u32) -> Result(Low, u32) {
+    if x % 2 == 1 {
+        return .odd;
+    }
+    if x > 900 {
+        return .{ .err = .{ .large = x } };
+    }
+    return x / 2;
+};
+
+even := proc(x: u32) -> Result(Low) {
+    _ = try half(x);
+    return .ok;
+};
+
+quarter := proc(x: u32, spent: *mut u32) -> Result(High, u32) {
+    spent* += 1;
+    h := try half(x);
+    spent* += 1;
+    if h > 400 {
+        return .{ .err = .{ .spent = [h, x] } };
+    }
+    try even(h);
+    return try half(h) + 1;
+};
+
+wide := proc(x: u32) -> Result(Wide, u32) {
+    if x == 0 {
+        return .zero;
+    }
+    return try half(x) + try half(x / 2 * 2);
+};
+
+// (nothing in its `ok`, an error passed on into another's)
+both := proc(x: u32) -> Result(High) {
+    return try even(x);
+};
+
+Room := struct { shape: Shape, at: Vec(2, f32), seats: [3]u32, kind: ?Low };
+
+// (what is compared, a digit each)
+alike := proc(a: Room, b: Room) -> u32 {
+    n := u32.from(a == b) + u32.from(a.shape != b.shape) * 2;
+    n += u32.from(a.shape == .dot) * 4 + u32.from(a.shape == Shape{ .count = 3 }) * 8;
+    n += u32.from(a.seats == b.seats) * 16 + u32.from(a.kind == b.kind) * 32;
+    maybe: ?Room = b if b.seats[1] % 2 == 0 else null;
+    return n + u32.from(maybe == a) * 64;
+};
+
+unions := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    mine := out[usize.from(i) * EACH..][..EACH];
+    s := shape_of(data[i]*);
+    was := s&.size();
+    s mut&.grow(3);
+    mine[0]* = u32.bitcast(i32.from((was * 4 + s&.size()) * 4));
+    shapes: [3]Shape = [s, .dot, shape_of(i)];
+    shapes[i % 3] mut&.grow(1.5);
+    n: u32 = 0;
+    for one: in shapes& {
+        n = n * 3 + u32.from(one*.dot) + u32.from(one*.circle => _) * 2 + u32.from(Shape.tag_of(one*));
+        if one*.count => c: and c > 10 {
+            n += c;
+        } else if one*.line => l: {
+            n += u32.from(l.from.x);
+        }
+    }
+    mine[1]* = n;
+    if shapes[2].square mut& => long: {
+        long* = 11;
+    }
+    side := shapes[2].square orelse 0.5 + f32.from(i);
+    mine[2]* = u32.from(side) + (shapes[0].count orelse 1000);
+    spent: u32 = 0;
+    r := quarter(data[i]* % 2000, spent mut&);
+    switch r {
+        .ok => q: do {
+            mine[3]* = q;
+        }
+        .err => e: do {
+            switch e {
+                .low => l: do {
+                    mine[3]* = 10_000 + (l.large orelse 5);
+                }
+                .spent => v: do {
+                    mine[3]* = v.x * 3 + v.y;
+                }
+            }
+        }
+    }
+    mine[4]* = spent + (wide(i * 7).ok orelse 100);
+    mine[5]* = 0;
+    if wide(i * 6).err => e: {
+        mine[5]* = 1 if e.zero else 2 if e.odd else e.large;
+    }
+    maybe: ?Shape = s if i % 2 == 0 else null;
+    mine[6]* = u32.from(maybe != null) + u32.from((maybe? orelse Shape{ .count = 4 }).count orelse 9);
+    mine[7]* = u32.from(both(i).ok);
+    room := Room{ .shape = shape_of(i), .at = [1, 2], .seats = [i, 2, 3], .kind = .odd };
+    other := Room{ .shape = shape_of(i / 14 * 14), .at = [1, 2], .seats = [i, 2 + i % 2, 3], .kind = .{ .large = i } if i % 3 == 0 else .odd };
+    mine[2]* += alike(room, room) * 1000 + alike(room, other) * 200_000;
+    even(data[i]* % 1000).ok orelse return;
+    mine[7]* += 2;
+    s.count = 70 + i;
+    mine[7]* += s.count;
+};
+
+unions_kernel := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    unions(at.global.x, data, out);
+};
+
+// ------------------------------------------------------------ `defer`, labels
+
+// (what runs, and in which order: the digits of `log`)
+note := proc(log: *mut u32, digit: u32) {
+    log* = log* * 7 % 1_000_003 + digit;
+};
+
+deferred := proc(x: u32, log: *mut u32) -> Result(Low, u32) {
+    defer note(log, 1);
+    @undo defer note(log, 2);
+    if x % 5 == 0 {
+        defer note(log, 3);
+        return x + log*;
+    }
+    n := try half(x);
+    note(log, 6) if n > 40 else note(log, 0);
+    for k: u32 in 0..4 {
+        defer {
+            once := k + 4;
+            note(log, once % 7);
+        }
+        if k == x % 3 {
+            continue;
+        }
+        if k + n % 4 == 5 {
+            break;
+        }
+        note(log, 5);
+    }
+    @undo defer note(log, 6);
+    if n % 3 == 0 {
+        break @undo;
+    }
+    kept := log*;
+    return kept;
+};
+
+labels := proc(x: u32, data: *[]u32) -> u32 {
+    n: u32 = 0;
+    @rows for row: u32 in 0..5 {
+        @cells for cell: u32 in 0..5 {
+            y := data[x + row * 5 + cell]* % 16;
+            switch y {
+                0 do {
+                    break @rows;
+                }
+                1, 2 do {
+                    continue @rows;
+                }
+                3 do {
+                    break;
+                }
+                4 do {
+                    continue;
+                }
+                5 do {
+                    for k: in 0..y {
+                        if k == x % 4 {
+                            continue @cells;
+                        }
+                        n += 1;
+                    }
+                }
+                else { }
+            }
+            n += y;
+        }
+        n += 100;
+    }
+    return n;
+};
+
+// The steps from `x` to 1, with a `switch` that goes on as the next case.
+Phase := union { check: u32, down: u32, up: u32, done: };
+
+steps_down := proc(x: u32) -> u32 {
+    steps: u32 = 0;
+    @phase switch (Phase{ .check = x }) {
+        .check => n: do {
+            if n <= 1 or steps > 60 {
+                continue @phase .done;
+            }
+            continue @phase .{ .down = n } if n % 2 == 0 else .{ .up = n };
+        }
+        .down => n: do {
+            steps += 1;
+            continue @phase .{ .check = n / 2 };
+        }
+        .up => n: do {
+            steps += 1;
+            if n > 100_000 {
+                break @phase;
+            }
+            continue @phase .{ .check = n * 3 + 1 };
+        }
+        .done do {
+            steps += 1000;
+        }
+    }
+    return steps;
+};
+
+first_over := proc(items: *[]u32, limit: u32) -> u32 {
+    found: u32 = 0;
+    @search {
+        for x: in items, k: u32 in 0.. {
+            if x* % 1000 > limit {
+                found = k;
+                break @search;
+            }
+        }
+        found = 99;
+    }
+    return found;
+};
+
+Three := struct { a: u32, b: u32, c: u32 };
+
+fields := proc(t: *Three, x: u32) -> u32 {
+    n: u32 = 0;
+    for f: in Three.fields {
+        v := f.get(t*);
+        if v % 3 == x % 3 {
+            continue;
+        }
+        if v % 5 == 0 {
+            break;
+        }
+        n = n * 10 + v % 10;
+    }
+    return n;
+};
+
+leaving := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    mine := out[usize.from(i) * EACH..][..EACH];
+    log: u32 = 0;
+    r := deferred(i, log mut&);
+    mine[0]* = r.ok orelse 12345;
+    mine[1]* = log;
+    mine[2]* = labels(i, data);
+    mine[3]* = steps_down(i);
+    mine[4]* = first_over(data[i..][..8], 900);
+    mine[5]* = fields(Three{ .a = i, .b = i / 2, .c = i * 3 }&, i / 5);
+    // a condition that leaves the loop around it
+    n: u32 = 0;
+    for k: usize in 0..6 {
+        while n < (half(data[i + k]* % 64).ok orelse break) {
+            n += 1 + u32.from(k);
+        }
+        n += 100;
+    }
+    mine[6]* = n;
+    // a value that leaves
+    total: u32 = 0;
+    @all for k: usize in 0..8 {
+        defer total += 1;
+        for x: in data[i..][k..k + 3] {
+            total += half(x* % 128).ok orelse continue @all;
+        }
+        total += half(data[k]* % 256).ok orelse 3 if k % 2 == 0 else break;
+    }
+    mine[7]* = total;
+};
+
+leaving_kernel := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    leaving(at.global.x, data, out);
+};
+
+// ------------------------------------------------------------ the two together
+
+Step := union { stay:, turn: i32, both: (u32, i32), row: [3]u32, inner: Low, maybe: ?u32 };
+STEPS := [Step{ .stay }, Step{ .turn = -3 }, Step{ .both = (7, -8) }, Step{ .row = [1, 2, 3] }, Step{ .inner = .{ .large = 6 } }, Step{ .maybe = 9 }, Step{ .inner = .odd }, Step{ .maybe = null }];
+
+static.group held_steps: [16]Step;
+
+worth := proc(s: Step) -> i32 {
+    switch s {
+        .stay do {
+            return 1;
+        }
+        .turn => t: do {
+            return t * 2;
+        }
+        .both => b: do {
+            (n:, t:) = b;
+            return i32.from(n) + t * 100;
+        }
+        .row => r: do {
+            sum: u32 = 0;
+            for x: in r {
+                sum = sum * 10 + x;
+            }
+            return i32.from(sum);
+        }
+        .inner => l: do {
+            return i32.from(l.large orelse 50);
+        }
+        .maybe => m: do {
+            return i32.from(m? orelse 60);
+        }
+    }
+};
+
+// (a `try` in the second term of a condition runs only when the first holds)
+twice := proc(x: u32, runs: *mut u32) -> Result(Low, u32) {
+    if x > 10 and (try counted(x, runs)) % 2 == 0 and (try counted(x + 2, runs)) > 9 {
+        return 1000 + runs*;
+    }
+    return runs*;
+};
+
+counted := proc(x: u32, runs: *mut u32) -> Result(Low, u32) {
+    runs* += 1;
+    return try half(x);
+};
+
+// A labeled `while`, left from a `switch` with ranges; a labeled `switch`
+// on a number, whose captures point into it.
+wander := proc(x: u32, data: *[]u32) -> u32 {
+    n: u32 = 0;
+    k := x;
+    @walk while k < x + 40 {
+        defer n += 1;
+        k += 1;
+        switch data[k]* % 100 {
+            0..5 do {
+                break @walk;
+            }
+            5..=30 do {
+                continue @walk;
+            }
+            31, 33, 35 => odd: do {
+                n += odd;
+            }
+            else {
+                break;
+            }
+        }
+        while true {
+            defer k += 1;
+            if data[k]* % 3 == 0 {
+                continue @walk;
+            }
+            n += 10;
+            if n > 300 {
+                break @walk;
+            }
+        }
+    }
+    left := x % 6;
+    @down switch left {
+        0 do { }
+        1, 2 => few: do {
+            n += few * 1000;
+            continue @down few - 1;
+        }
+        3..100 => many: do {
+            n += 10_000;
+            if n % 2 == 0 {
+                break @down;
+            }
+            continue @down many - 2;
+        }
+        else {
+            n = 0;
+        }
+    }
+    s: Step = .{ .turn = i32.from(x) };
+    @turning switch s {
+        .turn mut& => t: do {
+            t* -= 1;
+            if t* % 4 != 0 {
+                continue @turning s;
+            }
+            n += u32.bitcast(t*);
+        }
+        else {
+            n += 5;
+        }
+    }
+    return n;
+};
+
+corners := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    mine := out[usize.from(i) * EACH..][..EACH];
+    defer mine[7]* += 1;
+    mine[0]* = u32.bitcast(worth(STEPS[i % 8]) * 3 + worth(STEPS[3]));
+    s := STEPS[(i + 1) % 8];
+    if s.row mut& => row: {
+        row*[i % 3] = i;
+    } else if s.both mut& => b: and i > 20 {
+        (n:, t:) = b*;
+        b* = (n + i, t);
+    }
+    mine[1]* = u32.bitcast(worth(s));
+    runs: u32 = 0;
+    mine[2]* = twice(data[i]* % 40, runs mut&).ok orelse 77;
+    mine[3]* = runs;
+    mine[4]* = wander(i, data);
+    r := twice(i, runs mut&);
+    mine[5]* = r.ok if r.ok => _ else 5;
+    some := data[i]* % 4;
+    if some == 0 {
+        return;
+    }
+    mine[7]* = some;
+    if some == 3 {
+        return;
+    }
+    mine[6]* = some * 2;
+};
+
+corners_kernel := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    held_steps[at.local_index] = STEPS[at.local_index % 8];
+    gpu.barrier();
+    if held_steps[(at.local_index + 1) % 16].stay {
+        held_steps[at.local_index] = .stay;
+    }
+    corners(at.global.x, data, out);
+};
+
 // ------------------------------------------------------------ floats, vectors, matrices
 
 Body := struct { mass: f32, at: Vec(3, f32), spin: Vec(2, f32), heat: f32 };
@@ -407,12 +912,25 @@ faulty := proc.kernel(16)(items: *mut []Fault, at: gpu.Ids) {
         13 do {
             it*.spare = u32.bitcast(-0x7fff_ffff - i32.from(it*.item % 100));
         }
+        14 do {
+            it*.spare = shape_of(it*.item).count;        // (20 gives a tag)
+        }
+        15 do {
+            @again while true {
+                defer it*.spare = 7;
+                for k: in 0..100 {
+                    if items[usize.from(it*.item + k) + 5000]*.how != 90 {
+                        continue @again;
+                    }
+                }
+            }
+        }
         else { }
     }
     it*.done = 1;
 };
 
-FAULTS := ["index out of bounds"&, "integer overflow"&, "division by zero"&, "shift amount too large"&, "value does not fit in 'u32'"&, "assertion failed"&, "no such thing"&, "attempt to unwrap null"&, "index out of bounds"&, "integer overflow"&, "integer overflow"&, "integer overflow"&, "integer overflow"&];
+FAULTS := ["index out of bounds"&, "integer overflow"&, "division by zero"&, "shift amount too large"&, "value does not fit in 'u32'"&, "assertion failed"&, "no such thing"&, "attempt to unwrap null"&, "index out of bounds"&, "integer overflow"&, "integer overflow"&, "integer overflow"&, "integer overflow"&, "access of '.count', but the union holds another variant"&, "index out of bounds"&];
 
 // ------------------------------------------------------------ running them
 
@@ -463,6 +981,24 @@ Test.no_fault := proc(this: *mut Self, name: *str) -> Result(gpu.Error) {
     return .ok;
 };
 
+// `kernel`, `size` invocations to a workgroup, gives for `data` (in
+// `input`) what `on_cpu` does.
+Test.same := proc(this: *mut Self, name: *str, on_cpu: compl, kernel: compl, size: u32, input: gpu.Buffer, data: *[]u32) -> Result(gpu.Error) {
+    words: [ITEMS * EACH]u32 = [0].repeat(ITEMS * EACH);
+    got := words;
+    for i: u32 in 0..ITEMS {
+        on_cpu(i, data, words mut&);
+    }
+    try this.run(kernel, [input]&, got mut&, ITEMS / size);
+    try this.no_fault(name);
+    for want: in words, g: in got, k: in 0.. {
+        if want != g {
+            this.wrong(f"{name} {k / EACH}.{k % EACH}: {g}, not {want}");
+        }
+    }
+    return .ok;
+};
+
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
     options: gpu.InstanceOptions = .{ };
@@ -494,42 +1030,12 @@ main := proc() -> Result(gpu.Error) {
     defer numbers.drop();
 
     // the same on both
-    words: [ITEMS * EACH]u32 = [0].repeat(ITEMS * EACH);
-    got := words;
-    for i: u32 in 0..ITEMS {
-        integers(i, data&, words mut&);
-    }
-    try t mut&.run(integers_kernel, [numbers]&, got mut&, ITEMS / 64);
-    try t mut&.no_fault("integers"&);
-    for want: in words, g: in got, k: in 0.. {
-        if want != g {
-            t mut&.wrong(f"integers {k / EACH}.{k % EACH}: {g}, not {want}");
-        }
-    }
-    words = [0].repeat(ITEMS * EACH);
-    got = words;
-    for i: u32 in 0..ITEMS {
-        structures(i, data&, words mut&);
-    }
-    try t mut&.run(structures_kernel, [numbers]&, got mut&, ITEMS / 16);
-    try t mut&.no_fault("structures"&);
-    for want: in words, g: in got, k: in 0.. {
-        if want != g {
-            t mut&.wrong(f"structures {k / EACH}.{k % EACH}: {g}, not {want}");
-        }
-    }
-    words = [0].repeat(ITEMS * EACH);
-    got = words;
-    for i: u32 in 0..ITEMS {
-        places(i, data&, words mut&);
-    }
-    try t mut&.run(places_kernel, [numbers]&, got mut&, ITEMS / 16);
-    try t mut&.no_fault("places"&);
-    for want: in words, g: in got, k: in 0.. {
-        if want != g {
-            t mut&.wrong(f"places {k / EACH}.{k % EACH}: {g}, not {want}");
-        }
-    }
+    try t mut&.same("integers"&, integers, integers_kernel, 64, numbers, data&);
+    try t mut&.same("structures"&, structures, structures_kernel, 16, numbers, data&);
+    try t mut&.same("places"&, places, places_kernel, 16, numbers, data&);
+    try t mut&.same("unions"&, unions, unions_kernel, 16, numbers, data&);
+    try t mut&.same("leaving"&, leaving, leaving_kernel, 16, numbers, data&);
+    try t mut&.same("corners"&, corners, corners_kernel, 16, numbers, data&);
     bodies: [ITEMS]Body = undefined;
     for b: in bodies mut&, x: in data& {
         // (halves too, where rounding has two answers)
