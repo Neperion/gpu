@@ -676,5 +676,6 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   Nox does.
 - Direct3D 12 without `dxcompiler.dll` compiles with FXC, which refuses
   some WGSL in loops: a write by a computed index to an item of a vector,
-  or of an array in a struct. Write the whole vector, or a copy of the
-  array; a kernel in Nox does.
+  or of an array in a struct (write the whole vector, or a copy of the
+  array), and a `switch` on a variable that its cases set, as in a state
+  machine (write `switch state | 0u`). A kernel in Nox does so.

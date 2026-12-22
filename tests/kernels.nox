@@ -746,6 +746,61 @@ wander := proc(x: u32, data: *[]u32) -> u32 {
     return n;
 };
 
+// State machines: a loop on what the arms of a `switch` in it set, here
+// or in a procedure given the state. (Direct3D's older compiler refuses
+// the plain form of one.)
+State := union { rising:, falling:, level:, over: };
+
+advance := proc(state: *mut State, n: *mut u32) {
+    switch state* {
+        .rising do {
+            n* = n* * 3 + 1;
+            state* = .falling if n* > 5000 else .level;
+        }
+        .falling do {
+            n* /= 2;
+            if n* < 10 {
+                state* = .over;
+            }
+        }
+        .level do {
+            state* = .rising if n* % 2 == 1 else .falling;
+        }
+        .over do { }
+    }
+};
+
+machines := proc(x: u32) -> u32 {
+    state: State = .level;
+    n := x + 20;
+    rounds: u32 = 0;
+    while state != .over and rounds < 60 {
+        rounds += 1;
+        switch state {
+            .rising do {
+                n += 7;
+                state = .level;
+            }
+            .falling do {
+                state = .rising if n % 5 == 0 else .falling;
+                n -= n / 3;
+                if n < 12 {
+                    state = .over;
+                }
+            }
+            .level, .over do {
+                state = .falling;
+            }
+        }
+    }
+    again: State = .rising if x % 2 == 0 else .level;
+    m := x;
+    for _ in 0..40 {
+        advance(again mut&, m mut&);
+    }
+    return n * 1000 + rounds + m * 100_000;
+};
+
 corners := proc(i: u32, data: *[]u32, out: *mut []u32) {
     mine := out[usize.from(i) * EACH..][..EACH];
     defer mine[7]* += 1;
@@ -763,7 +818,7 @@ corners := proc(i: u32, data: *[]u32, out: *mut []u32) {
     mine[3]* = runs;
     mine[4]* = wander(i, data);
     r := twice(i, runs mut&);
-    mine[5]* = r.ok if r.ok => _ else 5;
+    mine[5]* = (r.ok if r.ok => _ else 5) + machines(i);
     some := data[i]* % 4;
     if some == 0 {
         return;
