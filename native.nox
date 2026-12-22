@@ -185,7 +185,7 @@ Buffer := w.WGPUBuffer;
 Texture := w.WGPUTexture;
 TextureView := w.WGPUTextureView;
 Sampler := usize;                        // a WGPUSampler (`builtin.gpu.Sampler`)
-ExternalTexture := w.WGPUExternalTexture;
+ExternalTexture := usize;                // (never one here)
 ShaderModule := w.WGPUShaderModule;
 BindGroupLayout := w.WGPUBindGroupLayout;
 PipelineLayout := w.WGPUPipelineLayout;
@@ -2375,7 +2375,7 @@ FEATURE := [
     w.WGPUFeatureName_Float32Blendable,
     w.WGPUFeatureName_ClipDistances,
     w.WGPUFeatureName_DualSourceBlending,
-    w.WGPUFeatureName_Subgroups,
+    w.WGPUFeatureName.from(w.WGPUNativeFeature_Subgroup),    // (v29 has WebGPU's own name only in its header)
     w.WGPUFeatureName_PrimitiveIndex,
     w.WGPUFeatureName_CoreFeaturesAndLimits,
     w.WGPUFeatureName_TextureFormatsTier1,

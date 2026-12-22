@@ -122,10 +122,27 @@ pass.run(smearer, group, (width + 7) / 8, (height + 7) / 8);
   buffers.
 - `photo.sample(smooth, at, 0)` blends as the sampler `smooth:
   *gpu.Sampler` says. All of WGSL's texture types are there (arrays, cubes,
-  3D, depth, multisampled) but external ones.
+  3D, depth, multisampled). `*gpu.ExternalTexture` is a frame of a page's
+  video, and `bind` takes one for it (see "A page's video and pictures").
 - What the kernel does with each texture and sampler decides its binding's
   layout. An `f32` texture it only loads can be of any float format; one it
   samples has to be filterable (`r32float` needs a feature for that).
+
+The invocations of a kernel that the GPU runs in step, a subgroup, can add
+up, compare and swap what each has without memory in between
+(`gpu.subgroup_add(x)`, `gpu.subgroup_shuffle(x, n)`, `gpu.quad_swap_x(x)`,
+...; the language reference's "GPU kernels" has them all, and
+`tests/subgroups.nox` uses each). The device must be asked for it, where the
+adapter has it:
+
+```nox
+if adapter.has(.subgroups) {
+    device := try adapter.device(s, .{ .features = [gpu.Feature{ .subgroups }]& });
+}
+```
+
+wgpu-native has subgroups on Vulkan and Metal, and on Direct3D 12 only with
+Microsoft's `dxcompiler.dll`.
 
 In debug and safe builds a kernel keeps Nox's checks. An invocation whose
 index is out of bounds, or whose integers overflow, writes nothing more,
@@ -500,7 +517,7 @@ if instance.has_wgsl("pointer_composite_access"&) { ... }                   // W
 // set per dispatch or draw, without a buffer
 limits := gpu.Limits.default();
 limits.max_immediate_size = adapter.limits().max_immediate_size;
-device := try adapter.device(s, .{ .features = [gpu.Feature.immediates]&, .limits = limits });
+device := try adapter.device(s, .{ .features = [gpu.Feature{ .immediates }]&, .limits = limits });
 layout := device.pipeline_layout("push"&, groups&, 8);                     // 8 bytes of immediates
 pass.set_immediates(0, std.mem.as_bytes(numbers&));
 
@@ -722,6 +739,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/compute.nox` | a compute shader, a buffer read back |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/kernel_textures.nox` | each kind of texture read, sampled and written by kernels in Nox (mipmaps, arrays, cubes, 3D, depth, multisampled, storage formats), reads outside them, and the checks reported |
+| `tests/subgroups.nox` | what a kernel's subgroups and a triangle's pixels share (sums, bits, votes, shuffles, quads), against the same worked out on the CPU |
 | `tests/shaders.nox` | vertex and fragment shaders in Nox: every kind of value from vertex buffers and on to the pixel, textures sampled without a level and in a vertex shader, two colors and a depth as results, discarded pixels, front and back, samples, a render bundle, and the checks of both reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
@@ -733,7 +751,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
-| `tests/external.nox` | a page's canvas copied into a texture (as it is and flipped), and a VideoFrame of it read by a shader as an external texture (headless Chrome only: it needs the page's pictures from `tests/page/chrome.mjs`) |
+| `tests/external.nox` | a page's canvas copied into a texture (as it is and flipped), and a VideoFrame of it read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (headless Chrome only: it needs the page's pictures from `tests/page/chrome.mjs`) |
 | `tests/threads.nox` | four threads on one device, each with its own buffers, commands and read-backs through a shared pipeline, and its own error scopes (one thread's errors never land in another's); devices made and dropped on two threads at once; `-- ROUNDS` |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
@@ -776,7 +794,6 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - Ray queries: wgpu-native v29 has the feature, but no calls to build the
   acceleration structures they search.
 - 64-bit atomic min and max (not in wgpu-native v29).
-- External textures (a video's frames) in kernels and shaders written in Nox.
 - wgpu-native starts workgroup memory (`var<workgroup>` in WGSL) with
   whatever was there, where WebGPU says zeros and a page gives zeros.
   Clear it yourself in a WGSL shader; a kernel in Nox does.
