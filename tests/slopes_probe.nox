@@ -1,0 +1,174 @@
+// Throwaway: where slopes taken in a fragment shader come out 0.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+
+SIZE: u32 = 64;
+
+cover := proc.vertex(ids: gpu.VertexIds) -> gpu.Position {
+    return .{ .x = f32.from(ids.vertex % 2) * 4 - 1, .y = f32.from(ids.vertex / 2) * 4 - 1 };
+};
+
+here := proc(at: gpu.Position) -> bool {
+    return u32.from(at.x) == 9 and u32.from(at.y) == 7;
+};
+
+// taken first, written by one pixel
+one := proc.fragment(out: *mut []f32, at: gpu.Position) -> Vec(4, f32) {
+    d := gpu.dpdx(at.x * 3);
+    if here(at) {
+        out[0]* = d;
+    }
+    return [1, 1, 1, 1];
+};
+
+// taken first, written by half of the pixels
+half := proc.fragment(out: *mut []f32, at: gpu.Position) -> Vec(4, f32) {
+    d := gpu.dpdx(at.x * 3);
+    if at.x < 32 {
+        out[u32.from(at.y) * SIZE + u32.from(at.x)]* = d;
+    }
+    return [1, 1, 1, 1];
+};
+
+// taken first, written by all
+all := proc.fragment(out: *mut []f32, at: gpu.Position) -> Vec(4, f32) {
+    d := gpu.dpdx(at.x * 3);
+    out[u32.from(at.y) * SIZE + u32.from(at.x)]* = d;
+    return [1, 1, 1, 1];
+};
+
+// taken first, written by one pixel, and used by all for the color
+used := proc.fragment(out: *mut []f32, at: gpu.Position) -> Vec(4, f32) {
+    d := gpu.dpdx(at.x * 3);
+    if here(at) {
+        out[0]* = d;
+    }
+    return [d / 10, 1, 1, 1];
+};
+
+// taken first, the color of one pixel (out: written by all from the texture)
+color := proc.fragment(at: gpu.Position) -> Vec(4, f32) {
+    d := gpu.dpdx(at.x * 3);
+    if here(at) {
+        return [d / 10, 1, 1, 1];
+    }
+    return [0, 0, 0, 0];
+};
+
+// a loop only one pixel goes through
+looped := proc.fragment(at: gpu.Position) -> Vec(4, f32) {
+    d := gpu.dpdx(at.x * 3);
+    sum: f32 = 0;
+    n: u32 = 5 if here(at) else 0;
+    k: u32 = 0;
+    while k < n {
+        sum += d;
+        k += 1;
+    }
+    return [sum / 50, 1, 1, 1];
+};
+
+by_hand := builtin.read_file("slopes_probe.wgsl");
+
+Test := struct { device: gpu.Device, s: std.Stream };
+
+read_floats := proc(t: *mut Test, from: gpu.Buffer, out: *mut []f32) -> Result(gpu.Error) {
+    size := u64.from(out.len * 4);
+    back := t*.device.buffer(.{ .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer back.drop();
+    encoder := t*.device.encoder();
+    encoder.copy_buffer_to_buffer(from, 0, back, 0, size);
+    t*.device.queue.submit([encoder.finish()]&);
+    try back.map(t*.s, .read);
+    back.read(0, std.mem.mut_bytes_of(out));
+    back.unmap();
+    return .ok;
+};
+
+with F: type {
+    draw := proc(t: *mut Test, drawing: gpu.Drawing(cover.type, F), groups: gpu.DrawingGroups, out: gpu.Buffer, name: *str, at: usize) -> Result(gpu.Error) {
+        device := t*.device;
+        target := device.texture(.{ .size = .{ .width = SIZE, .height = SIZE }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+        defer target.drop();
+        encoder := device.encoder();
+        pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = target.view() }]& });
+        pass.use(drawing, groups, ());
+        pass.draw(3);
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+        try show(t, target, out, name, at);
+        return .ok;
+    };
+}
+
+show := proc(t: *mut Test, target: gpu.Texture, out: gpu.Buffer, name: *str, at: usize) -> Result(gpu.Error) {
+    device := t*.device;
+    values: [64 * 64]f32 = undefined;
+    try read_floats(t, out, values mut&[..]);
+    rows := device.buffer(.{ .size = 64 * 64 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer rows.drop();
+    encoder := device.encoder();
+    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = rows, .bytes_per_row = 256, .rows_per_image = SIZE }, .{ .width = SIZE, .height = SIZE });
+    device.queue.submit([encoder.finish()]&);
+    try rows.map(t*.s, .read);
+    pixels: [64 * 64][4]u8 = undefined;
+    rows.read(0, std.mem.mut_bytes_of(pixels mut&[..]));
+    rows.unmap();
+    println(f"{name}: stored {values[at]}, red {pixels[7 * 64 + 9][0]}");
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    options: gpu.InstanceOptions = .{ };
+    for a: in std.process.args() {
+        for v: in gpu.Backend.variants {
+            if (*str).from(a*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()}), want 3, or red 77");
+    device := try adapter.device(s, .{ });
+    defer device.drop();
+    t := Test{ .device = device, .s = s };
+    out := device.buffer(.{ .size = u64.from(SIZE * SIZE * 4), .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+    defer out.drop();
+    targets := [gpu.ColorTarget{ .format = .rgba8unorm }];
+    one_drawing := device.drawing(cover, one, .{ .targets = targets& });
+    try draw(t mut&, one_drawing, one_drawing.bind((), (out,)), out, "one"&, 0);
+    half_drawing := device.drawing(cover, half, .{ .targets = targets& });
+    try draw(t mut&, half_drawing, half_drawing.bind((), (out,)), out, "half"&, 7 * 64 + 9);
+    all_drawing := device.drawing(cover, all, .{ .targets = targets& });
+    try draw(t mut&, all_drawing, all_drawing.bind((), (out,)), out, "all"&, 7 * 64 + 9);
+    used_drawing := device.drawing(cover, used, .{ .targets = targets& });
+    try draw(t mut&, used_drawing, used_drawing.bind((), (out,)), out, "used"&, 0);
+    color_drawing := device.drawing(cover, color, .{ .targets = targets& });
+    try draw(t mut&, color_drawing, color_drawing.bind((), ()), out, "color"&, 0);
+    looped_drawing := device.drawing(cover, looped, .{ .targets = targets& });
+    try draw(t mut&, looped_drawing, looped_drawing.bind((), ()), out, "looped"&, 0);
+    module := device.shader("by hand"&, by_hand&);
+    pipeline := device.render_pipeline(.{ .vertex = .{ .module = module, .entry = "vs"& }, .fragment = gpu.FragmentState{ .module = module, .entry = "fs"&, .targets = targets& } });
+    group := device.bind_group("by hand"&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry{ .binding = 0, .resource = .{ .buffer = .{ .buffer = out } } }]&);
+    target := device.texture(.{ .size = .{ .width = SIZE, .height = SIZE }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    encoder := device.encoder();
+    encoder.clear_buffer(out);
+    pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = target.view() }]& });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([encoder.finish()]&);
+    try show(t mut&, target, out, "by hand, as one"&, 0);
+    println(f"errors: {device.errors()}");
+    return .ok;
+};
