@@ -1,11 +1,18 @@
-name: Probe (macOS)
+name: Probe (ARM Linux)
 on:
   push:
     branches: [kernels-probe]
 
 jobs:
-  macos:
-    runs-on: macos-15   # Apple silicon, its GPU (Metal) through Apple's virtual machine
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      # Mesa's lavapipe: Vulkan on the processor
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Neperion/nox
-          ref: cb3dc984ff3429c58bb63ed5ba8c144eb0bef62a
+          ref: subgroups
           path: nox
       - id: nox
         run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -25,23 +32,60 @@ jobs:
         id: nox-cache
         with:
           path: nox/bin
-          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
       - name: Build Nox
         if: steps.nox-cache.outputs.cache-hit != 'true'
-        run: cd nox && sh bootstrap/build.sh --from seed
+        run: cd nox && sh bootstrap/build.sh
       - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
-      - name: Tests (Metal)
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev
+      - name: Packages for Windows and a page
+        if: runner.arch == 'X64'
+        run: |
+          sudo apt-get install -y gcc-mingw-w64-x86-64 clang lld
+          # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
+          v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
+          sudo apt-get install -y libclang-rt-$v-dev-wasm32
+      - name: Tests (lavapipe)
         working-directory: gpu
         run: |
-          failed=
-          nox build examples/window.nox -o /tmp/window
-          perl -e 'alarm 60; exec @ARGV' /tmp/window 300 > /tmp/window.txt 2>&1 &
-          pid=$!
-          sleep 3; screencapture -x /tmp/shot1.png; sleep 1; screencapture -x /tmp/shot2.png
-          for n in 1 2; do
-            sips -Z 1000 -s format jpeg -s formatOptions 60 /tmp/shot$n.png --out /tmp/small$n.jpg > /dev/null
-            echo "PICTURE $n"; base64 -b 120 -i /tmp/small$n.jpg; echo "END $n"
+          nox run tests/compute.nox
+          nox run tests/kernels.nox
+          nox run -O fast tests/kernels.nox
+          nox run tests/kernel_textures.nox
+          nox run -O fast tests/kernel_textures.nox
+          nox run tests/shaders.nox
+          nox run -O fast tests/shaders.nox
+          nox run tests/subgroups.nox
+          nox run -O fast tests/subgroups.nox
+          nox run tests/render.nox
+          nox run tests/timer.nox
+          nox run tests/pipelines.nox
+          nox run tests/errors.nox
+          nox run tests/external.nox
+          nox run tests/threads.nox
+          nox run tests/layout.nox
+          nox run tests/reload.nox
+          nox run tests/newer.nox
+          nox run tests/upload.nox
+          nox run tests/bundles.nox
+          nox run tests/arrays.nox
+          nox build tools/shader_time.nox -o /tmp/shader_time
+          /tmp/shader_time tests/compute.wgsl tests/timer.wgsl
+          /tmp/shader_time --parallel tests/compute.wgsl tests/timer.wgsl
+          nox run -O fast tools/kernel_time.nox -- --rounds 2
+          nox build tools/wgsl_check.nox -o /tmp/wgsl_check
+          /tmp/wgsl_check tests/compute.wgsl tests/timer.wgsl tests/layout.wgsl
+      - name: Build for Windows and a page
+        if: runner.arch == 'X64'
+        working-directory: gpu
+        run: |
+          nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
+          nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
+          nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
+          for f in tests/compute.nox tests/kernels.nox tests/kernel_textures.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
+            nox build --target wasm32-freestanding "$f" -o /tmp/out.wasm --js /tmp/out.js
           done
-          wait $pid || failed="$failed window-run($?)"
-          cat /tmp/window.txt
-          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+
