@@ -613,7 +613,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | Test | What |
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
-| `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, enums, optionals, slices, floats, vectors, matrices), workgroup memory, atomics, and each kind of failed check reported |
+| `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
@@ -676,5 +676,6 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   Nox does.
 - Direct3D 12 without `dxcompiler.dll` compiles with FXC, which refuses
   some WGSL in loops: a write by a computed index to an item of a vector,
-  or of an array in a struct. Write the whole vector, or a copy of the
-  array; a kernel in Nox does.
+  or of an array in a struct (write the whole vector, or a copy of the
+  array), and a `switch` on a variable that its cases set, as in a state
+  machine (write `switch state | 0u`). A kernel in Nox does so.
