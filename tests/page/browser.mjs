@@ -3,7 +3,8 @@
 // `suspending` (JSPI: Chrome 137, Firefox 153, Safari 27), and a 64x48
 // canvas in the page. The browser is driven through its WebDriver, which
 // must be on the PATH: chromedriver, geckodriver or safaridriver (once
-// allowed with `sudo safaridriver --enable`).
+// allowed with `sudo safaridriver --enable`; in a virtual machine Safari
+// has WebGPU after `defaults write -g WebKitAllowWebGPUOnVMs -bool true`).
 //
 //   node tests/page/browser.mjs chrome|firefox|safari NOX.JS PROGRAM.wasm...
 //
@@ -73,7 +74,14 @@ picture.width = picture.height = 4;
 }
 const tests = {
     picture: () => picture,
-    video_frame: () => new VideoFrame(picture, { timestamp: 0 }),
+    video_frame: () => {
+        try {
+            return new VideoFrame(picture, { timestamp: 0 });
+        } catch {                            // (Safari 27: "Canvas has no frame")
+            const { data } = picture.getContext("2d").getImageData(0, 0, 4, 4);
+            return new VideoFrame(data, { format: "RGBA", codedWidth: 4, codedHeight: 4, timestamp: 0 });
+        }
+    },
     close_frame: (frame) => frame.close(),
 };
 window.run = async (name) => {

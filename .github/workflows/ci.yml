@@ -1,38 +1,20 @@
-name: Probe (the desktop tests on an Intel Mac)
+name: Probe (Safari on macOS 26, third try)
 on:
   push:
     branches: [kernels-probe]
 
 jobs:
-  intel:
-    runs-on: macos-15-intel
-    timeout-minutes: 40
+  safari:
+    runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with: { path: gpu, ref: browsers }
-      - uses: actions/checkout@v4
-        with: { repository: Neperion/media, path: media }
-      - uses: actions/checkout@v4
-        with: { repository: Neperion/nox, path: nox }
-      - run: system_profiler SPDisplaysDataType || true
-      - name: Build Nox (from the seed for Apple silicon, there is none for Intel)
+      - run: mkdir /tmp/pages && tar -xzf probe/pages.tgz -C /tmp/pages
+      - name: page tests
         run: |
-          cd nox && mkdir -p bin && head -5 bootstrap/seed/aarch64-macos.c | cut -c1-300
-          sed -i.arm "s/\"yield\"/\"pause\"/g" bootstrap/seed/aarch64-macos.c
-          time cc -std=gnu11 -fwrapv -fno-strict-aliasing -ffp-contract=off -w -O1 bootstrap/seed/aarch64-macos.c -o bin/nox0 -lm
-          time bin/nox0 build compiler/nox.nox --target x86_64-macos --cc cc -O safe -o bin/nox
-          echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
-      - name: Tests (Metal)
-        working-directory: gpu
-        run: |
-          failed=
-          for t in compute kernels kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
-            echo "== $t"
-            nox run tests/$t.nox || failed="$failed $t"
-          done
-          for t in kernels kernel_textures shaders subgroups; do
-            echo "== $t -O fast"
-            nox run -O fast tests/$t.nox || failed="$failed $t-fast"
-          done
-          nox build examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window"
-          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+          sudo safaridriver --enable
+          defaults write -g WebKitAllowWebGPUOnVMs -bool true
+          node tests/page/browser.mjs safari probe/nox.js /tmp/pages/*.wasm
+      - name: video frames
+        if: ${{ !cancelled() }}
+        run: node probe/frames.mjs safari
