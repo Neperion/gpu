@@ -6,7 +6,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     env:
       # Mesa's lavapipe: Vulkan on the processor
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
@@ -28,7 +32,7 @@ jobs:
         id: nox-cache
         with:
           path: nox/bin
-          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
       - name: Build Nox
         if: steps.nox-cache.outputs.cache-hit != 'true'
         run: cd nox && sh bootstrap/build.sh
@@ -36,7 +40,11 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev gcc-mingw-w64-x86-64 clang lld
+          sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev
+      - name: Packages for Windows and a page
+        if: runner.arch == 'X64'
+        run: |
+          sudo apt-get install -y gcc-mingw-w64-x86-64 clang lld
           # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
           v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
           sudo apt-get install -y libclang-rt-$v-dev-wasm32
@@ -67,6 +75,7 @@ jobs:
           nox build tools/wgsl_check.nox -o /tmp/wgsl_check
           /tmp/wgsl_check tests/compute.wgsl tests/timer.wgsl tests/layout.wgsl
       - name: Build for Windows and a page
+        if: runner.arch == 'X64'
         working-directory: gpu
         run: |
           nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
@@ -96,7 +105,7 @@ jobs:
         id: nox-cache
         with:
           path: nox/bin
-          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
       - name: Build Nox
         if: steps.nox-cache.outputs.cache-hit != 'true'
         run: cd nox && sh bootstrap/build.sh --from seed
