@@ -115,6 +115,7 @@ export {
     device_sampler,
     sampler_drop,
     ExternalTexture,
+    device_has_external_texture,
     device_external_texture,
     external_texture_drop,
     queue_copy_external_image,
@@ -522,6 +523,7 @@ extern "gpu" begin_occlusion_query: proc(pass: Object, index: u32);
 extern "gpu" end_occlusion_query: proc(pass: Object);
 extern "gpu" submit: proc(queue: Object, commands: *[]Object);
 extern "gpu" write_buffer: proc(queue: Object, buffer: Object, offset: f64, data: js.Bytes);
+extern "gpu" has_external_texture: proc(device: Object) -> bool;
 extern "gpu" import_external_texture: proc(device: Object, desc: GPUExternalTextureDescriptor) -> Object;
 extern "gpu" copy_external_image: proc(queue: Object, source: GPUCopyExternalImageSourceInfo, dest: GPUCopyExternalImageDestInfo, size: GPUExtent3D);
 extern "gpu" write_texture: proc(queue: Object, dest: GPUTexelCopyTextureInfo, data: js.Bytes, layout: GPUTexelCopyBufferLayout, size: GPUExtent3D);
@@ -1608,6 +1610,10 @@ queue_write_buffer := proc(q: Queue, b: Buffer, offset: u64, bytes: *[]u8) {
 // ---- a page's video and pictures
 
 COLOR_SPACE: [2]*str = ["srgb"&, "display-p3"&];
+
+device_has_external_texture := proc(d: Device) -> bool {
+    return has_external_texture(d);
+};
 
 device_external_texture := proc(d: Device, desc: *gpu.ExternalTextureDescriptor) -> ExternalTexture {
     return usize.from(import_external_texture(d, .{ .label = desc*.label, .source = desc*.source, .colorSpace = COLOR_SPACE[gpu.PredefinedColorSpace.tag_of(desc*.color_space)] }).id);

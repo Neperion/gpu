@@ -109,6 +109,23 @@ function described(source, m) {
     return `gpu: ${name}:${m.lineNum - line + 1}:${column + 1}: ${m.type}: ${m.message}\n    ${text}\n    ${marks}`;
 }
 
+// A video's frame (a VideoFrame, a <video>) drawn into `canvas`, for a
+// browser whose copyExternalImageToTexture takes neither (Firefox 162).
+// Whether `source` is one.
+function drawVideo(source, canvas) {
+    if (typeof VideoFrame !== "undefined" && source instanceof VideoFrame) {
+        canvas.width = source.displayWidth;
+        canvas.height = source.displayHeight;
+    } else if (typeof HTMLVideoElement !== "undefined" && source instanceof HTMLVideoElement) {
+        canvas.width = source.videoWidth;
+        canvas.height = source.videoHeight;
+    } else {
+        return false;
+    }
+    canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+    return true;
+}
+
 export class Gpu {
     // `options.canvas(id)`: the canvas of a `WindowHandle.canvas` (by
     // default the page's id-th canvas, from 1). `options.log(text)`: where
@@ -123,6 +140,7 @@ export class Gpu {
         this.sources = new WeakMap();   // shader module -> { code, label, parts }
         this.texts = new Map();         // a wait's word -> the text its answer left
         this.program = null;
+        this.frame = null;              // the canvas of drawVideo, once needed
     }
 
     // After the glue's `load`: the program, whose memory gets the answers
@@ -401,8 +419,21 @@ export class Gpu {
                 end_occlusion_query: (pass) => pass.endOcclusionQuery(),
                 submit: (queue, commands) => queue.submit(commands),
                 write_buffer: (queue, buffer, offset, data) => queue.writeBuffer(buffer, offset, data),
-                import_external_texture: (device, desc) => device.importExternalTexture(desc),
-                copy_external_image: (queue, source, dest, size) => queue.copyExternalImageToTexture(source, dest, size),
+                has_external_texture: (device) => typeof device.importExternalTexture === "function",
+                import_external_texture(device, desc) {
+                    if (!device.importExternalTexture) throw new Error("gpu: this browser has no external textures (Device.has_external_texture)");
+                    return device.importExternalTexture(desc);
+                },
+                copy_external_image(queue, source, dest, size) {
+                    try {
+                        queue.copyExternalImageToTexture(source, dest, size);
+                    } catch (e) {
+                        if (!(e instanceof TypeError)) throw e;
+                        self.frame ??= new OffscreenCanvas(1, 1);
+                        if (!drawVideo(source.source, self.frame)) throw e;
+                        queue.copyExternalImageToTexture({ ...source, source: self.frame }, dest, size);
+                    }
+                },
                 write_texture: (queue, dest, data, layout, size) => queue.writeTexture(dest, data, layout, size),
                 work_done(queue, word) {
                     queue.onSubmittedWorkDone().then(

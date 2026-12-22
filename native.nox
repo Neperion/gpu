@@ -117,6 +117,7 @@ export {
     device_sampler,
     sampler_drop,
     ExternalTexture,
+    device_has_external_texture,
     device_external_texture,
     external_texture_drop,
     queue_copy_external_image,
@@ -1967,6 +1968,8 @@ queue_write_buffer := proc(q: Queue, b: Buffer, offset: u64, bytes: *[]u8) {
 };
 
 // ---- a page's video and pictures: the desktop has none
+
+device_has_external_texture := proc(d: Device) -> bool { return false };
 
 device_external_texture := proc(d: Device, desc: *gpu.ExternalTextureDescriptor) -> ExternalTexture {
     std.panic("gpu: external textures are a page's (the desktop has no video elements)");

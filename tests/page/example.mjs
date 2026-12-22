@@ -6,8 +6,9 @@
 //
 // NOX.JS: the compiler's lib/js/nox.js; MEDIA: the media library's folder.
 // examples/web/window.wasm and its glue window.js must be built first
-// (examples/web/index.html says how). Playwright and Chrome as for
-// chrome.mjs.
+// (examples/web/index.html says how). Needs Playwright
+// (PLAYWRIGHT: where its index.mjs is, else the package `playwright`) and
+// a Chrome with WebGPU and JSPI (CHROME: its path, else Playwright's own).
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

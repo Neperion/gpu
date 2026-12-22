@@ -85,9 +85,19 @@ jobs:
           nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
           nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
           nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
-          for f in tests/compute.nox tests/kernels.nox tests/kernel_textures.nox tests/shaders.nox tests/subgroups.nox tests/render.nox tests/timer.nox tests/surface.nox tests/pipelines.nox tests/errors.nox tests/layout.nox tests/newer.nox tests/upload.nox tests/bundles.nox tests/arrays.nox tests/external.nox examples/window.nox; do
-            nox build --target wasm32-freestanding "$f" -o /tmp/out.wasm --js /tmp/out.js
+          nox build examples/window.nox --target wasm32-freestanding -o /tmp/window.wasm --js /tmp/window.js
+          mkdir /tmp/pages
+          cp ../nox/lib/js/nox.js /tmp/pages
+          for t in compute kernels kernel_textures shaders subgroups render timer surface pipelines errors layout newer upload bundles arrays external; do
+            nox build --target wasm32-freestanding tests/$t.nox -o /tmp/pages/$t.wasm --js /tmp/pages/$t.js
           done
+      - name: Tests in a page (Chrome and Firefox)
+        if: runner.arch == 'X64'
+        working-directory: gpu
+        run: |
+          export PATH="$CHROMEWEBDRIVER:$GECKOWEBDRIVER:$PATH"
+          node tests/page/browser.mjs chrome /tmp/pages/nox.js /tmp/pages/*.wasm
+          node tests/page/browser.mjs firefox /tmp/pages/nox.js /tmp/pages/*.wasm
 
   macos:
     runs-on: macos-15   # Apple silicon, its GPU (Metal) through Apple's virtual machine
@@ -127,6 +137,13 @@ jobs:
             nox run -O fast tests/$t.nox || failed="$failed $t-fast"
           done
           nox build tools/shader_time.nox -o /tmp/shader_time && /tmp/shader_time tests/compute.wgsl tests/timer.wgsl || failed="$failed shader_time"
+          # some as programs for Intel Macs, which Rosetta runs
+          for t in compute render kernels shaders; do
+            echo "== $t (x86-64)"
+            nox run --target x86_64-macos tests/$t.nox || failed="$failed $t-x86_64"
+          done
           # a window for 100 frames (stopped after a minute)
-          nox build examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window"
+          for target in aarch64 x86_64; do
+            nox build --target $target-macos examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window-$target"
+          done
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi

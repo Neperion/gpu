@@ -8,8 +8,8 @@ one API on the desktop and in a page, with timers for passes. Shaders
 |---|---|---|
 | Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on Mesa's lavapipe, on x86-64 and AArch64) |
 | Windows | wgpu-native (Direct3D 12 or Vulkan) | works (cross-built with MinGW, run on an NVIDIA GPU) |
-| macOS | wgpu-native (Metal) | works (tested on Apple silicon, on GitHub's virtual Macs) |
-| Page (`--target wasm32-freestanding`) | the browser's WebGPU (`js/gpu.js`) | works (Chrome, Deno) |
+| macOS | wgpu-native (Metal) | works (tested on Apple silicon and as an Intel program, on GitHub's virtual Macs) |
+| Page (`--target wasm32-freestanding`) | the browser's WebGPU (`js/gpu.js`) | works (tested in Chrome, Firefox and Deno; Safari not yet) |
 
 ## Getting started
 
@@ -612,7 +612,10 @@ In WGSL, an external texture is `texture_external`, read with
 a layout made by hand names it `.external_texture`. Import it again each
 frame. From a video element, it holds only until the page's current task
 ends, which is when the program waits or a frame is drawn. From a
-VideoFrame, it holds until that frame is closed. `copy_external_image`
+VideoFrame, it holds until that frame is closed. Not every browser has
+external textures (Firefox 162 doesn't): `device.has_external_texture()`
+says, and `copy_external_image` puts a frame into a texture there (in
+Firefox through a canvas, since it doesn't take a video as it is). It
 needs a texture with `.copy_dst` and `.render_attachment`, in a format of
 8, 16 or 32-bit unorm or float channels.
 
@@ -751,7 +754,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
-| `tests/external.nox` | a page's canvas copied into a texture (as it is and flipped), and a VideoFrame of it read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (headless Chrome only: it needs the page's pictures from `tests/page/chrome.mjs`) |
+| `tests/external.nox` | a page's canvas (as it is and flipped) and a VideoFrame of it copied into a texture, and the frame read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (a browser only: it needs the page's pictures from `tests/page/browser.mjs`) |
 | `tests/threads.nox` | four threads on one device, each with its own buffers, commands and read-backs through a shared pipeline, and its own error scopes (one thread's errors never land in another's); devices made and dropped on two threads at once; `-- ROUNDS` |
 | `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
 
@@ -764,8 +767,8 @@ then
 
 ```sh
 deno run --unstable-webgpu -A tests/page/run.mjs NOX/lib/js/nox.js tests/compute.wasm
-node tests/page/chrome.mjs NOX/lib/js/nox.js tests/*.wasm     # headless Chrome, through Playwright
-node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after building window.wasm
+node tests/page/browser.mjs chrome NOX/lib/js/nox.js tests/*.wasm     # or firefox, safari: through its WebDriver
+node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after building window.wasm (Chrome, through Playwright)
 ```
 
 ## Layout
