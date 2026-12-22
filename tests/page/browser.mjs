@@ -66,7 +66,8 @@ import { Gpu } from "./gpu.js";
 const picture = document.createElement("canvas");
 picture.width = picture.height = 4;
 {
-    const c = picture.getContext("2d");
+    // (kept in memory: Safari in a virtual machine draws none on the GPU)
+    const c = picture.getContext("2d", { willReadFrequently: true });
     for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
         c.fillStyle = "rgb(" + 60 * x + ", " + 60 * y + ", 200)";
         c.fillRect(x, y, 1, 1);
@@ -74,14 +75,7 @@ picture.width = picture.height = 4;
 }
 const tests = {
     picture: () => picture,
-    video_frame: () => {
-        try {
-            return new VideoFrame(picture, { timestamp: 0 });
-        } catch {                            // (Safari 27: "Canvas has no frame")
-            const { data } = picture.getContext("2d").getImageData(0, 0, 4, 4);
-            return new VideoFrame(data, { format: "RGBA", codedWidth: 4, codedHeight: 4, timestamp: 0 });
-        }
-    },
+    video_frame: () => new VideoFrame(picture, { timestamp: 0 }),
     close_frame: (frame) => frame.close(),
 };
 window.run = async (name) => {
