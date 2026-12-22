@@ -67,9 +67,17 @@ try {
     }
     const made = await command("POST", "/session", { capabilities: { alwaysMatch: driver.wants } });
     session = `/session/${made.sessionId}`;
-    console.log(`${made.capabilities.browserName} ${made.capabilities.browserVersion}`);
     await command("POST", `${session}/timeouts`, { script: 120_000 });
     await command("POST", `${session}/url`, { url: page });
+    const adapter = await command("POST", `${session}/execute/async`, {
+        script: `const done = arguments[0];
+            if (!navigator.gpu) return done("no WebGPU");
+            navigator.gpu.requestAdapter().then((a) => done(a
+                ? [a.info?.vendor, a.info?.architecture, a.info?.device, a.info?.description].filter((s) => s).join(", ") || "an adapter without a name"
+                : "no adapter"), (e) => done("no adapter: " + e.message));`,
+        args: [],
+    });
+    console.log(`${made.capabilities.browserName} ${made.capabilities.browserVersion}: ${adapter}`);
     for (const p of programs) {
         const name = path.basename(p);
         const { code, output } = await command("POST", `${session}/execute/async`, {

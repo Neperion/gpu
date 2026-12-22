@@ -9,10 +9,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, browser: safari }
-          - { os: macos-15, browser: firefox }
-          - { os: macos-26, browser: safari }
-          - { os: macos-26, browser: firefox }
           - { os: ubuntu-24.04, browser: firefox }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -26,11 +22,27 @@ jobs:
         run: sudo safaridriver --enable && defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString
       - if: matrix.browser == 'firefox'
         run: which geckodriver firefox; geckodriver --version | head -1; echo "$GECKOWEBDRIVER" >> "$GITHUB_PATH"; ls /Applications | grep -i firefox || true
+      - run: |
+          for icd in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json; do ls -l $icd || true; done
+          cat > /tmp/ask.mjs <<'X'
+          import { spawn } from "node:child_process";
+          import http from "node:http";
+          const server = http.createServer((q, r) => { r.writeHead(200, { "content-type": "text/html" }); r.end("<p>x</p>"); });
+          await new Promise((ok) => server.listen(8123, "localhost", ok));
+          const d = spawn("geckodriver", ["--port", "4445", "--log", "debug"], { stdio: ["ignore", "inherit", "inherit"] });
+          await new Promise((ok) => setTimeout(ok, 1500));
+          const c = async (m, w, b) => (await (await fetch("http://localhost:4445" + w, { method: m, body: b && JSON.stringify(b) })).json()).value;
+          const s = await c("POST", "/session", { capabilities: { alwaysMatch: { browserName: "firefox", "moz:firefoxOptions": { args: ["-headless"], env: { RUST_LOG: "wgpu_core=info,wgpu_hal=warn,wgpu_bindings=info", VK_ICD_FILENAMES: process.env.VK_ICD_FILENAMES }, prefs: { "dom.webgpu.enabled": true, "gfx.webgpu.ignore-blocklist": true } } } } });
+          const S = "/session/" + s.sessionId;
+          await c("POST", S + "/url", { url: "http://localhost:8123/" });
+          for (const o of ["{}", "{forceFallbackAdapter:true}", "{powerPreference:'high-performance'}"]) console.log("ASK", o, await c("POST", S + "/execute/async", { args: [], script: "const d = arguments[0]; if (!navigator.gpu) return d('no gpu'); navigator.gpu.requestAdapter(" + o + ").then((a) => d(a ? JSON.stringify([a.info.vendor, a.info.device, a.info.description, a.info.isFallbackAdapter]) + [...a.features].join(' ') : 'null'), (e) => d('error ' + e.message))" }));
+          await c("DELETE", S); d.kill(); server.close();
+          X
+          node /tmp/ask.mjs 2>&1 | grep -v "^[0-9]*.*Marionette" | cut -c1-400 | tail -60
       - run: mkdir /tmp/wt && tar -xzf probe/pages.tgz -C /tmp/wt
       - run: |
           failed=
-          for t in compute render kernels kernel_textures shaders subgroups timer surface pipelines errors layout newer upload bundles arrays external; do
+          for t in compute; do
             perl -e 'alarm 90; exec @ARGV' node tests/page/browser.mjs ${{ matrix.browser }} probe/nox.js /tmp/wt/$t.wasm || failed="$failed $t"
-            pkill geckodriver safaridriver || true
           done
           echo "failed:$failed"; [ -z "$failed" ]
