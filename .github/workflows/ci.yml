@@ -85,7 +85,10 @@ jobs:
         with:
           name: pages
           path: pages
-      - run: sudo safaridriver --enable
+      - name: Let Safari be driven, and use the GPU in a virtual machine
+        run: |
+          sudo safaridriver --enable
+          defaults write -g WebKitAllowWebGPUOnVMs -bool true
       - name: Tests in a page (Safari and Firefox)
         run: |
           export PATH="$GECKOWEBDRIVER:$PATH"

@@ -614,7 +614,8 @@ frame. From a video element, it holds only until the page's current task
 ends, which is when the program waits or a frame is drawn. From a
 VideoFrame, it holds until that frame is closed. Not every browser has
 external textures (Firefox 162 doesn't): `device.has_external_texture()`
-says, and `copy_external_image` puts a frame into a texture there. It
+says, and `copy_external_image` puts a frame into a texture there (in
+Firefox through a canvas, since it doesn't take a video as it is). It
 needs a texture with `.copy_dst` and `.render_attachment`, in a format of
 8, 16 or 32-bit unorm or float channels.
 
