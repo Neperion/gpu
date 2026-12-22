@@ -31,7 +31,7 @@ jobs:
           await new Promise((ok) => server.listen(8123, "localhost", ok));
           const d = spawn("geckodriver", ["--port", "4445", "--log", "debug"], { stdio: ["ignore", "inherit", "inherit"] });
           await new Promise((ok) => setTimeout(ok, 1500));
-          const c = async (m, w, b) => (await (await fetch("http://localhost:4445" + w, { method: m, body: b && JSON.stringify(b) })).json()).value;
+          const c = async (m, w, b) => (await (await fetch("http://localhost:4445" + w, { method: m, headers: { "content-type": "application/json" }, body: b && JSON.stringify(b) })).json()).value;
           const s = await c("POST", "/session", { capabilities: { alwaysMatch: { browserName: "firefox", "moz:firefoxOptions": { args: ["-headless"], env: { RUST_LOG: "wgpu_core=info,wgpu_hal=warn,wgpu_bindings=info", VK_ICD_FILENAMES: process.env.VK_ICD_FILENAMES }, prefs: { "dom.webgpu.enabled": true, "gfx.webgpu.ignore-blocklist": true } } } } });
           const S = "/session/" + s.sessionId;
           await c("POST", S + "/url", { url: "http://localhost:8123/" });
