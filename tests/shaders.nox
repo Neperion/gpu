@@ -647,18 +647,20 @@ Test.sides := proc(this: *mut Self) -> Result(gpu.Error) {
     defer back_groups.drop();
     encoder := device.encoder();
     pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = many.view(), .resolve = target.view(), .clear = .{ .b = 1 } }]& });
-    pass.set_scissor(0, 0, 64, 32);
-    pass.use(front, front_groups, ());
-    pass.draw(3);
-    pass.set_scissor(0, 32, 32, 32);
+    // (both from the corner: lavapipe on AArch64 shades some samples a row
+    // above and a column left of a scissor that starts further in)
+    pass.set_scissor(0, 0, 32, 64);
     pass.use(back, back_groups, ());
+    pass.draw(3);
+    pass.set_scissor(0, 0, 64, 16);
+    pass.use(front, front_groups, ());
     pass.draw(3);
     pass.end();
     device.queue.submit([encoder.finish()]&);
     got: [8]u32 = undefined;
     try this.read(counts, got mut&[..]);
     for n: in got&, k: usize in 0.. {
-        if n* != (32 * 32 if k < 4 else 64 * 32) {
+        if n* != (32 * 64 if k < 4 else 64 * 16) {
             this.wrong(f"sample {k % 4} of the {"back"& if k < 4 else "front"&}: {n*} pixels");
         }
     }
