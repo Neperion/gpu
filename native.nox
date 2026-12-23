@@ -466,6 +466,9 @@ instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
     }
     // (WGPU_DEBUG and WGPU_VALIDATION still have the last word)
     extras.flags = (w.WGPUInstanceFlag_Debugging if options*.debug else w.WGPUInstanceFlag_Default) | w.WGPUInstanceFlag_WithEnv;
+    if options*.unfinished_drivers {
+        extras.flags |= w.WGPUInstanceFlag_AllowUnderlyingNoncompliantAdapter;
+    }
     on_xlib := false;
     if options*.window? => h: {
         extras.displayHandle = display_of(h);
