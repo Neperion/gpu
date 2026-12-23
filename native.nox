@@ -400,7 +400,15 @@ BACKENDS: [5]w.WGPUInstanceBackend = [
     w.WGPUInstanceBackend_BrowserWebGPU,
 ];
 
+// What wgpu writes only to its log: errors (with `debug`, warnings too).
+// A device it says is lost at once may have its reason only there.
+on_log := proc.callconv(.C)(level: w.WGPULogLevel, message: w.WGPUStringView, user: ?[*mut]u8) {
+    eprintln(f"gpu: wgpu: {text(message)}");
+};
+
 instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
+    w.wgpuSetLogCallback(on_log&, null);
+    w.wgpuSetLogLevel(w.WGPULogLevel_Warn if options*.debug else w.WGPULogLevel_Error);
     extras := std.mem.zeroes(w.WGPUInstanceExtras);
     extras.chain.sType = w.WGPUSType_InstanceExtras;
     if options*.backend? => b: {
@@ -1133,11 +1141,12 @@ view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
     return layers;
 };
 
-// Whether `textureNumLayers` is wrong on this device: wgpu 29 on Direct3D 12
-// (kernel.nox works around it; wgpu 30 has it right).
+// Whether `textureNumLayers` is wrong on this device (kernel.nox works
+// around it): wgpu 29 on Direct3D 12 (wgpu 30 has it right), and on OpenGL,
+// where a storage texture's doesn't compile.
 miscounts_layers := proc(d: Device) -> bool {
     i := device_index(d)? orelse return false;
-    return device_backends[i] == .dx12;
+    return device_backends[i] == .dx12 or device_backends[i] == .gl;
 };
 
 view_drop := proc(v: TextureView) {

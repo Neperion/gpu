@@ -6,7 +6,7 @@ one API on the desktop and in a page, with timers for passes. Shaders
 
 | Where | Through | State |
 |---|---|---|
-| Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on Mesa's lavapipe, on x86-64 and AArch64) |
+| Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on an NVIDIA GTX 1060, windows on Wayland and X11, and on Mesa's lavapipe on x86-64 and AArch64) |
 | Windows | wgpu-native (Direct3D 12 or Vulkan) | works (cross-built with MinGW, run on an NVIDIA GPU) |
 | macOS | wgpu-native (Metal) | works (tested on Apple silicon and as an Intel program, on GitHub's virtual Macs) |
 | Page (`--target wasm32-freestanding`) | the browser's WebGPU (`js/gpu.js`) | works (tested in Chrome, Firefox, Safari 27 on macOS 26, and Deno) |
@@ -372,6 +372,19 @@ Windows, and keep Direct3D 12 as a fallback for machines without a working
 Vulkan driver.
 What a cache would take, and what it gave when built and measured, is in
 [docs/pipeline-cache/](docs/pipeline-cache/README.md).
+
+**On Linux, count on Vulkan.** wgpu falls back to OpenGL when it finds no
+Vulkan card, and little is sure to work there. On Mesa's OpenGL, buffers,
+kernels, drawing and 2D textures do; wgpu gets 1D, multisampled and cube
+textures and some layers of texture arrays wrong, and doesn't copy depth
+textures. On NVIDIA's driver (580, a GTX 1060) wgpu gives no OpenGL device at
+all ("Parent device is lost"). wgpu also passes over cards whose Vulkan
+driver says it isn't finished, such as Mesa's for Intel graphics of 2013
+(Haswell); with `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` in the
+environment it offers them.
+
+What wgpu writes to its log goes to stderr, after `gpu: wgpu:`: errors, and
+with `.debug = true` warnings too.
 
 WGSL's `textureNumLayers` is wrong on Direct3D 12: wgpu 29 answers with the
 number of mip levels, and a storage texture's shader doesn't compile
