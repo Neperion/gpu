@@ -697,6 +697,10 @@ InstanceOptions := struct {
     // against WebGPU's rules either way. The variables WGPU_DEBUG and
     // WGPU_VALIDATION (1 or 0) override it.
     debug: bool = false,
+    // A window to draw in later, for OpenGL on Linux: it draws only on a
+    // display that it knew from the start. The instance's other windows
+    // must then be on the same display. Vulkan doesn't need it.
+    window: ?std.WindowHandle = null,
 };
 
 // Where adapters and windows' surfaces come from.

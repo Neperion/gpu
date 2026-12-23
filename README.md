@@ -374,14 +374,15 @@ What a cache would take, and what it gave when built and measured, is in
 [docs/pipeline-cache/](docs/pipeline-cache/README.md).
 
 **On Linux, count on Vulkan.** wgpu falls back to OpenGL when it finds no
-Vulkan card, and little is sure to work there. On Mesa's OpenGL, buffers,
-kernels, drawing and 2D textures do; wgpu gets 1D, multisampled and cube
-textures and some layers of texture arrays wrong, and doesn't copy depth
-textures. On NVIDIA's driver (580, a GTX 1060) wgpu gives no OpenGL device at
-all ("Parent device is lost"). wgpu also passes over cards whose Vulkan
-driver says it isn't finished, such as Mesa's for Intel graphics of 2013
-(Haswell); with `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` in the
-environment it offers them.
+Vulkan card, and not everything works there. On Mesa's OpenGL, buffers,
+kernels, drawing, 2D textures and windows do (those need the instance's
+`.window`); wgpu gets 1D, multisampled and cube textures and some layers of
+texture arrays wrong, and doesn't copy depth textures. On NVIDIA's driver
+(580, a GTX 1060) wgpu gives no OpenGL device at all ("Parent device is
+lost"). wgpu also passes over cards whose Vulkan driver says it isn't
+finished, such as Mesa's for Intel graphics of 2013 (Haswell); with
+`WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` in the environment it offers
+them.
 
 What wgpu writes to its log goes to stderr, after `gpu: wgpu:`: errors, and
 with `.debug = true` warnings too.
@@ -413,6 +414,10 @@ surface.present();
 view.drop();
 texture.drop();
 ```
+
+On Linux, `gpu.Instance.new(.{ .window = win&.handle() })` lets the program
+draw in its windows with OpenGL too, on computers without a Vulkan card
+(see [Backends](#backends)): OpenGL has to know the display from the start.
 
 `examples/window.nox` is a whole program (media's window, a turning
 triangle), and `examples/web/` the same program in a page.
