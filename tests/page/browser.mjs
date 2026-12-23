@@ -3,7 +3,8 @@
 // `suspending` (JSPI: Chrome 137, Firefox 153, Safari 27), and a 64x48
 // canvas in the page. The browser is driven through its WebDriver, which
 // must be on the PATH: chromedriver, geckodriver or safaridriver (once
-// allowed with `sudo safaridriver --enable`).
+// allowed with `sudo safaridriver --enable`; in a virtual machine Safari
+// has WebGPU after `defaults write -g WebKitAllowWebGPUOnVMs -bool true`).
 //
 //   node tests/page/browser.mjs chrome|firefox|safari NOX.JS PROGRAM.wasm...
 //
@@ -65,7 +66,8 @@ import { Gpu } from "./gpu.js";
 const picture = document.createElement("canvas");
 picture.width = picture.height = 4;
 {
-    const c = picture.getContext("2d");
+    // (kept in memory: Safari in a virtual machine draws none on the GPU)
+    const c = picture.getContext("2d", { willReadFrequently: true });
     for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
         c.fillStyle = "rgb(" + 60 * x + ", " + 60 * y + ", 200)";
         c.fillRect(x, y, 1, 1);

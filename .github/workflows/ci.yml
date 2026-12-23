@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -98,6 +99,32 @@ jobs:
           export PATH="$CHROMEWEBDRIVER:$GECKOWEBDRIVER:$PATH"
           node tests/page/browser.mjs chrome /tmp/pages/nox.js /tmp/pages/*.wasm
           node tests/page/browser.mjs firefox /tmp/pages/nox.js /tmp/pages/*.wasm
+      - uses: actions/upload-artifact@v4   # for Safari, below
+        if: runner.arch == 'X64'
+        with:
+          name: pages
+          path: /tmp/pages
+          retention-days: 1
+
+  safari:
+    needs: test
+    runs-on: macos-26   # Safari has WebGPU from macOS 26 on
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pages
+          path: /tmp/pages
+      - name: Tests in a page (Safari)
+        run: |
+          sudo safaridriver --enable
+          # in a virtual machine Safari has a graphics card only when asked
+          defaults write -g WebKitAllowWebGPUOnVMs -bool true
+          # not the bundles: on many of GitHub's Macs, Apple's driver for virtual
+          # machines hangs on Metal's indirect command buffers (without a browser
+          # too), which Safari makes them from, and then runs nothing more
+          rm /tmp/pages/bundles.wasm
+          node tests/page/browser.mjs safari /tmp/pages/nox.js /tmp/pages/*.wasm
 
   macos:
     runs-on: macos-15   # Apple silicon, its GPU (Metal) through Apple's virtual machine
