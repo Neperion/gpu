@@ -379,6 +379,14 @@ says of itself that it isn't finished, such as Mesa's for Intel graphics of
 too (or `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` in the environment):
 on an Intel HD 4600 (Haswell) all of gpu's tests pass that way.
 
+An X11 window can fail when the X server runs on another card than the one
+that draws: with the desktop on a GTX 1060 (driver 580), the X server refuses
+the pictures of the same laptop's Intel HD 4600, and `surface.configure` stops
+the program with "Invalid surface". Vulkan's own demo, vkcube, fails there
+too. A Wayland window works (media opens one on a Wayland desktop), and so
+does an X11 window with `MESA_VK_WSI_DEBUG=sw` in the environment, which has
+Mesa copy each picture with the processor.
+
 Without a Vulkan card wgpu falls back to OpenGL, and not everything works
 there. On Mesa's OpenGL, buffers, kernels, drawing, 2D textures and windows
 do (those need the instance's `.window`); wgpu gets 1D, multisampled and
