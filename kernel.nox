@@ -334,7 +334,8 @@ kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
 
 // wgpu 29 counts the layers of a texture array wrong on Direct3D 12: for a
 // sampled texture it answers how many mip levels there are, and for a
-// storage texture it writes HLSL that doesn't compile (gpu.backend's
+// storage texture it writes HLSL that doesn't compile. On OpenGL its GLSL
+// for a storage texture doesn't compile either (gpu.backend's
 // `miscounts_layers`). So there `bind` tells the shader: `nox_layers`, the
 // binding after the others, has a number for each of them, and this is the
 // shader's WGSL with each `textureNumLayers(photos)` read from it.

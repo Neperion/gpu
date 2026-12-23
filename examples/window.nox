@@ -33,7 +33,7 @@ App := struct {
 // The GPU's half: a surface in the window, a device, the pipeline.
 App.new := proc(win: media.Window, stop_after: usize) -> Result(gpu.Error, Self) {
     s := std.Stream.blocking();
-    instance := gpu.Instance.new();
+    instance := gpu.Instance.new(.{ .window = win&.handle() });
     surface := try instance.surface(win&.handle());
     adapter := try instance.adapter(s, .{ .surface = surface });
     device := try adapter.device(s, .{ .label = "window"& });

@@ -11,6 +11,7 @@
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
+c := import("c");
 gpu := import("gpu.nox");
 w := import("webgpu/wgpu.h");
 Stream := std.Stream;
@@ -298,6 +299,7 @@ answer := proc(user: ?[*mut]u8, ok: bool, value: usize) {
 // make, drop and pump them at once: `tables` guards both lists (a few
 // instructions at a time, never across a call into wgpu).
 static instances: [8]Instance = [null].repeat(8);
+static instance_on_xlib: [8]bool = [false].repeat(8);      // made for a window of xcb's, with `xlib_display`
 static devices: [32]Device = [null].repeat(32);
 static device_backends: [32]gpu.Backend = undefined;
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
@@ -400,7 +402,63 @@ BACKENDS: [5]w.WGPUInstanceBackend = [
     w.WGPUInstanceBackend_BrowserWebGPU,
 ];
 
+// What wgpu writes only to its log: errors (with `debug`, warnings too).
+// A device it says is lost at once may have its reason only there.
+on_log := proc.callconv(.C)(level: w.WGPULogLevel, message: w.WGPUStringView, user: ?[*mut]u8) {
+    eprintln(f"gpu: wgpu: {text(message)}");
+};
+
+// The display that a window is on, for wgpu's OpenGL on Linux: it has to
+// know it when the instance is made. Of X11's connections wgpu takes only
+// Xlib's there, so a window made through xcb gets one to the same server.
+display_of := proc(h: std.WindowHandle) -> w.WGPUNativeDisplayHandle {
+    d := std.mem.zeroes(w.WGPUNativeDisplayHandle);
+    switch h {
+        .wayland => x: do {
+            d.@"type" = w.WGPUNativeDisplayHandleType_Wayland;
+            d.data.wayland.display = x.display;
+        }
+        .xlib => x: do {
+            d.@"type" = w.WGPUNativeDisplayHandleType_Xlib;
+            d.data.xlib.display = x.display;
+        }
+        .xcb do {
+            if xlib_display()? => display: {
+                d.@"type" = w.WGPUNativeDisplayHandleType_Xlib;
+                d.data.xlib.display = display;
+            }
+        }
+        else { }
+    }
+    return d;
+};
+
+extern dlopen: proc(name: c.str, flags: c.int) -> ?[*mut]u8;
+extern dlsym: proc(library: [*mut]u8, name: c.str) -> ?XOpenDisplay;
+XOpenDisplay := proc.callconv(.C)(name: ?c.str) -> ?[*mut]u8;
+
+// The program's own Xlib connection, made when first asked for and kept
+// (every OpenGL instance uses it to its end); null without Xlib.
+static xlib: ?[*mut]u8 = null;
+static xlib_lock: std.atomic.SpinLock = .{ };
+
+xlib_display := proc() -> ?[*mut]u8 {
+    if builtin.target.os != .linux {
+        return null;
+    }
+    xlib_lock mut&.lock();
+    defer xlib_lock mut&.unlock();
+    if xlib == null {
+        library := dlopen("libX11.so.6", 2)? orelse return null;
+        open := dlsym(library, "XOpenDisplay")? orelse return null;
+        xlib = open(null);
+    }
+    return xlib;
+};
+
 instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
+    w.wgpuSetLogCallback(on_log&, null);
+    w.wgpuSetLogLevel(w.WGPULogLevel_Warn if options*.debug else w.WGPULogLevel_Error);
     extras := std.mem.zeroes(w.WGPUInstanceExtras);
     extras.chain.sType = w.WGPUSType_InstanceExtras;
     if options*.backend? => b: {
@@ -408,15 +466,24 @@ instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
     }
     // (WGPU_DEBUG and WGPU_VALIDATION still have the last word)
     extras.flags = (w.WGPUInstanceFlag_Debugging if options*.debug else w.WGPUInstanceFlag_Default) | w.WGPUInstanceFlag_WithEnv;
+    if options*.unfinished_drivers {
+        extras.flags |= w.WGPUInstanceFlag_AllowUnderlyingNoncompliantAdapter;
+    }
+    on_xlib := false;
+    if options*.window? => h: {
+        extras.displayHandle = display_of(h);
+        on_xlib = h == .xcb and extras.displayHandle.@"type" == w.WGPUNativeDisplayHandleType_Xlib;
+    }
     // (Direct3D 12's shader compiler: wgpu's choice, DXC if dxcompiler.dll
     // is beside the program or on the PATH, else FXC)
     desc := std.mem.zeroes(w.WGPUInstanceDescriptor);
     desc.nextInChain = extras.chain mut&;
     inst := w.wgpuCreateInstance(desc&);
     tables mut&.lock();
-    for i: in instances mut&[..] {
+    for i: in instances mut&[..], on: in instance_on_xlib mut&[..] {
         if i* == null {
             i* = inst;
+            on* = on_xlib;
             break;
         }
     }
@@ -460,7 +527,23 @@ instance_adapter := proc(inst: Instance, s: Stream, options: *gpu.AdapterOptions
     }
 };
 
+// Whether `inst` was made for windows of xcb's, and so knows Xlib's display.
+knows_xlib := proc(inst: Instance) -> bool {
+    tables mut&.lock();
+    defer tables mut&.unlock();
+    for i: in instances&[..], on: in instance_on_xlib&[..] {
+        if i* == inst {
+            return on*;
+        }
+    }
+    return false;
+};
+
 instance_surface := proc(inst: Instance, h: std.WindowHandle) -> ?Surface {
+    if h.xcb => x: and knows_xlib(inst) and xlib_display()? => display: {
+        // (every surface has to be on the display that the instance knows)
+        return instance_surface(inst, .{ .xlib = .{ .display = display, .window = x.window } });
+    }
     desc := std.mem.zeroes(w.WGPUSurfaceDescriptor);
     switch h {
         .xcb => x: do {
@@ -1133,11 +1216,12 @@ view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
     return layers;
 };
 
-// Whether `textureNumLayers` is wrong on this device: wgpu 29 on Direct3D 12
-// (kernel.nox works around it; wgpu 30 has it right).
+// Whether `textureNumLayers` is wrong on this device (kernel.nox works
+// around it): wgpu 29 on Direct3D 12 (wgpu 30 has it right), and on OpenGL,
+// where a storage texture's doesn't compile.
 miscounts_layers := proc(d: Device) -> bool {
     i := device_index(d)? orelse return false;
-    return device_backends[i] == .dx12;
+    return device_backends[i] == .dx12 or device_backends[i] == .gl;
 };
 
 view_drop := proc(v: TextureView) {

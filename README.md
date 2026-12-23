@@ -6,7 +6,7 @@ one API on the desktop and in a page, with timers for passes. Shaders
 
 | Where | Through | State |
 |---|---|---|
-| Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on Mesa's lavapipe, on x86-64 and AArch64) |
+| Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on an NVIDIA GTX 1060, an Intel HD 4600, and Mesa's lavapipe on x86-64 and AArch64; windows on Wayland and X11) |
 | Windows | wgpu-native (Direct3D 12 or Vulkan) | works (cross-built with MinGW, run on an NVIDIA GPU) |
 | macOS | wgpu-native (Metal) | works (tested on Apple silicon and as an Intel program, on GitHub's virtual Macs) |
 | Page (`--target wasm32-freestanding`) | the browser's WebGPU (`js/gpu.js`) | works (tested in Chrome, Firefox, Safari 27 on macOS 26, and Deno) |
@@ -373,6 +373,23 @@ Vulkan driver.
 What a cache would take, and what it gave when built and measured, is in
 [docs/pipeline-cache/](docs/pipeline-cache/README.md).
 
+**On Linux, count on Vulkan.** wgpu passes over cards whose Vulkan driver
+says of itself that it isn't finished, such as Mesa's for Intel graphics of
+2012 and 2013. `gpu.Instance.new(.{ .unfinished_drivers = true })` takes them
+too (or `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` in the environment):
+on an Intel HD 4600 (Haswell) all of gpu's tests pass that way.
+
+Without a Vulkan card wgpu falls back to OpenGL, and not everything works
+there. On Mesa's OpenGL, buffers, kernels, drawing, 2D textures and windows
+do (those need the instance's `.window`); wgpu gets 1D, multisampled and
+cube textures and some layers of texture arrays wrong, and doesn't copy
+depth textures. On NVIDIA's driver (580, a GTX 1060) wgpu gives no OpenGL
+device at all ("Parent device is lost"): it gets OpenGL 3.3 there and then
+wants compute shaders of it.
+
+What wgpu writes to its log goes to stderr, after `gpu: wgpu:`: errors, and
+with `.debug = true` warnings too.
+
 WGSL's `textureNumLayers` is wrong on Direct3D 12: wgpu 29 answers with the
 number of mip levels, and a storage texture's shader doesn't compile
 (fixed in wgpu 30). In WGSL of your own, pass the number in a uniform;
@@ -400,6 +417,10 @@ surface.present();
 view.drop();
 texture.drop();
 ```
+
+On Linux, `gpu.Instance.new(.{ .window = win&.handle() })` lets the program
+draw in its windows with OpenGL too, on computers without a Vulkan card
+(see [Backends](#backends)): OpenGL has to know the display from the start.
 
 `examples/window.nox` is a whole program (media's window, a turning
 triangle), and `examples/web/` the same program in a page.
