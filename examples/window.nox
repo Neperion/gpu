@@ -85,7 +85,11 @@ App.step := proc(this: *mut Self) -> bool {
         .err => e: do {
             if e == .outdated or e == .lost {
                 this.resize(this*.win&.size());     // (configured again)
+            } else if e == .occluded {
+                // (nothing waits for the screen now: don't spin)
+                _ = std.Stream.blocking().sleep(10_000_000);
             }
+            return true;
         }
     }
     this*.frame += 1;

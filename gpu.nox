@@ -2530,6 +2530,7 @@ SurfaceError := union {
     timeout:,                            // no picture was free in time: skip the frame
     outdated:,                           // the window changed: configure again
     lost:,                               // configure again (or make a new surface)
+    occluded:,                           // the window can't be seen (macOS says so): skip the frame, and wait a little before the next
     failed:,
 };
 

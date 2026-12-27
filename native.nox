@@ -2137,6 +2137,8 @@ surface_texture := proc(s: Surface) -> Result(gpu.SurfaceError, Texture) {
         return .outdated;
     } else if status == w.WGPUSurfaceGetCurrentTextureStatus_Lost {
         return .lost;
+    } else if u32.from(status) == u32.from(w.WGPUSurfaceGetCurrentTextureStatus_Occluded) {
+        return .occluded;               // (wgpu-native's own status, outside webgpu.h's enum)
     }
     return .failed;
 };
