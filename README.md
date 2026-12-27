@@ -426,6 +426,11 @@ view.drop();
 texture.drop();
 ```
 
+macOS gives no texture for a window that can't be seen (covered,
+minimized, or not on the screen yet just after it opened): that is
+`.occluded`. Skip the frame and sleep a few milliseconds, since nothing
+waits for the screen then.
+
 On Linux, `gpu.Instance.new(.{ .window = win&.handle() })` lets the program
 draw in its windows with OpenGL too, on computers without a Vulkan card
 (see [Backends](#backends)): OpenGL has to know the display from the start.
