@@ -78,6 +78,7 @@ export {
     Surface,
     SurfaceError,
     Timer,
+    TimerOptions,
     // errors, shader messages, the device lost
     ErrorKind,
     DeviceError,
@@ -2532,6 +2533,13 @@ Queue.copy_external_image := proc(self: Self, source: ExternalImage, dest: Exter
     impl.queue_copy_external_image(self.raw, source&, dest&, size);
 };
 
+// How many nanoseconds one step of a timestamp is, for a program that
+// reads a query set by itself (`Timer` counts it in): 1 in a page, and the
+// card's own on the desktop (1 on a GeForce, 10 on a Radeon).
+Queue.timestamp_period := proc(self: Self) -> f64 {
+    return impl.queue_timestamp_period(self.raw);
+};
+
 // Waits until the GPU has done everything submitted so far.
 Queue.done := proc(self: Self, s: std.Stream) -> Result(Error) {
     return self.done_start().await(s);
@@ -2597,87 +2605,121 @@ Surface.present := proc(self: Self) {
 // `.timestamp_query`). Each frame, ask a pass's `timestamps` from
 // `timer.span(label)`, `resolve` before finishing the encoder, and
 // `collect()` after submitting it; the times of finished frames are read
-// back while later ones run (three frames in flight), and `collect` never
-// waits. `mean(label)` is a span's mean in milliseconds since `reset()`.
+// back while later ones run, and `collect` never waits. `mean(label)` is a
+// span's mean in milliseconds since `reset()`.
 //
 //   pass := encoder.compute_pass(.{ .timestamps = timer.span("trace"&) });
 //   ...
 //   timer.resolve(encoder);
 //   device.queue.submit([encoder.finish()]&);
 //   timer.collect();
-TIMER_FRAMES := 3;
-TIMER_SPANS := 32;
-
+//
+// A frame here is what one `resolve` and `collect` take: a program that
+// sends its frame in several submissions, each resolved and collected, has
+// that many of them, and gives `Timer.new` a larger number of `frames`.
+// Passes there is no room for run untimed, and `missed()` counts them.
 Timer := struct {
     device: Device,
     set: QuerySet,
     resolved: Buffer,
-    readback: [TIMER_FRAMES]Buffer,
-    mapping: [TIMER_FRAMES]?Pending = [null].repeat(TIMER_FRAMES),   // a read-back under way
-    labels: [TIMER_FRAMES][TIMER_SPANS]*str = undefined,
-    counts: [TIMER_FRAMES]u32 = [0].repeat(TIMER_FRAMES),
+    spans: usize,                        // how many a frame holds,
+    stride: u64,                         // and the bytes of one in `resolved`
+    tick: f64,                           // a timestamp's unit, in milliseconds
+    frames: *mut []TimerFrame,
+    labels: *mut []*str,                 // `spans` for each frame
+    stamps: *mut []u64,                  // a frame's times, as they are read
     frame: usize = 0,
-    names: [TIMER_SPANS]*str = undefined,
-    sums: [TIMER_SPANS]f64 = [0.0].repeat(TIMER_SPANS),
-    samples: [TIMER_SPANS]u32 = [0].repeat(TIMER_SPANS),
-    known: u32 = 0,
+    seen: List(*str) = .{ },             // the labels with times,
+    sums: List(f64) = .{ },              // their times added up,
+    samples: List(u32) = .{ },           // and how many those are
+    untimed: u64 = 0,
 };
 
-// A timer, or null when the device can't time passes.
-Timer.new := proc(device: Device) -> ?Self {
+TimerFrame := struct {
+    readback: Buffer,
+    mapping: ?Pending = null,            // its read-back, under way
+    count: usize = 0,                    // the spans given for it
+};
+
+// How many frames can be under way at once, from `span` to the `collect`
+// that finds its times, and how many passes one can time.
+TimerOptions := struct { frames: usize = 3, spans: usize = 32 };
+
+// A timer, or null when the device can't time passes. A query set of
+// WebGPU's holds 4096 timestamps, two for each span: `frames * spans` is
+// 2048 at most.
+Timer.new := proc(device: Device, options: TimerOptions = .{ }) -> ?Self {
     if !device.has(.timestamp_query) {
         return null;
     }
-    bytes: u64 = u64.from(TIMER_SPANS) * 16;
-    readback: [TIMER_FRAMES]Buffer = undefined;
-    for b: in readback mut&[..] {
-        b* = device.buffer(.{ .label = "timer read back"&, .size = bytes, .usage = .{ .map_read = true, .copy_dst = true } });
+    (frames:, spans:) = (options.frames, options.spans);
+    if frames == 0 or spans == 0 or frames * spans > 2048 {
+        panic(f"gpu: a timer of {frames} frames of {spans} spans: `frames * spans` goes from 1 to 2048");
+    }
+    a := std.heap.allocator;
+    bytes: u64 = u64.from(spans) * 16;
+    stride := (bytes + 255) / 256 * 256;         // (where WebGPU can resolve to)
+    all := a.alloc(TimerFrame, frames).ok orelse panic("gpu: no memory for a timer");
+    for f: in all {
+        f* = .{ .readback = device.buffer(.{ .label = "timer read back"&, .size = bytes, .usage = .{ .map_read = true, .copy_dst = true } }) };
     }
     return Self{
         .device = device,
-        .set = device.query_set(.{ .label = "timer"&, .kind = .timestamp, .count = TIMER_SPANS * 2 * TIMER_FRAMES }),
-        .resolved = device.buffer(.{ .label = "timer resolved"&, .size = bytes * TIMER_FRAMES, .usage = .{ .query_resolve = true, .copy_src = true } }),
-        .readback = readback,
+        .set = device.query_set(.{ .label = "timer"&, .kind = .timestamp, .count = u32.from(spans * 2 * frames) }),
+        .resolved = device.buffer(.{ .label = "timer resolved"&, .size = stride * frames, .usage = .{ .query_resolve = true, .copy_src = true } }),
+        .spans = spans,
+        .stride = stride,
+        .tick = device.queue.timestamp_period() / 1_000_000.0,
+        .frames = all,
+        .labels = a.alloc(*str, frames * spans).ok orelse panic("gpu: no memory for a timer"),
+        .stamps = a.alloc(u64, spans * 2).ok orelse panic("gpu: no memory for a timer"),
     };
 };
 
 Timer.drop := proc(this: *mut Self) {
-    for m: in this*.mapping&[..] {
-        if m*? => pending: {
+    a := std.heap.allocator;
+    for f: in this*.frames {
+        if f*.mapping? => pending: {
             pending.abandon();
         }
+        f*.readback.drop();
     }
     this*.set.drop();
     this*.resolved.drop();
-    for b: in this*.readback&[..] {
-        b*.drop();
-    }
+    a.free(this*.frames);
+    a.free(this*.labels);
+    a.free(this*.stamps);
+    this*.seen mut&.drop(a);
+    this*.sums mut&.drop(a);
+    this*.samples mut&.drop(a);
 };
 
-// The queries this frame's pass `label` writes, or null when the frame
-// has as many spans as it can hold.
+// The queries this frame's pass `label` writes, or null when there is no
+// room: the frame has as many spans as it can hold, or the times that were
+// in its place haven't been read back yet.
 Timer.span := proc(this: *mut Self, label: *str) -> ?PassTimestamps {
-    f := this*.frame;
-    n := this*.counts[f];
-    if n >= TIMER_SPANS or this*.mapping[f] != null {
+    f := this*.frames[this*.frame];
+    n := f*.count;
+    if n >= this*.spans or f*.mapping != null {
+        this*.untimed += 1;
         return null;
     }
-    this*.labels[f][n] = label;
-    this*.counts[f] = n + 1;
-    first := u32.from(f * TIMER_SPANS + n) * 2;
+    at := this*.frame * this*.spans + n;
+    this*.labels[at]* = label;
+    f*.count = n + 1;
+    first := u32.from(at) * 2;
     return PassTimestamps{ .set = this*.set, .begin = first, .end = first + 1 };
 };
 
 // Records the copies of this frame's times (before `encoder.finish()`).
 Timer.resolve := proc(this: *mut Self, encoder: CommandEncoder) {
-    f := this*.frame;
-    n := this*.counts[f];
-    if n == 0 or this*.mapping[f] != null {
+    f := this*.frames[this*.frame];
+    if f*.count == 0 or f*.mapping != null {
         return;
     }
-    bytes: u64 = u64.from(TIMER_SPANS) * 16;
-    encoder.resolve_query_set(this*.set, u32.from(f * TIMER_SPANS) * 2, n * 2, this*.resolved, bytes * f);
-    encoder.copy_buffer_to_buffer(this*.resolved, bytes * f, this*.readback[f], 0, u64.from(n) * 16);
+    at := this*.stride * this*.frame;
+    encoder.resolve_query_set(this*.set, u32.from(this*.frame * this*.spans) * 2, u32.from(f*.count) * 2, this*.resolved, at);
+    encoder.copy_buffer_to_buffer(this*.resolved, at, f*.readback, 0, u64.from(f*.count) * 16);
 };
 
 // After this frame's commands are submitted: starts reading its times
@@ -2686,25 +2728,25 @@ Timer.resolve := proc(this: *mut Self, encoder: CommandEncoder) {
 // is taken at a later call (meanwhile the frames that would reuse its
 // buffer go untimed: `span` gives null).
 Timer.collect := proc(this: *mut Self) {
-    f := this*.frame;
-    if this*.counts[f] > 0 and this*.mapping[f] == null {
-        this*.mapping[f] = this*.readback[f].map_start(.read, 0, u64.from(this*.counts[f]) * 16);
+    f := this*.frames[this*.frame];
+    if f*.count > 0 and f*.mapping == null {
+        f*.mapping = f*.readback.map_start(.read, 0, u64.from(f*.count) * 16);
     }
-    for i: in 0..TIMER_FRAMES {
-        if this*.mapping[i]? => pending: {
+    for i: in 0..this*.frames.len {
+        if this*.frames[i]*.mapping? => pending: {
             if pending.poll()? => answer: {
                 this.take(i, answer == .ok);
             }
         }
     }
-    this*.frame = (f + 1) % TIMER_FRAMES;
+    this*.frame = (this*.frame + 1) % this*.frames.len;
 };
 
 // Waits for every read-back under way and adds their times (for a tool
 // or a test that stops; a frame calls `collect`).
 Timer.flush := proc(this: *mut Self, s: std.Stream) -> Result(Error) {
-    for i: in 0..TIMER_FRAMES {
-        if this*.mapping[i]? => pending: {
+    for i: in 0..this*.frames.len {
+        if this*.frames[i]*.mapping? => pending: {
             answer := pending.await(s);
             this.take(i, answer == .ok);
             try answer;
@@ -2716,62 +2758,69 @@ Timer.flush := proc(this: *mut Self, s: std.Stream) -> Result(Error) {
 // Adds frame `i`'s times, once its read-back has come (`mapped`: it
 // worked; else the frame's times are lost, as when the device is lost).
 Timer.take := proc(this: *mut Self, i: usize, mapped: bool) {
-    this*.mapping[i] = null;
-    n := this*.counts[i];
-    this*.counts[i] = 0;
+    f := this*.frames[i];
+    f*.mapping = null;
+    n := f*.count;
+    f*.count = 0;
     if !mapped {
+        this*.untimed += n;
         return;
     }
-    stamps: [TIMER_SPANS * 2]u64 = undefined;
-    this*.readback[i].read(0, std.mem.mut_bytes_of(stamps mut&[0..n * 2]));
-    this*.readback[i].unmap();
+    stamps := this*.stamps[0..n * 2];
+    f*.readback.read(0, std.mem.mut_bytes_of(stamps));
+    f*.readback.unmap();
     for k: in 0..n {
-        begin := stamps[k * 2];
-        end := stamps[k * 2 + 1];
-        if end >= begin and end - begin < 100_000_000_000 { // (a pair the GPU didn't write reads as nonsense)
-            this.add(this*.labels[i][k], f64.from(end - begin) / 1_000_000.0);
+        ms := f64.from(i64.bitcast(u64.wrapping.sub(stamps[k * 2 + 1]*, stamps[k * 2]*))) * this*.tick;
+        if ms >= 0.0 and ms < 100_000.0 { // (a pair the GPU didn't write reads as nonsense)
+            this.add(this*.labels[i * this*.spans + k]*, ms);
+        } else {
+            this*.untimed += 1;
         }
     }
 };
 
 Timer.add := proc(this: *mut Self, label: *str, ms: f64) {
-    for k: in 0..this*.known {
-        if this*.names[k].eq(label) {
-            this*.sums[k] += ms;
-            this*.samples[k] += 1;
+    for name: in this*.seen.elems, sum: in this*.sums.elems, count: in this*.samples.elems {
+        if name*.eq(label) {
+            sum* += ms;
+            count* += 1;
             return;
         }
     }
-    if this*.known < TIMER_SPANS {
-        k := this*.known;
-        this*.names[k] = label;
-        this*.sums[k] = ms;
-        this*.samples[k] = 1;
-        this*.known = k + 1;
+    a := std.heap.allocator;
+    kept := this*.seen mut&.append(a, label) == .ok and this*.sums mut&.append(a, ms) == .ok and this*.samples mut&.append(a, 1) == .ok;
+    if !kept {
+        panic("gpu: no memory for a timer");
     }
 };
 
 // A span's mean time in milliseconds since `reset()`, or null if it has
 // none yet.
 Timer.mean := proc(this: *Self, label: *str) -> ?f64 {
-    for k: in 0..this*.known {
-        if this*.names[k].eq(label) and this*.samples[k] > 0 {
-            return this*.sums[k] / f64.from(this*.samples[k]);
+    for name: in this*.seen.elems, sum: in this*.sums.elems, count: in this*.samples.elems {
+        if name*.eq(label) and count* > 0 {
+            return sum* / f64.from(count*);
         }
     }
     return null;
 };
 
+// How many of the spans asked for since `reset()` have no time and won't
+// get one: those that `span` had no room for, and those whose times were
+// lost on the way back. When it isn't 0, the means leave passes out.
+Timer.missed := proc(this: *Self) -> u64 {
+    return this*.untimed;
+};
+
 // The labels with times so far, in the order they first came.
 Timer.labels_seen := proc(this: *Self) -> *[]*str {
-    return this*.names[0..this*.known]&;
+    return this*.seen.elems;
 };
 
 Timer.reset := proc(this: *mut Self) {
-    for k: in 0..this*.known {
-        this*.sums[k] = 0.0;
-        this*.samples[k] = 0;
-    }
+    std.mem.set(this*.sums.elems, 0.0);
+    std.mem.set(this*.samples.elems, 0);
+    this*.untimed = 0;
 };
 
 // ------------------------------------------------------------ render bundles

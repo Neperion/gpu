@@ -734,6 +734,18 @@ ms := timer&.mean("light"&);                   // milliseconds, over the frames 
 later call (meanwhile the frames that would reuse its buffer go untimed).
 `timer.flush(s)` waits for all of them, for a tool or a test that stops.
 
+There is room for three frames under way and 32 passes in each, where a
+frame is what one `resolve` and `collect` take. A program that sends its
+frame in several submissions, each resolved and collected, needs more:
+`gpu.Timer.new(device, .{ .frames = 8, .spans = 64 })`. A pass that finds
+no room runs untimed (`span` gives null). `timer&.missed()` counts them
+since `reset()`; when it isn't 0, the means don't add up to the whole
+frame.
+
+The times are in milliseconds on every card. A program that reads a query
+set by itself multiplies by `device.queue.timestamp_period()`, the
+nanoseconds of one step: 1 on a GeForce and in a page, 10 on a Radeon.
+
 The device must be asked for it: `adapter.device(s, .{ .features = [gpu.Feature{ .timestamp_query }]& })`
 (`adapter.has(.timestamp_query)` says whether it can).
 
