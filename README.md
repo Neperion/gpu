@@ -299,11 +299,11 @@ if reading.poll()? => answer: {           // a later frame: here by now?
 Making a pipeline translates and compiles its shader, which for big
 shaders is the slow part of starting a program. `device.compute_pipeline_start(d)`
 and `device.render_pipeline_start(d)` make one without waiting (WebGPU's
-`create...PipelineAsync`): on the desktop each on a thread of its own, so
-several are made at once, and in a page by the browser. They give a
+`create...PipelineAsync`): in a page by the browser, on the desktop by a
+few threads, so several are made at once. They give a
 `gpu.PendingCompute` or `gpu.PendingRender`, with `is_done`, `await`,
-`poll` and `abandon` as for `Pending`. What the descriptor points to (its
-label, entry and constants) must live until the pipeline has come.
+`poll` and `abandon` as for `Pending`. What the descriptor names and points
+to is the program's again at once.
 
 ```nox
 light_coming := device.compute_pipeline_start(.{ .module = world, .entry = "light"& });
@@ -311,6 +311,15 @@ sky_coming := device.compute_pipeline_start(.{ .module = world, .entry = "sky"& 
 light := try light_coming.await(s);         // both are being made meanwhile
 sky := try sky_coming.await(s);
 ```
+
+Kernels and drawings written in Nox come the same way, WGSL and all:
+`device.kernel_start(move)` gives a `gpu.PendingKernel`, and
+`device.drawing_start(place, shade, .{ ... })` a `gpu.PendingDrawing`.
+
+The threads are two less than the processor has, and eight at most: a
+shader compiler can take hundreds of megabytes, and dozens at once would
+be too many for a small computer. They make the pipelines in the order
+they were asked for, so asking for the longest first saves time.
 
 A page answers `.pipeline_failed` for a pipeline that can't be made. On the
 desktop such a pipeline still comes, and its errors are printed and counted
@@ -348,8 +357,8 @@ encoder and its passes, a buffer while it is mapped, a `Pending`, a
 them (as in wgpu's Rust API): a scope catches only the errors of its own
 thread's calls on that device, so threads that try things in scopes don't
 catch each other's errors. A pipeline made in the background
-(`compute_pipeline_start`) is made on a thread of its own, outside the
-caller's scopes. A page has one thread.
+(`compute_pipeline_start`) is made on a thread of the library's, outside
+the caller's scopes. A page has one thread.
 
 ### Backends
 
@@ -781,7 +790,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
-| `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, a render pipeline, one that fails; `-- --backend NAME` |
+| `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, sixty pipelines and kernels for a few threads, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a 5x5 BC1 texture, a transient depth attachment (each where the engine has it) |

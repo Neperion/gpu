@@ -13,6 +13,8 @@ export {
     DrawingOptions,
     DrawingGroups,
     drawing,
+    PendingDrawing,
+    drawing_start,
     use,
 }
 
@@ -140,9 +142,23 @@ goes_on := proc(V: type, F: type) -> compl bool {
     return true;
 };
 
-// `vertex`, a `proc.vertex(...)`, and `fragment`, a `proc.fragment(...)`,
-// compiled for `device`.
-drawing := proc(device: gpu.Device, vertex: compl, fragment: compl, options: DrawingOptions) -> Drawing(vertex.type, fragment.type) {
+// What is needed to make a drawing of `V` and `F`, all but the modules.
+Parts := proc(V: type, F: type) -> type {
+    return struct {
+        options: DrawingOptions,
+        vertex: Bindings(V),
+        fragment: Bindings(F),
+        texts: [2]kernels.Wgsl,          // the vertex shader's, the fragment shader's
+        names: String = .{ },            // both names, for the label
+        layout: gpu.PipelineLayout,
+        attributes: Attributes = undefined,
+        buffers: [buffers_of(V)]gpu.VertexBufferLayout = undefined,
+        numbers: [2]gpu.Constant,        // which shaders they are, for what fails in them
+        checks: [2]bool,                 // whether each can write that down
+    };
+};
+
+parts_of := proc(device: gpu.Device, vertex: compl, fragment: compl, options: DrawingOptions) -> Parts(vertex.type, fragment.type) {
     require(goes_on(vertex.type, fragment.type), "the fragment shader takes something else than the vertex shader returns");
     corner := builtin.gpu.shader(vertex);
     pixel := builtin.gpu.shader(fragment);
@@ -152,55 +168,138 @@ drawing := proc(device: gpu.Device, vertex: compl, fragment: compl, options: Dra
 
     // (a vertex shader can write what failed in it only where the device can)
     told := corner.reporting.len > 0 and device.has(.vertex_writable_storage);
-    (vertex_bindings:, vertex_module:) = kernels.prepare(vertex.type, device, corner.name, corner.reporting if told else corner.wgsl, corner.uses, .{ .vertex = true }, 0, told);
-    defer vertex_module.drop();
+    (vertex_bindings:, vertex_text:) = kernels.prepare(vertex.type, device, corner.name, corner.reporting if told else corner.wgsl, corner.uses, .{ .vertex = true }, 0, told);
     checks := pixel.checks.len > 0;
-    (fragment_bindings:, fragment_module:) = kernels.prepare(fragment.type, device, pixel.name, pixel.wgsl, pixel.uses, .{ .fragment = true }, 1, checks);
-    defer fragment_module.drop();
+    (fragment_bindings:, fragment_text:) = kernels.prepare(fragment.type, device, pixel.name, kernels.text_for(device, pixel&), pixel.uses, .{ .fragment = true }, 1, checks);
 
-    all: Attributes = undefined;
-    all.len = 0;
-    buffers: [buffers_of(vertex.type)]gpu.VertexBufferLayout = undefined;
-    n: usize = 0;
-    for P: in vertex.type.params {
-        if is_value(P) {
-            first := all.len;
-            add_attributes(P, all mut&, 0);
-            buffers[n] = .{
-                .stride = P.size,
-                .step = options.steps[n]* if n < options.steps.len else .vertex,
-                .attributes = all.items&[first..all.len],
-            };
-            n += 1;
-        }
+    corner_number := kernels.know(known_corner mut&, .vertex, corner.name, corner.checks);
+    pixel_number := kernels.know(known_pixel mut&, .fragment, pixel.name, pixel.checks);
+    names: String = .{ };
+    if options.label.len == 0 and names mut&.print(std.heap.allocator, f"{corner.name}, {pixel.name}") != .ok {
+        panic("gpu: no memory for a drawing");
     }
-
-    vertex_number := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(kernels.know(known_corner mut&, .vertex, corner.name, corner.checks)) }];
-    fragment_number := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(kernels.know(known_pixel mut&, .fragment, pixel.name, pixel.checks)) }];
-    names := f"{corner.name}, {pixel.name}".allocate(std.heap.allocator).ok orelse panic("gpu: no memory for a drawing");
-    defer std.heap.allocator.free(names);
-    label := options.label if options.label.len > 0 else names;
-    whole := device.pipeline_layout(label, [vertex_bindings.layout, fragment_bindings.layout]&);
-    defer whole.drop();
-    pipeline := device.render_pipeline(.{
-        .label = label,
-        .layout = whole,
-        .vertex = .{
-            .module = vertex_module,
-            .constants = vertex_number&[..] if corner.checks.len > 0 else std.mem.empty(gpu.Constant),
-            .buffers = buffers&[..],
-        },
-        .primitive = options.primitive,
-        .depth_stencil = options.depth_stencil,
-        .multisample = options.multisample,
-        .fragment = .{
-            .module = fragment_module,
-            .constants = fragment_number&[..] if checks else std.mem.empty(gpu.Constant),
-            .targets = options.targets,
-        },
-    });
-    return .{ .pipeline = pipeline, .vertex = vertex_bindings, .fragment = fragment_bindings };
+    label := options.label if options.label.len > 0 else names.text;
+    parts := Parts(vertex.type, fragment.type){
+        .options = options,
+        .vertex = vertex_bindings,
+        .fragment = fragment_bindings,
+        .texts = [vertex_text, fragment_text],
+        .names = names,
+        .layout = device.pipeline_layout(label, [vertex_bindings.layout, fragment_bindings.layout]&),
+        .numbers = [.{ .key = "nox_kernel"&, .value = f64.from(corner_number) }, .{ .key = "nox_kernel"&, .value = f64.from(pixel_number) }],
+        .checks = [corner.checks.len > 0, checks],
+    };
+    return parts;
 };
+
+with V: type, F: type {
+    Parts(V, F).drop := proc(this: *mut Self) {
+        this*.layout.drop();
+        this*.names mut&.drop(std.heap.allocator);
+        for t: in this*.texts mut& {
+            t.drop();
+        }
+    };
+
+    // (it points into `this`)
+    Parts(V, F).descriptor := proc(this: *mut Self, vertex: gpu.ShaderModule, fragment: gpu.ShaderModule) -> gpu.RenderPipelineDescriptor {
+        options := this*.options&;
+        all := this*.attributes mut&;
+        all*.len = 0;
+        n: usize = 0;
+        for P: in V.params {
+            if is_value(P) {
+                first := all*.len;
+                add_attributes(P, all, 0);
+                this*.buffers[n] = .{
+                    .stride = P.size,
+                    .step = options*.steps[n]* if n < options*.steps.len else .vertex,
+                    .attributes = all*.items&[first..all*.len],
+                };
+                n += 1;
+            }
+        }
+        return .{
+            .label = options*.label if options*.label.len > 0 else this*.names.text,
+            .layout = this*.layout,
+            .vertex = .{
+                .module = vertex,
+                .constants = this*.numbers&[0..usize.from(this*.checks[0])],
+                .buffers = this*.buffers&[..],
+            },
+            .primitive = options*.primitive,
+            .depth_stencil = options*.depth_stencil,
+            .multisample = options*.multisample,
+            .fragment = .{
+                .module = fragment,
+                .constants = this*.numbers&[1..1 + usize.from(this*.checks[1])],
+                .targets = options*.targets,
+            },
+        };
+    };
+}
+
+// `vertex`, a `proc.vertex(...)`, and `fragment`, a `proc.fragment(...)`,
+// compiled for `device`.
+drawing := proc(device: gpu.Device, vertex: compl, fragment: compl, options: DrawingOptions) -> Drawing(vertex.type, fragment.type) {
+    parts := parts_of(device, vertex, fragment, options);
+    defer parts mut&.drop();
+    first := parts.texts[0]&.module(device);
+    defer first.drop();
+    second := parts.texts[1]&.module(device);
+    defer second.drop();
+    return .{ .pipeline = device.render_pipeline(parts mut&.descriptor(first, second)), .vertex = parts.vertex, .fragment = parts.fragment };
+};
+
+drawing_start := proc(device: gpu.Device, vertex: compl, fragment: compl, options: DrawingOptions) -> PendingDrawing(vertex.type, fragment.type) {
+    parts := parts_of(device, vertex, fragment, options);
+    defer parts mut&.drop();
+    // (the modules are made with the pipeline)
+    none := std.mem.zeroes(gpu.ShaderModule);
+    slot := gpu.backend.device_render_pipeline_start(device.raw, parts mut&.descriptor(none, none), parts.texts[0].part, parts.texts[1].part);
+    return .{ .coming = .{ .slot = slot }, .vertex = parts.vertex, .fragment = parts.fragment };
+};
+
+// A drawing on its way (`Device.drawing_start`): `is_done()`, `await(s)`,
+// `poll()` and `abandon()` as for `PendingRender`.
+PendingDrawing := proc(V: type, F: type) -> type {
+    return struct {
+        coming: gpu.PendingRender,
+        vertex: Bindings(V),
+        fragment: Bindings(F),
+    };
+};
+
+with V: type, F: type {
+    PendingDrawing(V, F).is_done := proc(self: Self) -> bool {
+        return self.coming.is_done();
+    };
+
+    PendingDrawing(V, F).await := proc(self: Self, s: std.Stream) -> Result(gpu.Error, Drawing(V, F)) {
+        switch self.coming.await(s) {
+            .ok => pipeline: do { return Drawing(V, F){ .pipeline = pipeline, .vertex = self.vertex, .fragment = self.fragment } }
+            .err => e: do {
+                self.vertex.layout.drop();
+                self.fragment.layout.drop();
+                return e;
+            }
+        }
+    };
+
+    // The drawing if it has come, else null (ask again later).
+    PendingDrawing(V, F).poll := proc(self: Self) -> ?Result(gpu.Error, Drawing(V, F)) {
+        if !self.is_done() {
+            return null;
+        }
+        return self.await(std.Stream.blocking());       // (it has come: no wait)
+    };
+
+    PendingDrawing(V, F).abandon := proc(self: Self) {
+        self.coming.abandon();
+        self.vertex.layout.drop();
+        self.fragment.layout.drop();
+    };
+}
 
 // Whether `X`, a tuple, has a buffer for each value of a vertex shader of
 // type `V`.

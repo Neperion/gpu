@@ -11,6 +11,8 @@ gpu := import("gpu.nox");
 export {
     Kernel,
     kernel,
+    PendingKernel,
+    kernel_start,
     KernelFault,
     FaultStage,
     fault,
@@ -20,6 +22,8 @@ export {
     is_binding,
     bindings_of,
     prepare,
+    text_for,
+    Wgsl,
     know,
     Known,
 }
@@ -222,7 +226,17 @@ layout_of := proc(P: type, use: builtin.gpu.Use) -> gpu.BindingLayout {
         texels: gpu.TextureSampleType = .uint if t.texels == .uint else .sint if t.texels == .sint else .depth if t.texels == .depth else .float if use == .sample else .unfilterable_float;
         return .{ .texture = .{ .sample_type = texels, .dimension = dimension, .multisampled = t.multisampled } };
     } else {
-        return .{ .buffer = .{ .kind = .storage if P.mutable else .read_only_storage } };
+        return .{ .buffer = .{ .kind = .uniform if is_uniform(use) else .storage if P.mutable else .read_only_storage } };
+    }
+};
+
+// Whether a buffer is bound as a uniform one, for a kernel or shader that
+// takes a `*gpu.Uniform(T)` (a compiler before that has no such use).
+is_uniform := proc(use: builtin.gpu.Use) -> bool {
+    if builtin.gpu.Use.has.field("uniform") {
+        return use == .uniform;
+    } else {
+        return false;
     }
 };
 
@@ -282,9 +296,36 @@ format_of := proc(format: builtin.gpu.TexelFormat) -> gpu.TextureFormat {
     }
 };
 
+with M: type {
+    // Which of the compiler's texts of a kernel or shader is for `device`:
+    // `fxc` where Direct3D's older shader compiler may get it, if that needs
+    // another one than `wgsl` (a compiler before that has only `wgsl`).
+    text_for := proc(device: gpu.Device, made: *M) -> *str {
+        if M.has.field("fxc") {
+            return made*.fxc if made*.fxc.len > 0 and gpu.backend.may_use_fxc(device.raw) else made*.wgsl;
+        } else {
+            return made*.wgsl;
+        }
+    };
+}
+
+// The WGSL of a kernel or shader as a device takes it.
+Wgsl := struct {
+    part: gpu.ShaderPart,                // its name and text
+    changed: String = .{ },              // the text, when it isn't the compiler's own
+};
+
+Wgsl.drop := proc(this: *mut Self) {
+    this*.changed mut&.drop(std.heap.allocator);
+};
+
+Wgsl.module := proc(this: *Self, device: gpu.Device) -> gpu.ShaderModule {
+    return device.shader(this*.part.name, this*.part.wgsl);
+};
+
 // A kernel or shader `name` of type `K` for `device`: its bindings, in
-// group `group`, and its module. `faults`: `wgsl` has the fault record.
-prepare := proc(K: type, device: gpu.Device, name: *str, wgsl: *str, uses: *[]builtin.gpu.Use, stages: gpu.ShaderStages, group: u32, faults: bool) -> (Bindings(K), gpu.ShaderModule) {
+// group `group`, and its text. `faults`: `wgsl` has the fault record.
+prepare := proc(K: type, device: gpu.Device, name: *str, wgsl: *str, uses: *[]builtin.gpu.Use, stages: gpu.ShaderStages, group: u32, faults: bool) -> (Bindings(K), Wgsl) {
     entries: [bindings_of(K) + 2]gpu.LayoutEntry = undefined;
     n: u32 = 0;
     for P: in K.params {
@@ -303,34 +344,113 @@ prepare := proc(K: type, device: gpu.Device, name: *str, wgsl: *str, uses: *[]bu
         n += 1;
     }
     layout := device.bind_group_layout(name, entries&[..n]);
-    text: String = .{ };
-    defer text mut&.drop(std.heap.allocator);
+    text := Wgsl{ .part = .{ .name = name, .wgsl = wgsl } };
     if told {
-        text = told_layers(wgsl, bindings_of(K), group, n - 1).ok orelse panic("gpu: no memory for a shader's WGSL");
+        text.changed = told_layers(wgsl, bindings_of(K), group, n - 1).ok orelse panic("gpu: no memory for a shader's WGSL");
+        text.part.wgsl = text.changed.text;
     }
-    module := device.shader(name, text.text if told else wgsl);
-    return (Bindings(K){ .device = device, .layout = layout, .record = faults, .told = told }, module);
+    return (Bindings(K){ .device = device, .layout = layout, .record = faults, .told = told }, text);
 };
 
-// `k`, a `proc.kernel(...)`, compiled for `device`.
-kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
+// What is needed to make a kernel of type `K`, all but its module.
+Parts := proc(K: type) -> type {
+    return struct {
+        bindings: Bindings(K),
+        size: [3]u32,
+        text: Wgsl,
+        layout: gpu.PipelineLayout,
+        number: [1]gpu.Constant,         // which it is, for what fails in it
+        checks: bool,                    // whether it can write that down
+    };
+};
+
+parts_of := proc(device: gpu.Device, k: compl) -> Parts(k.type) {
     made := builtin.gpu.kernel(k);
     static known: Known = .{ };
     number := know(known mut&, .kernel, made.name, made.checks);
     checks := made.checks.len > 0;
-    (bindings:, module:) = prepare(k.type, device, made.name, made.wgsl, made.uses, .{ .compute = true }, 0, checks);
-    defer module.drop();
-    whole := device.pipeline_layout(made.name, [bindings.layout]&);
-    defer whole.drop();
-    constants := [gpu.Constant{ .key = "nox_kernel"&, .value = f64.from(number) }];
-    pipeline := device.compute_pipeline(.{
-        .label = made.name,
-        .layout = whole,
-        .module = module,
-        .constants = constants&[..] if checks else std.mem.empty(gpu.Constant),
-    });
-    return .{ .pipeline = pipeline, .bindings = bindings, .size = made.size };
+    (bindings:, text:) = prepare(k.type, device, made.name, text_for(device, made&), made.uses, .{ .compute = true }, 0, checks);
+    return .{
+        .bindings = bindings,
+        .size = made.size,
+        .text = text,
+        .layout = device.pipeline_layout(made.name, [bindings.layout]&),
+        .number = [.{ .key = "nox_kernel"&, .value = f64.from(number) }],
+        .checks = checks,
+    };
 };
+
+with K: type {
+    Parts(K).drop := proc(this: *mut Self) {
+        this*.layout.drop();
+        this*.text mut&.drop();
+    };
+
+    Parts(K).descriptor := proc(this: *Self, module: gpu.ShaderModule) -> gpu.ComputePipelineDescriptor {
+        return .{
+            .label = this*.text.part.name,
+            .layout = this*.layout,
+            .module = module,
+            .constants = this*.number&[..] if this*.checks else std.mem.empty(gpu.Constant),
+        };
+    };
+}
+
+// `k`, a `proc.kernel(...)`, compiled for `device`.
+kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
+    parts := parts_of(device, k);
+    defer parts mut&.drop();
+    module := parts.text&.module(device);
+    defer module.drop();
+    return .{ .pipeline = device.compute_pipeline(parts&.descriptor(module)), .bindings = parts.bindings, .size = parts.size };
+};
+
+kernel_start := proc(device: gpu.Device, k: compl) -> PendingKernel(k.type) {
+    parts := parts_of(device, k);
+    defer parts mut&.drop();
+    // (its module is made with the pipeline)
+    slot := gpu.backend.device_compute_pipeline_start(device.raw, parts&.descriptor(std.mem.zeroes(gpu.ShaderModule)), parts.text.part);
+    return .{ .coming = .{ .slot = slot }, .bindings = parts.bindings, .size = parts.size };
+};
+
+// A kernel on its way (`Device.kernel_start`): `is_done()`, `await(s)`,
+// `poll()` and `abandon()` as for `PendingCompute`.
+PendingKernel := proc(K: type) -> type {
+    return struct {
+        coming: gpu.PendingCompute,
+        bindings: Bindings(K),
+        size: [3]u32,
+    };
+};
+
+with K: type {
+    PendingKernel(K).is_done := proc(self: Self) -> bool {
+        return self.coming.is_done();
+    };
+
+    PendingKernel(K).await := proc(self: Self, s: std.Stream) -> Result(gpu.Error, Kernel(K)) {
+        switch self.coming.await(s) {
+            .ok => pipeline: do { return Kernel(K){ .pipeline = pipeline, .bindings = self.bindings, .size = self.size } }
+            .err => e: do {
+                self.bindings.layout.drop();
+                return e;
+            }
+        }
+    };
+
+    // The kernel if it has come, else null (ask again later).
+    PendingKernel(K).poll := proc(self: Self) -> ?Result(gpu.Error, Kernel(K)) {
+        if !self.is_done() {
+            return null;
+        }
+        return self.await(std.Stream.blocking());       // (it has come: no wait)
+    };
+
+    PendingKernel(K).abandon := proc(self: Self) {
+        self.coming.abandon();
+        self.bindings.layout.drop();
+    };
+}
 
 // wgpu 29 counts the layers of a texture array wrong on Direct3D 12: for a
 // sampled texture it answers how many mip levels there are, and for a

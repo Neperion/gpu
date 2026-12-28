@@ -1,7 +1,9 @@
 // Pipelines made in the background: eight compute pipelines started at
 // once and awaited, each then run in turn; one polled until it comes; one
-// abandoned; a render pipeline; one that fails; and, with `--backend
-// NAME`, the backend asked for (vulkan, dx12, metal, gl).
+// abandoned; more kernels than there are threads to make them, whose
+// names and constants are gone by then; a render pipeline; one that fails;
+// and, with `--backend NAME`, the backend asked for (vulkan, dx12, metal,
+// gl).
 std := import("std.nox");
 using std.prelude;
 gpu := import("../gpu.nox");
@@ -9,6 +11,39 @@ gpu := import("../gpu.nox");
 builtin := import("builtin");
 SHADER := builtin.read_file("compute.wgsl");
 RENDER := builtin.read_file("render.wgsl");
+
+// One step of `x -> 3x + 1`, its number of rounds a constant of the shader.
+STEPS := "override rounds: u32 = 0; @group(0) @binding(0) var<storage, read_write> data: array<u32>; @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { for (var i = 0u; i < rounds; i++) { data[id.x] = data[id.x] * 3 + 1; } }";
+
+scramble := proc.kernel(64)(data: *mut []u32, at: gpu.Ids) {
+    i := at.global.x;
+    if i < data.len {
+        x := data[i]*;
+        for k: u32 in 0..8 {
+            x = u32.wrapping.add(u32.wrapping.mul(x, 1664525), k);
+        }
+        data[i]* = x;
+    }
+};
+
+// Starts a pipeline with a label, an entry and a constant that are this
+// call's own.
+started := proc(device: gpu.Device, n: u32) -> gpu.PendingCompute {
+    module := device.shader("steps"&, STEPS&);
+    defer module.drop();
+    text: [16]u8 = undefined;
+    std.mem.copy(text mut&[0..4], "main"&);
+    std.mem.copy(text mut&[4..10], "rounds"&);
+    names := (*str).from(text&[..10]);
+    coming := device.compute_pipeline_start(.{
+        .label = names,
+        .module = module,
+        .entry = names.part(0, 4),
+        .constants = [gpu.Constant{ .key = names.part(4, 10), .value = f64.from(n) }]&,
+    });
+    std.mem.set(text mut&[..], 'x');
+    return coming;
+};
 
 backend_named := proc(name: *str) -> ?gpu.Backend {
     for v: in gpu.Backend.variants {
@@ -106,6 +141,58 @@ main := proc() -> Result(gpu.Error) {
         _ = std.time.sleep(s, 1_000_000);         // (a frame's sleep: 1 ms)
     }
     println(f"one polled (it came after {polls} polls), one abandoned");
+
+    // more than the threads that make them, kernels among them, and every
+    // third abandoned at once
+    MANY := 30;
+    many: [MANY]gpu.PendingCompute = undefined;
+    kernels: [MANY]gpu.PendingKernel(scramble.type) = undefined;
+    for c: in many mut&[..], k: in kernels mut&[..], i: u32 in 0.. {
+        c* = started(device, i);
+        k* = device.kernel_start(scramble);
+        if i % 3 == 2 {
+            c*.abandon();
+            k*.abandon();
+        }
+    }
+    device.queue.write(data, 0, values[..]&);
+    want := values;
+    for c: in many&[..], k: in kernels&[..], i: u32 in 0.. {
+        if i % 3 == 2 {
+            continue;
+        }
+        p := try c*.await(s);
+        defer p.drop();
+        kernel := try k*.await(s);
+        defer kernel.drop();
+        first := device.bind_group(""&, p.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+        defer first.drop();
+        second := kernel.bind((data,));
+        defer second.drop();
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.set_pipeline(p);
+        pass.set_bind_group(0, first);
+        pass.dispatch(4);
+        pass.run(kernel, second, kernel.groups(n));
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+        for w: in want mut&[..] {
+            for _ in 0..i {
+                w* = u32.wrapping.add(u32.wrapping.mul(w*, 3), 1);
+            }
+            for r: u32 in 0..8 {
+                w* = u32.wrapping.add(u32.wrapping.mul(w*, 1664525), r);
+            }
+        }
+    }
+    encoder = device.encoder();
+    encoder.copy_buffer_to_buffer(data, 0, out, 0, n * 4);
+    device.queue.submit([encoder.finish()]&);
+    try out.map(s, .read);
+    out.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    out.unmap();
+    println(f"{2 * MANY} at once, a third abandoned: the others give the right numbers: {got == want}, errors: {device.errors()}");
 
     // a render pipeline
     shapes := device.shader("render"&, RENDER&);

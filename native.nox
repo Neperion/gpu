@@ -28,6 +28,7 @@ export {
     TextureView,
     view_layers,
     miscounts_layers,
+    may_use_fxc,
     Sampler,
     ShaderModule,
     BindGroupLayout,
@@ -1224,6 +1225,14 @@ miscounts_layers := proc(d: Device) -> bool {
     return device_backends[i] == .dx12 or device_backends[i] == .gl;
 };
 
+// Whether this device's shaders may go through Direct3D's older compiler,
+// FXC: wgpu takes the newer one (dxcompiler.dll) only where it finds it, and
+// doesn't say.
+may_use_fxc := proc(d: Device) -> bool {
+    i := device_index(d)? orelse return false;
+    return device_backends[i] == .dx12;
+};
+
 view_drop := proc(v: TextureView) {
     w.wgpuTextureViewRelease(v);
 };
@@ -1483,49 +1492,207 @@ compute_pipeline_drop := proc(p: ComputePipeline) {
     w.wgpuComputePipelineRelease(p);
 };
 
-// A pipeline made in the background: on a thread of its own, which
-// answers the wait in `slot` (wgpu-native has no `CreateComputePipelineAsync`).
-// Where there are no threads, or none can be started, it is made here.
-make_compute := proc(d: Device, desc: gpu.ComputePipelineDescriptor, slot: u32) {
-    p := device_compute_pipeline(d, desc&);
-    answer(user_of(slot), p != null, usize.from(p));
+// ---- pipelines made in the background (wgpu-native has no
+// `Create...PipelineAsync`): a few threads make them, in the order they
+// were asked for. Each has a shader compiler at work, which with some
+// drivers takes hundreds of megabytes, so there aren't as many as there are
+// pipelines. A thread ends when nothing is left to make.
+Job := struct {
+    device: Device,
+    slot: u32,                           // where its pipeline is awaited
+    what: What,
+    // WGSL that is still to be made a module of, for the descriptor's
+    // compute or vertex shader and for its fragment shader
+    first: ?gpu.ShaderPart,
+    second: ?gpu.ShaderPart,
+    memory: std.heap.ArenaAllocator,     // what the descriptor points to
+    next: ?*mut Job = null,
 };
 
-make_render := proc(d: Device, desc: gpu.RenderPipelineDescriptor, slot: u32) {
-    p := device_render_pipeline(d, desc&);
-    answer(user_of(slot), p != null, usize.from(p));
+What := union { compute: gpu.ComputePipelineDescriptor, render: gpu.RenderPipelineDescriptor };
+
+static first_job: ?*mut Job = null;
+static last_job: ?*mut Job = null;
+static makers: usize = 0;                // the threads at work
+static jobs: std.atomic.SpinLock = .{ }; // guards these three
+MOST_MAKERS := 8;
+
+device_compute_pipeline_start := proc(d: Device, desc: gpu.ComputePipelineDescriptor, wgsl: ?gpu.ShaderPart) -> u32 {
+    return start(d, .{ .compute = desc }, .compute, wgsl, null);
 };
 
-device_compute_pipeline_start := proc(d: Device, desc: gpu.ComputePipelineDescriptor) -> u32 {
+device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescriptor, vertex: ?gpu.ShaderPart, fragment: ?gpu.ShaderPart) -> u32 {
+    return start(d, .{ .render = desc }, .render, vertex, fragment);
+};
+
+start := proc(d: Device, what: What, kind: Kind, first: ?gpu.ShaderPart, second: ?gpu.ShaderPart) -> u32 {
     slot := take_wait();
-    waits[slot].kind = .compute;
-    if std.thread.has_threads {
-        switch std.thread.Thread.spawn(std.heap.allocator, make_compute, (d, desc, slot)) {
-            .ok => t: do {
-                t.detach();
-                return slot;
-            }
-            .err do { }                  // (no thread to be had: made here)
+    waits[slot].kind = kind;
+    job := std.heap.allocator.create(Job).ok orelse std.panic(NO_MEMORY);
+    job* = .{ .device = d, .slot = slot, .what = what, .first = first, .second = second, .memory = std.heap.ArenaAllocator.new(std.heap.allocator) };
+    job.keep();
+    // (this thread keeps two of the processor's for the program and its frames)
+    most := std.math.clamp(std.thread.cpu_count(), 3, MOST_MAKERS + 2) - 2;
+    jobs mut&.lock();
+    if last_job? => last: {
+        last*.next = job;
+    } else {
+        first_job = job;
+    }
+    last_job = job;
+    one_more := makers < most;
+    if one_more {
+        makers += 1;
+    }
+    jobs mut&.unlock();
+    if one_more {
+        switch std.thread.Thread.spawn(std.heap.allocator, make_pipelines, ()) {
+            .ok => t: do { t.detach() }
+            .err do { make_pipelines() }     // (no thread to be had: made here)
         }
     }
-    make_compute(d, desc, slot);
     return slot;
 };
 
-device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescriptor) -> u32 {
-    slot := take_wait();
-    waits[slot].kind = .render;
-    if std.thread.has_threads {
-        switch std.thread.Thread.spawn(std.heap.allocator, make_render, (d, desc, slot)) {
-            .ok => t: do {
-                t.detach();
-                return slot;
+NO_MEMORY := "gpu: no memory for a pipeline";
+
+make_pipelines := proc() {
+    while true {
+        jobs mut&.lock();
+        job := first_job;
+        if job? => j: {
+            first_job = j*.next;
+            if j*.next == null {
+                last_job = null;
             }
-            .err do { }                  // (no thread to be had: made here)
+        } else {
+            makers -= 1;
+        }
+        jobs mut&.unlock();
+        (job? orelse return).make();
+    }
+};
+
+// Makes the job's own what its descriptor points to and names: the caller
+// may drop and change its things as soon as `start` is back.
+Job.keep := proc(this: *mut Self) {
+    a := this*.memory mut&.allocator();
+    w.wgpuDeviceAddRef(this*.device);
+    for part: in [this*.first mut&, this*.second mut&]&[..] {
+        if part**? => p: {
+            part** = gpu.ShaderPart{ .name = text_kept(a, p.name), .wgsl = text_kept(a, p.wgsl) };
         }
     }
-    make_render(d, desc, slot);
-    return slot;
+    switch this*.what {
+        .compute mut& => d: do {
+            d*.label = text_kept(a, d*.label);
+            keep_layout(d*.layout);
+            keep_stage(a, d*.module, this*.first != null, d*.entry mut&, d*.constants mut&);
+        }
+        .render mut& => d: do {
+            d*.label = text_kept(a, d*.label);
+            keep_layout(d*.layout);
+            v := d*.vertex mut&;
+            keep_stage(a, v*.module, this*.first != null, v*.entry mut&, v*.constants mut&);
+            buffers := kept(a, v*.buffers);
+            for b: in buffers {
+                b*.attributes = kept(a, b*.attributes);
+            }
+            v*.buffers = buffers;
+            if d*.fragment? mut& => f: {
+                keep_stage(a, f*.module, this*.second != null, f*.entry mut&, f*.constants mut&);
+                f*.targets = kept(a, f*.targets);
+            }
+        }
+    }
+};
+Job.make := proc(this: *mut Self) {
+    device := gpu.Device{ .raw = this*.device, .queue = .{ .raw = null } };
+    slot := this*.slot;
+    wanted := waits[slot].taken&.load(.acquire) != ABANDONED;     // (else dropped before its turn came)
+    value: usize = 0;
+    switch this*.what {
+        .compute mut& => d: do {
+            if wanted {
+                make_module(device, d*.module mut&, this*.first);
+                value = usize.from(device_compute_pipeline(this*.device, d));
+            }
+            drop_layout(d*.layout);
+            drop_module(d*.module, this*.first != null, wanted);
+        }
+        .render mut& => d: do {
+            if wanted {
+                make_module(device, d*.vertex.module mut&, this*.first);
+                if d*.fragment? mut& => f: {
+                    make_module(device, f*.module mut&, this*.second);
+                }
+                value = usize.from(device_render_pipeline(this*.device, d));
+            }
+            drop_layout(d*.layout);
+            drop_module(d*.vertex.module, this*.first != null, wanted);
+            if d*.fragment? => f: {
+                drop_module(f.module, this*.second != null, wanted);
+            }
+        }
+    }
+    w.wgpuDeviceRelease(this*.device);
+    this*.memory mut&.drop();
+    std.heap.allocator.destroy(this);
+    answer(user_of(slot), value != 0, value);
+};
+
+text_kept := proc(a: std.mem.Allocator, text: *str) -> *str {
+    return a.dupe_str(text).ok orelse std.panic(NO_MEMORY);
+};
+
+with T: type {
+    kept := proc(a: std.mem.Allocator, items: *[]T) -> *mut []T {
+        return a.dupe(items).ok orelse std.panic(NO_MEMORY);
+    };
+}
+
+// `entry` and `constants` of a shader stage, and its module unless the job
+// makes it itself.
+keep_stage := proc(a: std.mem.Allocator, module: gpu.ShaderModule, ours: bool, entry: *mut ?*str, constants: *mut *[]gpu.Constant) {
+    if !ours {
+        w.wgpuShaderModuleAddRef(module.raw);
+    }
+    if entry*? => name: {
+        entry* = text_kept(a, name);
+    }
+    own := kept(a, constants*);
+    for c: in own {
+        c*.key = text_kept(a, c*.key);
+    }
+    constants* = own;
+};
+
+keep_layout := proc(layout: ?gpu.PipelineLayout) {
+    if layout? => l: {
+        w.wgpuPipelineLayoutAddRef(l.raw);
+    }
+};
+
+drop_layout := proc(layout: ?gpu.PipelineLayout) {
+    if layout? => l: {
+        w.wgpuPipelineLayoutRelease(l.raw);
+    }
+};
+
+make_module := proc(device: gpu.Device, module: *mut gpu.ShaderModule, wgsl: ?gpu.ShaderPart) {
+    if wgsl? => part: {
+        module* = device.shader(part.name, part.wgsl);
+    }
+};
+
+// A stage's module after its pipeline: `ours`, one that the job makes, and
+// `made`, one that it did.
+drop_module := proc(module: gpu.ShaderModule, ours: bool, made: bool) {
+    if !ours {
+        w.wgpuShaderModuleRelease(module.raw);
+    } else if made {
+        module.drop();
+    }
 };
 
 finish_pipeline := proc(s: Stream, slot: u32) -> Result(gpu.Error, usize) {
