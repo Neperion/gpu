@@ -205,6 +205,9 @@ work_packed := proc(i: u32, data: *[]u32, out: *mut []u32) {
     v: Vec(4, u32) = [data[i]* % 256, i, 200, data[63 - i]* % 256];
     out[i * 8]* = std.math.vec.pack4xu8(v) ^ 0xffffffff;
     out[i * 8 + 1]* = i * 3 + std.math.vec.pack4xu8_clamp(v * 2) % 1000;
+    // an index with one bit that can be set (which that compiler took for 0)
+    out[i * 8 + 2]* = data[i & 2]*;
+    out[i * 8 + 3]* = data[i & 4 if i < 40 else 0]*;
 };
 packed := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
     work_packed(at.global.x, data, out);
@@ -222,6 +225,6 @@ run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
     try h.check(s, device, "order: an index once"&, q3, x3);
     try h.check(s, device, "order: two indexes"&, k7, w7);
     try h.check(s, device, "order: arms that write arrays"&, arms, work_arms);
-    try h.check(s, device, "order: bytes packed"&, packed, work_packed);
+    try h.check(s, device, "order: bytes packed, indexes of one bit"&, packed, work_packed);
     return .ok;
 };
