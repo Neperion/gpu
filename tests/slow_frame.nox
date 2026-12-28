@@ -1,0 +1,148 @@
+// A window whose frames take longer than wgpu waits for a picture: 1.5
+// seconds of work before one of them, on the way to the card or already
+// there. `current_texture` says `.timeout` until it is done, and the
+// program goes on. The window is never shown: Windows' own calls make it,
+// or Xlib's on Linux; elsewhere, or without a display, it is skipped.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+c := import("c");
+gpu := import("../gpu.nox");
+
+SHADER := builtin.read_file("timer.wgsl");
+
+Handle := [*mut]u8;
+
+extern "kernel32" GetModuleHandleW: proc.callconv(.winapi)(name: ?[*]u16) -> ?Handle;
+extern "user32" CreateWindowExW: proc.callconv(.winapi)(ex_style: u32, class: [*]u16, title: [*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?Handle, menu: ?Handle, instance: ?Handle, param: ?Handle) -> ?Handle;
+STATIC: [.]u16 = ['S', 't', 'a', 't', 'i', 'c', 0];
+
+extern dlopen: proc(name: c.str, flags: c.int) -> ?Handle;
+extern dlsym: proc(library: Handle, name: c.str) -> ?Handle;
+XOpenDisplay := proc.callconv(.C)(name: ?c.str) -> ?Handle;
+XDefaultRootWindow := proc.callconv(.C)(display: Handle) -> c.ulong;
+XCreateSimpleWindow := proc.callconv(.C)(display: Handle, parent: c.ulong, x: c.int, y: c.int, w: c.uint, h: c.uint, border: c.uint, color: c.ulong, background: c.ulong) -> c.ulong;
+
+window := proc() -> ?std.WindowHandle {
+    if builtin.target.os == .windows {
+        // (a tool window that is never activated, and never made visible)
+        module := GetModuleHandleW(null)? orelse return null;
+        hidden := CreateWindowExW(0x08000080, STATIC[&], STATIC[&], 0x80000000, 0, 0, 320, 200, null, null, module, null)? orelse return null;
+        return std.WindowHandle{ .win32 = .{ .hinstance = module, .hwnd = hidden } };
+    } else if builtin.target.os == .linux {
+        library := dlopen("libX11.so.6", 2)? orelse return null;
+        open := (*XOpenDisplay).from(dlsym(library, "XOpenDisplay")? orelse return null);
+        root := (*XDefaultRootWindow).from(dlsym(library, "XDefaultRootWindow")? orelse return null);
+        create := (*XCreateSimpleWindow).from(dlsym(library, "XCreateSimpleWindow")? orelse return null);
+        display := open*(null)? orelse return null;
+        made := create*(display, root*(display), 0, 0, 320, 200, 0, 0, 0);
+        return std.WindowHandle{ .xlib = .{ .display = display, .window = made } };
+    }
+    return null;
+};
+
+Busy := struct { device: gpu.Device, pipeline: gpu.ComputePipeline, group: gpu.BindGroup };
+
+// `passes` submissions, 16 dispatches each.
+Busy.work := proc(self: Self, passes: usize) {
+    for _ in 0..passes {
+        encoder := self.device.encoder();
+        pass := encoder.compute_pass(.{ });
+        pass.set_pipeline(self.pipeline);
+        pass.set_bind_group(0, self.group);
+        for _ in 0..16 {
+            pass.dispatch(1024);
+        }
+        pass.end();
+        self.device.queue.submit([encoder.finish()]&);
+    }
+};
+
+ms_since := proc(s: std.Stream, from: i64) -> f64 {
+    return f64.from(s.now(.monotonic) - from) / 1_000_000.0;
+};
+
+skip := proc() -> Result(gpu.Error) {
+    println("no window here: skipped");
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    handle := window()? orelse return skip();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    surface := try instance.surface(handle);
+    defer surface.drop();
+    weak := std.process.args().len > 1;      // (any argument: the card that saves power)
+    adapter := try instance.adapter(s, .{ .power = .low_power if weak else .high_performance, .surface = surface });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ });
+    defer device.drop();
+    data := device.buffer(.{ .size = 4 * 65536, .usage = .{ .storage = true } });
+    pipeline := device.compute_pipeline(.{ .module = device.shader("busy"&, SHADER&) });
+    group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
+    busy := Busy{ .device = device, .pipeline = pipeline, .group = group };
+
+    // how many submissions keep this card busy for 1.5 seconds
+    passes: usize = 1;
+    took := 0.0;
+    while took < 100.0 {
+        passes *= 2;
+        start := s.now(.monotonic);
+        busy.work(passes);
+        try device.queue.done(s);
+        took = ms_since(s, start);
+    }
+    from := s.now(.monotonic);
+    busy.work(passes);                       // (again: now the card is awake)
+    try device.queue.done(s);
+    long := usize.from(f64.from(passes) * 1500.0 / ms_since(s, from));
+    surface.configure(device, .{ .format = surface.preferred_format(adapter), .width = 320, .height = 200 });
+
+    shown := 0;
+    late := 0;
+    frame := 0;
+    worst := 0.0;
+    while shown < 12 and frame < 60 {
+        if frame == 3 {
+            busy.work(long);                 // on the way already
+        }
+        asked := s.now(.monotonic);
+        got := surface.current_texture();
+        waited := ms_since(s, asked);
+        worst = std.math.max(worst, waited);
+        if weak {
+            println(f"frame {frame}: {got.tag_name()} after {waited #.1f} ms");
+        }
+        frame += 1;
+        switch got {
+            .ok => texture: do {
+                view := texture.view();
+                encoder := device.encoder();
+                pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+                pass.end();
+                if shown == 6 {
+                    busy.work(long);         // in the frame itself
+                }
+                device.queue.submit([encoder.finish()]&);
+                surface.present();
+                view.drop();
+                texture.drop();
+                shown += 1;
+            }
+            .err => e: do {
+                if e != .timeout {
+                    println(f"frame {frame}: .{e.tag_name()}");
+                    return .lost;
+                }
+                late += 1;
+            }
+        }
+    }
+    println(f"{shown} frames shown, none waited longer than a second: {worst < 1100.0}, errors {device.errors()}");
+    if late > 0 {
+        eprintln(f"({late} times too late for a frame)");
+    }
+    return .ok;
+};

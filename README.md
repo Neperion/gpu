@@ -431,6 +431,11 @@ minimized, or not on the screen yet just after it opened): that is
 `.occluded`. Skip the frame and sleep a few milliseconds, since nothing
 waits for the screen then.
 
+`.timeout` says that the card is busy with earlier work (a second of it,
+say, after a first frame with much to upload) and that no picture is free
+yet: skip the frame, handle the window's events, and ask again. It comes
+after a second at most.
+
 On Linux, `gpu.Instance.new(.{ .window = win&.handle() })` lets the program
 draw in its windows with OpenGL too, on computers without a Vulkan card
 (see [Backends](#backends)): OpenGL has to know the display from the start.
