@@ -170,7 +170,7 @@ parts_of := proc(device: gpu.Device, vertex: compl, fragment: compl, options: Dr
     told := corner.reporting.len > 0 and device.has(.vertex_writable_storage);
     (vertex_bindings:, vertex_text:) = kernels.prepare(vertex.type, device, corner.name, corner.reporting if told else corner.wgsl, corner.uses, .{ .vertex = true }, 0, told);
     checks := pixel.checks.len > 0;
-    (fragment_bindings:, fragment_text:) = kernels.prepare(fragment.type, device, pixel.name, pixel.wgsl, pixel.uses, .{ .fragment = true }, 1, checks);
+    (fragment_bindings:, fragment_text:) = kernels.prepare(fragment.type, device, pixel.name, kernels.text_for(device, pixel&), pixel.uses, .{ .fragment = true }, 1, checks);
 
     corner_number := kernels.know(known_corner mut&, .vertex, corner.name, corner.checks);
     pixel_number := kernels.know(known_pixel mut&, .fragment, pixel.name, pixel.checks);

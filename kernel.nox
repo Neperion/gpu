@@ -22,6 +22,7 @@ export {
     is_binding,
     bindings_of,
     prepare,
+    text_for,
     Wgsl,
     know,
     Known,
@@ -225,7 +226,17 @@ layout_of := proc(P: type, use: builtin.gpu.Use) -> gpu.BindingLayout {
         texels: gpu.TextureSampleType = .uint if t.texels == .uint else .sint if t.texels == .sint else .depth if t.texels == .depth else .float if use == .sample else .unfilterable_float;
         return .{ .texture = .{ .sample_type = texels, .dimension = dimension, .multisampled = t.multisampled } };
     } else {
-        return .{ .buffer = .{ .kind = .storage if P.mutable else .read_only_storage } };
+        return .{ .buffer = .{ .kind = .uniform if is_uniform(use) else .storage if P.mutable else .read_only_storage } };
+    }
+};
+
+// Whether a buffer is bound as a uniform one, for a kernel or shader that
+// takes a `*gpu.Uniform(T)` (a compiler before that has no such use).
+is_uniform := proc(use: builtin.gpu.Use) -> bool {
+    if builtin.gpu.Use.has.field("uniform") {
+        return use == .uniform;
+    } else {
+        return false;
     }
 };
 
@@ -284,6 +295,19 @@ format_of := proc(format: builtin.gpu.TexelFormat) -> gpu.TextureFormat {
         .rgba32float do { return .rgba32float }
     }
 };
+
+with M: type {
+    // Which of the compiler's texts of a kernel or shader is for `device`:
+    // `fxc` where Direct3D's older shader compiler may get it, if that needs
+    // another one than `wgsl` (a compiler before that has only `wgsl`).
+    text_for := proc(device: gpu.Device, made: *M) -> *str {
+        if M.has.field("fxc") {
+            return made*.fxc if made*.fxc.len > 0 and gpu.backend.may_use_fxc(device.raw) else made*.wgsl;
+        } else {
+            return made*.wgsl;
+        }
+    };
+}
 
 // The WGSL of a kernel or shader as a device takes it.
 Wgsl := struct {
@@ -345,7 +369,7 @@ parts_of := proc(device: gpu.Device, k: compl) -> Parts(k.type) {
     static known: Known = .{ };
     number := know(known mut&, .kernel, made.name, made.checks);
     checks := made.checks.len > 0;
-    (bindings:, text:) = prepare(k.type, device, made.name, made.wgsl, made.uses, .{ .compute = true }, 0, checks);
+    (bindings:, text:) = prepare(k.type, device, made.name, text_for(device, made&), made.uses, .{ .compute = true }, 0, checks);
     return .{
         .bindings = bindings,
         .size = made.size,

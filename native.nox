@@ -28,6 +28,7 @@ export {
     TextureView,
     view_layers,
     miscounts_layers,
+    may_use_fxc,
     Sampler,
     ShaderModule,
     BindGroupLayout,
@@ -1222,6 +1223,14 @@ view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
 miscounts_layers := proc(d: Device) -> bool {
     i := device_index(d)? orelse return false;
     return device_backends[i] == .dx12 or device_backends[i] == .gl;
+};
+
+// Whether this device's shaders may go through Direct3D's older compiler,
+// FXC: wgpu takes the newer one (dxcompiler.dll) only where it finds it, and
+// doesn't say.
+may_use_fxc := proc(d: Device) -> bool {
+    i := device_index(d)? orelse return false;
+    return device_backends[i] == .dx12;
 };
 
 view_drop := proc(v: TextureView) {

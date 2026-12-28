@@ -27,6 +27,7 @@ export {
     TextureView,
     view_layers,
     miscounts_layers,
+    may_use_fxc,
     Sampler,
     ShaderModule,
     BindGroupLayout,
@@ -886,6 +887,11 @@ view_layers := proc(t: Texture, desc: *gpu.TextureViewDescriptor) -> u32 {
 };
 
 miscounts_layers := proc(d: Device) -> bool {
+    return false;
+};
+
+// (the browser sees to what FXC can't do by itself)
+may_use_fxc := proc(_: Device) -> bool {
     return false;
 };
 
