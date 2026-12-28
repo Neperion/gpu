@@ -1,4 +1,5 @@
-// GPU timers: a compute pass that does some work, timed over ten frames.
+// GPU timers: a compute pass that does some work, timed over ten frames;
+// the unit against the clock; and the passes that a timer has no room for.
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
@@ -41,10 +42,78 @@ main := proc() -> Result(gpu.Error) {
     try timer mut&.flush(s);
     short := timer&.mean("short"&)? orelse 0.0;
     long := timer&.mean("long"&)? orelse 0.0;
-    println(f"timed: short {short > 0.0}, long {long > short}, errors {device.errors()}");
+    println(f"timed: short {short > 0.0}, long {long > short}, missed {timer&.missed()}, errors {device.errors()}");
+
+    // A pass sent alone and waited for takes about as long by the clock as
+    // by the timer (a card counts in units of its own: 10 ns on a Radeon).
+    busy := gpu.Timer.new(device)? orelse std.panic("no timer");
+    defer busy mut&.drop();
+    by_clock := 0.0;
+    rounds := 1;
+    while by_clock < 20.0 {
+        rounds *= 2;
+        busy mut&.reset();
+        encoder := device.encoder();
+        pass := encoder.compute_pass(.{ .timestamps = busy mut&.span("busy"&) });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group);
+        for _ in 0..rounds {
+            pass.dispatch(4096);
+        }
+        pass.end();
+        busy mut&.resolve(encoder);
+        try device.queue.done(s);
+        start := s.now(.monotonic);
+        device.queue.submit([encoder.finish()]&);
+        try device.queue.done(s);
+        by_clock = f64.from(s.now(.monotonic) - start) / 1_000_000.0;
+        busy mut&.collect();
+        try busy mut&.flush(s);
+    }
+    by_timer := busy&.mean("busy"&)? orelse 0.0;
+    println(f"unit: {by_timer > by_clock * 0.4 and by_timer < by_clock * 1.1}");
+    if by_timer <= by_clock * 0.4 or by_timer >= by_clock * 1.1 {
+        eprintln(f"{by_timer} ms by the timer, {by_clock} by the clock, {device.queue.timestamp_period()} ns a step");
+    }
+
+    // Six submissions of three passes. What a timer has room for is given,
+    // the rest is counted (three frames may be enough here or not: that
+    // depends on how soon their times are read back).
+    three := try six_of_three(device, .{ });
+    println(f"3 frames of 32 spans: all told {three.given + three.missed}");
+    narrow := try six_of_three(device, .{ .frames = 8, .spans = 2 });
+    println(f"8 frames of 2 spans: {narrow.given} given, {narrow.missed} missed");
+    wide := try six_of_three(device, .{ .frames = 8, .spans = 64 });
+    println(f"8 frames of 64 spans: {wide.given} given, {wide.missed} missed");
+    println(f"errors {device.errors()}");
     return .ok;
 };
 
 Timer_of := proc(device: gpu.Device) -> gpu.Timer {
     return gpu.Timer.new(device)? orelse std.panic("no timer");
+};
+
+Spans := struct { given: u64, missed: u64 };
+
+six_of_three := proc(device: gpu.Device, options: gpu.TimerOptions) -> Result(gpu.Error, Spans) {
+    timer := gpu.Timer.new(device, options)? orelse std.panic("no timer");
+    defer timer mut&.drop();
+    given: u64 = 0;
+    for _ in 0..6 {
+        encoder := device.encoder();
+        for label: in ["one"&, "two"&, "three"&]&[..] {
+            span := timer mut&.span(label*);
+            given += u64.from(span != null);
+            encoder.compute_pass(.{ .timestamps = span }).end();
+        }
+        timer mut&.resolve(encoder);
+        device.queue.submit([encoder.finish()]&);
+        timer mut&.collect();
+    }
+    missed := timer&.missed();
+    timer mut&.reset();
+    if timer&.missed() != 0 {
+        println("reset() keeps the count");
+    }
+    return .{ .ok = .{ .given = given, .missed = missed } };
 };

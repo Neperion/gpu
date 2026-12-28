@@ -171,6 +171,7 @@ export {
     queue_write_buffer,
     queue_write_texture,
     queue_done_start,
+    queue_timestamp_period,
     surface_drop,
     surface_format,
     surface_configure,
@@ -1639,6 +1640,11 @@ queue_copy_external_image := proc(q: Queue, source: *gpu.ExternalImage, dest: *g
 queue_write_texture := proc(q: Queue, dest: *gpu.TexelCopyTexture, data: *[]u8, layout: *gpu.TexelLayout, size: gpu.Extent3D) {
     l := GPUTexelCopyBufferLayout{ .offset = f64.from(layout*.offset), .bytesPerRow = layout*.bytes_per_row, .rowsPerImage = layout*.rows_per_image };
     write_texture(q, texel_texture(dest), .{ .data = data }, l, extent(size));
+};
+
+// (a page's timestamps are nanoseconds)
+queue_timestamp_period := proc(_: Queue) -> f64 {
+    return 1.0;
 };
 
 queue_done_start := proc(q: Queue) -> u32 {
