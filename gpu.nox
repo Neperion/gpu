@@ -55,6 +55,8 @@ export {
     Pending,
     PendingCompute,
     PendingRender,
+    PendingKernel,
+    PendingDrawing,
     Texture,
     TextureView,
     Sampler,
@@ -270,6 +272,8 @@ Block := upload.Block;
 mip_levels := upload.mip_levels;
 
 Kernel := kernels.Kernel;
+PendingKernel := kernels.PendingKernel;
+PendingDrawing := drawings.PendingDrawing;
 KernelFault := kernels.KernelFault;
 FaultStage := kernels.FaultStage;
 Ids := builtin.gpu.Ids;
@@ -904,7 +908,7 @@ DeviceError := struct { kind: ErrorKind, message: *str };
 // On the desktop the scopes belong to the thread that pushed them: they
 // catch only its own calls' errors, not other threads' (nor those of a
 // pipeline made in the background, `compute_pipeline_start`, on a thread
-// of its own). wgpu-native makes no `.internal` errors, so such a scope
+// of the library's). wgpu-native makes no `.internal` errors, so such a scope
 // catches nothing there.
 Device.push_error_scope := proc(self: Self, kind: ErrorKind) {
     impl.device_push_scope(self.raw, kind);
@@ -1883,6 +1887,16 @@ Device.kernel := proc(self: Self, k: compl) -> Kernel(k.type) {
     return kernels.kernel(self, k);
 };
 
+// `kernel` without waiting, as `compute_pipeline_start` (its WGSL is
+// translated in the background too):
+//
+//   sums_coming := device.kernel_start(sums);
+//   light_coming := device.kernel_start(light);
+//   sums_kernel := try sums_coming.await(s);      // both are being made meanwhile
+Device.kernel_start := proc(self: Self, k: compl) -> PendingKernel(k.type) {
+    return kernels.kernel_start(self, k);
+};
+
 // The first check that failed in a kernel or shader written in Nox (an index
 // out of bounds, an integer overflow, ...) since the last call, or null. The invocation it
 // failed in writes nothing more; the program goes on, so ask when the
@@ -1911,6 +1925,12 @@ Device.kernel_fault := proc(self: Self, s: std.Stream) -> Result(Error, ?KernelF
 // writes both as WGSL, with a debug or safe build's checks (`kernel_fault`).
 Device.drawing := proc(self: Self, vertex: compl, fragment: compl, options: DrawingOptions) -> Drawing(vertex.type, fragment.type) {
     return drawings.drawing(self, vertex, fragment, options);
+};
+
+// `drawing` without waiting, as `kernel_start`. What `options` points to is
+// the caller's again at once.
+Device.drawing_start := proc(self: Self, vertex: compl, fragment: compl, options: DrawingOptions) -> PendingDrawing(vertex.type, fragment.type) {
+    return drawings.drawing_start(self, vertex, fragment, options);
 };
 
 // ------------------------------------------------------------ pipelines
@@ -2050,21 +2070,23 @@ RenderPipeline.bind_group_layout := proc(self: Self, index: u32) -> BindGroupLay
 
 // `compute_pipeline` without waiting (WebGPU's `createComputePipelineAsync`):
 // the shader is translated and compiled while the program goes on, so
-// several pipelines are made at once (on the desktop each on a thread of
-// its own) and a loading screen keeps drawing. What `d` points to (its
-// label, entry and constants) must live until the pipeline has come.
+// several pipelines are made at once and a loading screen keeps drawing.
+// On the desktop a few threads make them (two less than the processor has,
+// eight at most: a shader compiler can take hundreds of megabytes), in the
+// order they were asked for, so ask for the longest first. What `d` names
+// and points to is the caller's again at once.
 //
 //   a_coming := device.compute_pipeline_start(.{ .module = m, .entry = "a"& });
 //   b_coming := device.compute_pipeline_start(.{ .module = m, .entry = "b"& });
 //   a := try a_coming.await(s);         // both are being made meanwhile
 //   b := try b_coming.await(s);
 Device.compute_pipeline_start := proc(self: Self, d: ComputePipelineDescriptor) -> PendingCompute {
-    return .{ .slot = impl.device_compute_pipeline_start(self.raw, d) };
+    return .{ .slot = impl.device_compute_pipeline_start(self.raw, d, null) };
 };
 
 // `render_pipeline` without waiting, as `compute_pipeline_start`.
 Device.render_pipeline_start := proc(self: Self, d: RenderPipelineDescriptor) -> PendingRender {
-    return .{ .slot = impl.device_render_pipeline_start(self.raw, d) };
+    return .{ .slot = impl.device_render_pipeline_start(self.raw, d, null, null) };
 };
 
 // A pipeline on its way: `is_done()`, `await(s)`, `poll()` and `abandon()`

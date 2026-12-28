@@ -1143,16 +1143,41 @@ device_compute_pipeline := proc(d: Device, desc: *gpu.ComputePipelineDescriptor)
 };
 
 // Pipelines made in the background: the browser's `create...PipelineAsync`.
-device_compute_pipeline_start := proc(d: Device, desc: gpu.ComputePipelineDescriptor) -> u32 {
+// WGSL given beside the descriptor is made a module of for it (the browser
+// compiles that in the background too).
+device_compute_pipeline_start := proc(d: Device, desc: gpu.ComputePipelineDescriptor, wgsl: ?gpu.ShaderPart) -> u32 {
     slot := take_wait();
-    create_compute_pipeline_async(d, compute_descriptor(desc&), word_address(slot), value_address(slot));
+    own := desc;
+    module := module_for(d, own.module mut&, wgsl);
+    create_compute_pipeline_async(d, compute_descriptor(own&), word_address(slot), value_address(slot));
+    drop_module(module);
     return slot;
 };
 
-device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescriptor) -> u32 {
+device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescriptor, vertex: ?gpu.ShaderPart, fragment: ?gpu.ShaderPart) -> u32 {
     slot := take_wait();
-    _ = render_pipeline_made(d, desc&, slot);
+    own := desc;
+    first := module_for(d, own.vertex.module mut&, vertex);
+    second: ?gpu.ShaderModule = null;
+    if own.fragment? mut& => f: {
+        second = module_for(d, f*.module mut&, fragment);
+    }
+    _ = render_pipeline_made(d, own&, slot);
+    drop_module(first);
+    drop_module(second);
     return slot;
+};
+
+module_for := proc(d: Device, module: *mut gpu.ShaderModule, wgsl: ?gpu.ShaderPart) -> ?gpu.ShaderModule {
+    part := wgsl? orelse return null;
+    module* = (gpu.Device{ .raw = d, .queue = std.mem.zeroes(gpu.Queue) }).shader(part.name, part.wgsl);
+    return module*;
+};
+
+drop_module := proc(module: ?gpu.ShaderModule) {
+    if module? => m: {
+        m.drop();
+    }
 };
 
 finish_pipeline := proc(s: Stream, slot: u32) -> Result(gpu.Error, u32) {
