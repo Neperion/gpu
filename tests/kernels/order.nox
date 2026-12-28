@@ -158,6 +158,58 @@ k7 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
     w7(at.global.x, data, out);
 };
 
+// what the arms of a `switch` write into arrays (Direct3D's older compiler
+// forgets some of it), and bytes packed beside another operator (as
+// `a | b | c | d` without brackets, by wgpu)
+Kind := union { none:, clear: u32, fill: };
+kind_of := proc(x: u32) -> Kind {
+    if x % 3 == 0 {
+        return .none;
+    }
+    return .{ .clear = x } if x % 3 == 1 else .fill;
+};
+clear := proc(rows: *mut [4]u32, at: u32) {
+    rows*[at % 4] = 0;
+};
+work_arms := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    rows: [4]u32 = [1, 2, i, 4];
+    switch kind_of(data[i]*) {
+        .none do { }
+        .clear => n: do { clear(rows mut&, n) }
+        .fill do {
+            rows[2] = 9;
+        }
+    }
+    more: [4]Vec(4, u32) = [Vec(4, u32).splat(i)].repeat(4);
+    for k: u32 in 0..4 {
+        switch data[(i + k) % 64]* % 5 {
+            0, 1 do {
+                rows[0] += k;
+            }
+            2 do {
+                more[k].y = 7;
+            }
+            3 do {
+                more[k % 2] = more[3];
+            }
+            else { }
+        }
+    }
+    out[i * 8]* = rows[0] + rows[1] * 10 + rows[2] * 1000 + rows[3];
+    out[i * 8 + 1]* = more[0].y + more[1].y * 100 + more[2].y * 10000 + more[3].y * 1000000;
+};
+arms := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    work_arms(at.global.x, data, out);
+};
+work_packed := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    v: Vec(4, u32) = [data[i]* % 256, i, 200, data[63 - i]* % 256];
+    out[i * 8]* = std.math.vec.pack4xu8(v) ^ 0xffffffff;
+    out[i * 8 + 1]* = i * 3 + std.math.vec.pack4xu8_clamp(v * 2) % 1000;
+};
+packed := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    work_packed(at.global.x, data, out);
+};
+
 run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
     try h.check(s, device, "order: fields"&, k1, w1);
     try h.check(s, device, "order: comparison"&, k2, w2);
@@ -169,5 +221,7 @@ run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
     try h.check(s, device, "order: an item of a vector"&, q2, x2);
     try h.check(s, device, "order: an index once"&, q3, x3);
     try h.check(s, device, "order: two indexes"&, k7, w7);
+    try h.check(s, device, "order: arms that write arrays"&, arms, work_arms);
+    try h.check(s, device, "order: bytes packed"&, packed, work_packed);
     return .ok;
 };

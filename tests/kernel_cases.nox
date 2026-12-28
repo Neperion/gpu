@@ -1,6 +1,6 @@
 // Kernels that do what goes wrong easily on the way to WGSL, by topic
 // (tests/kernels/): each runs on the GPU and on the CPU, with the same
-// numbers.
+// numbers. `-- dx12` (or another backend's name) runs them there.
 std := import("std.nox");
 using std.prelude;
 gpu := import("../gpu.nox");
@@ -12,7 +12,17 @@ own_wgsl := import("kernels/own_wgsl.nox");
 
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
-    instance := gpu.Instance.new();
+    options: gpu.InstanceOptions = .{ };
+    for a: in std.process.args() {
+        for v: in gpu.Backend.variants {
+            if (*str).from(a*).eq(v.name&) {
+                b: gpu.Backend;
+                v.set(b mut&, ());
+                options.backend = b;
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
     defer instance.drop();
     adapter := try instance.adapter(s, .{ });
     defer adapter.drop();

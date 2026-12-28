@@ -28,6 +28,7 @@ var<private> calls: u32;
 var<workgroup> shared_total: atomic<u32>;
 fn swapped(p: Pair) -> Pair { calls++; return Pair(p.b.x + calls, vec2u(p.a, p.b.y)); }
 fn count(hits: ptr<storage, array<atomic<u32>>, read_write>, i: u32) -> u32 { return atomicAdd(&(*hits)[i], 2u); }
-fn row_sum(rows: ptr<function, array<Row, 3>>) -> u32 { var t = 0u; for (var i = 0; i < 3; i++) { t += dot((*rows)[i], vec4u(1u)); (*rows)[i].x = t; } return t; }
+// (Direct3D's older compiler takes no `(*rows)[i].x = t` in a loop)
+fn row_sum(rows: ptr<function, array<Row, 3>>) -> u32 { var t = 0u; for (var i = 0; i < 3; i++) { t += dot((*rows)[i], vec4u(1u)); (*rows)[i] = vec4u(t, (*rows)[i].yzw); } return t; }
 fn both() -> u32 { workgroupBarrier(); return calls; }
 fn loop_(x: u32) -> u32 { return x * 7u; }
