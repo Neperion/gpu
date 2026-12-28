@@ -449,6 +449,11 @@ minimized, or not on the screen yet just after it opened): that is
 `.occluded`. Skip the frame and sleep a few milliseconds, since nothing
 waits for the screen then.
 
+`.timeout` says that the card is busy with earlier work (a second of it,
+say, after a first frame with much to upload) and that no picture is free
+yet: skip the frame, handle the window's events, and ask again. It comes
+after a second at most.
+
 On Linux, `gpu.Instance.new(.{ .window = win&.handle() })` lets the program
 draw in its windows with OpenGL too, on computers without a Vulkan card
 (see [Backends](#backends)): OpenGL has to know the display from the start.
@@ -802,6 +807,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, sixty pipelines and kernels for a few threads, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
+| `tests/slow_frame.nox` | a frame that keeps the GPU busy for 1.5 s, drawn in a hidden window: the frames after it come too, at worst as `.timeout`; `-- --backend NAME` (skipped where no window can be made) |
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a 5x5 BC1 texture, a transient depth attachment (each where the engine has it) |
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |

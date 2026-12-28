@@ -75,6 +75,7 @@ jobs:
           nox run tests/upload.nox
           nox run tests/bundles.nox
           nox run tests/arrays.nox
+          xvfb-run -a nox run tests/slow_frame.nox
           nox build tools/shader_time.nox -o /tmp/shader_time
           /tmp/shader_time tests/compute.wgsl tests/timer.wgsl
           /tmp/shader_time --parallel tests/compute.wgsl tests/timer.wgsl
