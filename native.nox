@@ -302,6 +302,7 @@ static instances: [8]Instance = [null].repeat(8);
 static instance_on_xlib: [8]bool = [false].repeat(8);      // made for a window of xcb's, with `xlib_display`
 static devices: [32]Device = [null].repeat(32);
 static device_backends: [32]gpu.Backend = undefined;
+static device_makers: [32]u32 = undefined;       // each card's maker, by PCI id
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
 static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
 static tables: std.atomic.SpinLock = .{ };
@@ -606,6 +607,15 @@ adapter_backend := proc(a: Adapter) -> gpu.Backend {
     return backend_of(info.backendType);
 };
 
+NVIDIA: u32 = 0x10de;
+
+adapter_maker := proc(a: Adapter) -> u32 {
+    info := std.mem.zeroes(w.WGPUAdapterInfo);
+    _ = w.wgpuAdapterGetInfo(a, info mut&);
+    defer w.wgpuAdapterInfoFreeMembers(info);
+    return info.vendorID;
+};
+
 backend_of := proc(t: w.WGPUBackendType) -> gpu.Backend {
     switch t {
         w.WGPUBackendType_Vulkan do { return .vulkan }
@@ -810,6 +820,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
             tables mut&.lock();
             devices[index] = device;
             device_backends[index] = adapter_backend(a);
+            device_makers[index] = adapter_maker(a);
             tables mut&.unlock();
             return device;
         }
@@ -2119,10 +2130,26 @@ queue_done_start := proc(q: Queue) -> u32 {
 Shown := struct {
     surface: Surface = null,
     device: Device = null,
-    waits: bool = false,             // on Vulkan
+    first: First = .nothing,
     // the marks in the queue of the last two frames shown, the older first
     // (each `queue_done_start`'s)
     frames: [2]?u32 = [null, null],
+};
+
+// What is waited for before a picture: on Vulkan the frame before the last
+// one, whose picture may come round again. That costs no time, the card
+// has a frame to do meanwhile. AMD's driver on Windows does the whole queue
+// before it is done with a picture (tried on a card), so all of it is waited
+// for, which costs no frame either. The others on Windows are taken to be
+// like it, except NVIDIA's (tried too).
+First := union { nothing:, older_frame:, whole_queue: };
+
+first_of := proc(d: Device) -> First {
+    i := device_index(d)? orelse return .nothing;
+    if device_backends[i] != .vulkan {
+        return .nothing;
+    }
+    return .whole_queue if builtin.target.os == .windows and device_makers[i] != NVIDIA else .older_frame;
 };
 
 static shown: [32]Shown = [Shown{ }].repeat(32);     // (a window past the 32nd does without)
@@ -2160,20 +2187,18 @@ Shown.forget := proc(this: *mut Self) {
 // Waits until the work that this window's next picture may have to wait
 // for is done: whether it is, before wgpu's second is over.
 Shown.ready := proc(this: *mut Self) -> bool {
-    if !this*.waits {
-        return true;
+    switch this*.first {
+        .nothing do { return true }
+        .older_frame do {
+            older := this*.frames[0]? orelse return true;
+            return comes(older);
+        }
+        .whole_queue do {
+            now := mark(this*.device);
+            defer abandon(now);
+            return comes(now);
+        }
     }
-    if builtin.target.os == .windows {
-        // Windows' drivers show pictures through the queue: what is in it
-        // now comes before the next one, so this wait costs no time
-        now := mark(this*.device);
-        defer abandon(now);
-        return comes(now);
-    }
-    // elsewhere it is the frames shown before the last one: these pictures
-    // may come round again
-    oldest := this*.frames[0]? orelse return true;
-    return comes(oldest);
 };
 
 mark := proc(d: Device) -> u32 {
@@ -2243,10 +2268,7 @@ surface_configure := proc(s: Surface, d: Device, config: *gpu.SurfaceConfigurati
     if shown_of(s, true)? => a: {
         a.forget();
         a*.device = d;
-        a*.waits = false;
-        if device_index(d)? => i: {
-            a*.waits = device_backends[i] == .vulkan;
-        }
+        a*.first = first_of(d);
     }
 };
 
@@ -2279,7 +2301,7 @@ surface_texture := proc(s: Surface) -> Result(gpu.SurfaceError, Texture) {
 surface_present := proc(s: Surface) {
     _ = w.wgpuSurfacePresent(s);
     if shown_of(s, false)? => a: {
-        if a*.waits {
+        if a*.first == .older_frame {
             if a*.frames[0]? => slot: {
                 abandon(slot);
             }
