@@ -1,0 +1,102 @@
+// std.math and std.math.vec, whose numbers are rounded to a 64th: a GPU's
+// last bits are its own.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+h := import("compare.nox");
+
+export { run }
+
+math := std.math;
+vec := math.vec;
+
+q := proc(x: f32) -> u32 {
+    return u32.bitcast(i32.from(math.floor(x * 64.0 + 0.53)));
+};
+qv := proc(v: Vec(3, f32)) -> u32 {
+    return u32.wrapping.add(u32.wrapping.add(q(v.x), u32.wrapping.mul(q(v.y), 1000)), u32.wrapping.mul(q(v.z), 1000000));
+};
+f := proc(i: u32, data: *[]u32, k: u32) -> f32 {
+    return (f32.from(data[(i + k) % 64]*) - 500.0) / 64.0;
+};
+
+m1 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    using u32.wrapping;
+    x := f(i, data, 0);
+    y := f(i, data, 1);
+    out[i * 8]* = add(add(q(math.trunc(x)), mul(q(math.fract(x)), 7)), mul(q(math.sign(x)), 100));
+    out[i * 8 + 1]* = q(math.lerp(x, y, 0.25));
+    out[i * 8 + 2]* = add(add(q(math.smoothstep(-3.0, 4.0, x)), mul(1000, q(math.smoothstep(4.0, -3.0, x)))), mul(1000000, q(math.step(y, x))));
+    out[i * 8 + 3]* = q(math.fma(x, y, 2.0));
+    out[i * 8 + 4]* = q(math.copysign(x, y)) ^ mul(7, q(math.copysign(y, x)));
+    out[i * 8 + 5]* = add(add(q(math.inverse_sqrt(math.fabs(x) + 0.01)), mul(1000, u32.from(math.is_nan(x)))), mul(10000, u32.from(math.is_nan(f32.bitcast(0x7fc00000 | data[i]*)))));
+    out[i * 8 + 6]* = add(u32.bitcast(math.sign(i32.from(data[i]*) - 500)), 5);
+    out[i * 8 + 7]* = add(q(math.round(x)), mul(q(math.round_even(y / 2.0)), 1000));
+};
+n1 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    m1(at.global.x, data, out);
+};
+
+m2 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    using u32.wrapping;
+    x: Vec(3, f32) = [f(i, data, 0), f(i, data, 1), f(i, data, 2)];
+    y: Vec(3, f32) = [f(i, data, 3), f(i, data, 4), f(i, data, 5)];
+    out[i * 8]* = qv(vec.trunc(x)) ^ qv(vec.fract(y));
+    out[i * 8 + 1]* = qv(vec.round(x)) ^ qv(vec.sign(y));
+    out[i * 8 + 2]* = qv(vec.smoothstep(Vec(3, f32).splat(-2.0), Vec(3, f32).splat(2.0), x)) ^ qv(vec.step(x, y));
+    out[i * 8 + 3]* = qv(vec.fma(x, y, x)) ^ qv(vec.inverse_sqrt(vec.abs(x) + 0.5));
+    out[i * 8 + 4]* = qv(vec.exp2(x / 8.0)) ^ qv(vec.pow(vec.abs(x) + 0.5, Vec(3, f32).splat(0.5)));
+    out[i * 8 + 5]* = qv(vec.sin(vec.trunc(x)) * 0.25) ^ qv(vec.round_even(x));
+    out[i * 8 + 6]* = qv(vec.log2(vec.abs(y) + 1.0) * 0.1);
+    out[i * 8 + 7]* = qv(vec.lerp(x, y, 0.5));
+};
+n2 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    m2(at.global.x, data, out);
+};
+
+m3 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    a: Vec(3, i32) = [i32.from(data[i]*) - 300, i32.from(i) - 20, -7];
+    b: Vec(3, i32) = [i32.from(i), -3, i32.from(data[(i + 1) % 64]*) - 500];
+    c := vec.min(a, b);
+    d := vec.max(a, b);
+    e := vec.clamp(a, Vec(3, i32).splat(-5), Vec(3, i32).splat(9));
+    out[i * 8]* = u32.bitcast(vec.dot(c, d));
+    out[i * 8 + 1]* = u32.bitcast(vec.dot(vec.abs(a), vec.sign(b)));
+    out[i * 8 + 2]* = u32.bitcast(e.x + e.y * 100 + e.z * 10000);
+    u := Vec(3, u32).bitcast(a);
+    out[i * 8 + 3]* = u.x ^ u.y ^ u.z;
+    w := vec.min(u, Vec(3, u32).splat(100));
+    out[i * 8 + 4]* = w.x + w.y * 1000 + w.z * 1000000;
+    v := Vec(3, f32).bitcast(u & Vec(3, u32).splat(0x3fffffff));
+    out[i * 8 + 5]* = u32.bitcast(v.x) ^ u32.bitcast(v.z);
+    t := (u << Vec(3, u32).splat(3)) ^ (Vec(3, u32).bitcast(b) >> Vec(3, u32).splat(2));
+    out[i * 8 + 6]* = t.x ^ t.z;
+    out[i * 8 + 7]* = u32.from(i32.bitcast(u.y) == a.y);
+};
+n3 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    m3(at.global.x, data, out);
+};
+
+m4 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    p := u32.wrapping.mul(data[i]*, 0x9E3779B9) ^ i;
+    out[i * 8]* = vec.pack4x8snorm(vec.unpack4x8snorm(p) * 1.0);
+    out[i * 8 + 1]* = vec.pack4x8unorm(vec.unpack4x8unorm(p) * 1.0);
+    out[i * 8 + 2]* = vec.pack4xi8(vec.unpack4xi8(p) + Vec(4, i32).splat(3)) ^ vec.pack4xi8_clamp(vec.unpack4xi8(p) * Vec(4, i32).splat(3));
+    out[i * 8 + 3]* = vec.pack4xu8(vec.unpack4xu8(p) + Vec(4, u32).splat(3)) ^ vec.pack4xu8_clamp(vec.unpack4xu8(p) * Vec(4, u32).splat(3));
+    out[i * 8 + 4]* = vec.pack2x16snorm(vec.unpack2x16snorm(p) * 1.0);
+    out[i * 8 + 5]* = vec.pack2x16unorm(vec.unpack2x16unorm(p) * 1.0);
+    h2 := vec.unpack2x16float(p & 0x3fff3fff | 0x00000000);
+    out[i * 8 + 6]* = vec.pack2x16float(h2 * 2.0);
+    out[i * 8 + 7]* = u32.from(h2.x > 0.5) ^ u32.bitcast(h2.y);
+};
+n4 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    m4(at.global.x, data, out);
+};
+
+run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    try h.check(s, device, "math: numbers"&, n1, m1);
+    try h.check(s, device, "math: vectors"&, n2, m2);
+    try h.check(s, device, "math: integers"&, n3, m3);
+    try h.check(s, device, "math: packing"&, n4, m4);
+    return .ok;
+};

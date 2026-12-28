@@ -1,0 +1,173 @@
+// What is worked out first: operands, fields, indexes and ends of ranges
+// that change something the others read.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+h := import("compare.nox");
+
+export { run }
+
+next := proc(n: *mut u32) -> u32 {
+    n* += 1;
+    return n*;
+};
+
+Pair := struct { a: u32, b: u32 };
+w1 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    n: u32 = i;
+    p := Pair{ .b = next(n mut&), .a = next(n mut&) };
+    out[i * 8]* = p.a;
+    out[i * 8 + 1]* = p.b;
+};
+k1 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    w1(at.global.x, data, out);
+};
+
+w2 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    n: u32 = i;
+    maybe: ?u32 = null;
+    if data[i]* % 2 == 1000 {
+        maybe = 3;
+    }
+    same := maybe == next(n mut&);
+    out[i * 8]* = n;
+    out[i * 8 + 1]* = u32.from(same);
+};
+k2 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    w2(at.global.x, data, out);
+};
+
+w3 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    n: u32 = i % 3;
+    t: u32 = 0;
+    for j: u32 in next(n mut&)..next(n mut&) + 3 {
+        t = t * 10 + j;
+    }
+    out[i * 8]* = t;
+    for j: u32 in next(n mut&)..=9 {
+        t = u32.wrapping.add(u32.wrapping.mul(t, 7), j);
+        if j > n + 4 {
+            n += 1;
+        }
+    }
+    out[i * 8 + 1]* = t;
+    out[i * 8 + 2]* = n;
+};
+k3 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    w3(at.global.x, data, out);
+};
+
+Bag := struct { n: u32, m: u32 };
+w4 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    s := Bag{ .n = i, .m = i };
+    s.n += next(s.n mut&);
+    out[i * 8]* = s.n;
+    v: Vec(2, u32) = [i, i + 1];
+    v.x += next(v.x mut&);
+    out[i * 8 + 1]* = v.x;
+    a: [3]u32 = [i, 1, 2];
+    a[i % 3] += next(a[i % 3] mut&);
+    out[i * 8 + 2]* = a[i % 3];
+};
+k4 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    w4(at.global.x, data, out);
+};
+
+add_to := proc(x: *mut u32, y: u32) {
+    x* += y;
+};
+w5 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    s := Bag{ .n = i, .m = i };
+    add_to(s.n mut&, next(s.n mut&));
+    out[i * 8]* = s.n;
+};
+k5 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    w5(at.global.x, data, out);
+};
+
+w6 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    n: u32 = i;
+    assert(next(n mut&) > 0);
+    out[i * 8]* = n;
+};
+k6 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    w6(at.global.x, data, out);
+};
+
+// The value of an assignment is worked out before its place is written.
+Bags := struct { items: [4]u32, n: u32 };
+fill := proc(b: *mut Bags) -> u32 {
+    b*.items[0] = 77;
+    b*.n += 1;
+    return 5;
+};
+x1 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    b := Bags{ .items = [1, 2, 3, 4], .n = 0 };
+    b.items[1 + data[i]* % 3] = fill(b mut&);
+    out[i * 8]* = b.items[0];
+    out[i * 8 + 1]* = b.items[1] + b.items[2] * 10 + b.items[3] * 100 + b.n * 1000;
+};
+q1 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    x1(at.global.x, data, out);
+};
+vfill := proc(v: *mut Vec(4, u32)) -> u32 {
+    v*.x = 77;
+    return 5;
+};
+x2 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    v: Vec(4, u32) = [1, 2, 3, 4];
+    v[1 + data[i]* % 3] = vfill(v mut&);
+    out[i * 8]* = v.x;
+};
+q2 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    x2(at.global.x, data, out);
+};
+x3 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    rows: [6]Vec(4, u32) = [Vec(4, u32).splat(1)].repeat(6);
+    n: u32 = i % 4;
+    k: u32 = data[i]* % 4;
+    rows[next(n mut&)][k] = 7;
+    out[i * 8]* = n;
+};
+q3 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    x3(at.global.x, data, out);
+};
+
+three := proc(p: *mut u32) -> u32 {
+    p* += 3;
+    return p*;
+};
+maybe := proc(p: *mut u32) -> ?u32 {
+    p* += 5;
+    if p* % 2 == 0 {
+        return null;
+    } return p*;
+};
+w7 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    rows: [4]Vec(4, u32) = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]];
+    n: u32 = i;
+    out[i * 8]* = rows[three(n mut&) % 4][(maybe(n mut&)? orelse three(n mut&)) % 4] + n * 100;
+    out[i * 8 + 1]* = rows[n % 4][(maybe(n mut&)? orelse three(n mut&)) % 4] + n * 100;
+    rows[n % 4][(maybe(n mut&)? orelse three(n mut&)) % 4] = 50;
+    rows[three(n mut&) % 4][(maybe(n mut&)? orelse three(n mut&)) % 4] += 50;
+    out[i * 8 + 2]* = rows[0].x + rows[1].y * 3 + rows[2].z * 5 + rows[3].w * 7 + rows[0].y * 11 + rows[1].z * 13;
+    grid := rows&;
+    out[i * 8 + 3]* = grid[three(n mut&) % 4]*[(maybe(n mut&)? orelse three(n mut&)) % 4] + data[(n + (maybe(n mut&)? orelse 2)) % 64]*;
+};
+k7 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    w7(at.global.x, data, out);
+};
+
+run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    try h.check(s, device, "order: fields"&, k1, w1);
+    try h.check(s, device, "order: comparison"&, k2, w2);
+    try h.check(s, device, "order: ranges"&, k3, w3);
+    try h.check(s, device, "order: += of a changed place"&, k4, w4);
+    try h.check(s, device, "order: arguments"&, k5, w5);
+    try h.check(s, device, "order: assert"&, k6, w6);
+    try h.check(s, device, "order: an item of an array"&, q1, x1);
+    try h.check(s, device, "order: an item of a vector"&, q2, x2);
+    try h.check(s, device, "order: an index once"&, q3, x3);
+    try h.check(s, device, "order: two indexes"&, k7, w7);
+    return .ok;
+};

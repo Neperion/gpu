@@ -1,0 +1,137 @@
+// Structs with pointers in them, arrays in structs, pointers to read.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../../gpu.nox");
+h := import("compare.nox");
+
+export { run }
+
+// texture-free: workgroup memory, uniform-like, statics, atomics through a struct
+static.group shared: [16]u32;
+static.group hits: u32;
+static.thread own: u32 = 3;
+Kit := struct { mine: *mut [16]u32, hits: *mut u32, own: *mut u32, data: *[]u32, out: *mut []u32, at: u32 };
+Kit.step := proc(this: *Self, x: u32) -> u32 {
+    _ = builtin.atomic_rmw(this*.hits, .add, 1, .relaxed);
+    this*.own* += x;
+    this*.mine*[this*.at % 16] = this*.own*;
+    return this*.data[this*.at]*;
+};
+Kit.last := proc(this: Self) {
+    this.out[this.at * 8]* = this.own* + this.mine*[this.at % 16];
+};
+k := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    kit := Kit{ .out = out, .data = data, .mine = shared mut&, .hits = hits mut&, .own = own mut&, .at = at.global.x };
+    x := kit&.step(5);
+    kit.last();
+    gpu.barrier();
+    out[at.global.x * 8 + 1]* = builtin.atomic_load(hits&, .relaxed) + x;
+    out[at.global.x * 8 + 2]* = kit.mine*[(at.global.x + 1) % 16] - shared[(at.global.x + 1) % 16];
+};
+work := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    out[i * 8]* = 16;
+    out[i * 8 + 1]* = 16 + data[i]*;
+};
+
+// structs swapped, the same place twice, a struct given twice
+Two := struct { a: *[]u32, b: *[]u32, k: u32, m: u32 };
+minus := proc(t: Two, i: u32) -> u32 {
+    return t.a[i]* * 3 + t.b[i]* + t.k * 100 + t.m;
+};
+both := proc(x: Two, y: *Two, i: u32) -> u32 {
+    return minus(x, i) * 2 + minus(y*, i);
+};
+flip := proc(t: Two) -> u32 {
+    u := Two{ .m = t.k, .k = t.m, .b = t.a, .a = t.b };
+    return minus(u, 0);
+};
+f := proc(n: *mut u32) -> u32 {
+    n* += 7;
+    return n*;
+};
+work2 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    lo := data[0..32];
+    hi := data[32..];
+    n: u32 = i;
+    x := Two{ .a = lo, .b = hi, .k = f(n mut&), .m = f(n mut&) };
+    y := Two{ .m = f(n mut&), .b = lo, .k = n, .a = hi };
+    j := i % 32;
+    out[i * 8]* = minus(x, j);
+    out[i * 8 + 1]* = minus(y, j);
+    out[i * 8 + 2]* = both(x, y&, j);
+    out[i * 8 + 3]* = flip(x) + flip(y);
+    out[i * 8 + 4]* = n + minus(Two{ .b = data[f(n mut&) % 8..40], .a = data[n % 8..40], .k = n, .m = f(n mut&) }, j % 16) + n;
+    z := x;
+    n += z.k;
+    out[i * 8 + 5]* = both(z, z&, j) + n;
+    if i % 2 == 0 {
+        only := struct { d: *u32 }{ .d = data[i] };
+        out[i * 8 + 6]* = only.d* + n;
+    } else {
+        out[i * 8 + 6]* = (struct { d: *u32, e: u32 }{ .d = data[f(n mut&) % 64], .e = n }).d* + n;
+    }
+};
+k2 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    work2(at.global.x, data, out);
+};
+
+// Arrays in structs, written item by item and handed on to be read.
+Bits := struct { rows: [16]u32, n: u32, v: [4]Vec(4, u32) };
+sum := proc(xs: *[16]u32, n: u32) -> u32 {
+    t: u32 = 0;
+    for x: in xs {
+        t += x*;
+    } return t + last_of(xs) + n;
+};
+last_of := proc(xs: *[16]u32) -> u32 {
+    return xs*[15];
+};
+all := proc(b: *Bits, i: u32) -> u32 {
+    return sum(b*.rows&, i) + b*.n + b*.v[i % 4][i % 3];
+};
+whole := proc(b: Bits, i: u32) -> u32 {
+    return all(b&, i);
+};
+part := proc(xs: *[]u32) -> u32 {
+    t: u32 = 0;
+    for x: in xs {
+        t += x* * 3;
+    } return t;
+};
+Hold := struct { b: *Bits, k: u32 };
+held := proc(h: Hold) -> u32 {
+    return all(h.b, h.k) + h.b*.n;
+};
+work3 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    b: Bits = std.mem.zeroes(Bits);
+    a: [16]u32 = undefined;
+    v: Vec(4, u32) = [1, 2, 3, 4];
+    w: Vec(3, u32) = [1, 2, 3];
+    for j: u32 in 0..16 {
+        b.rows[j] = data[(i + j) % 64]*;
+        a[j] = b.rows[j] * 2;
+        b.v[j % 4][j % 3] = j;
+        v[j % 2] = j + i;
+        w[data[j]* % 3] += j;
+        w[(j + 1) % 2] += 1;
+    }
+    out[i * 8]* = sum(a&, 3) + all(b&, i);
+    out[i * 8 + 1]* = whole(b, 2) + part(a[3..7]&);
+    out[i * 8 + 2]* = v.x + v.y * 100 + v.z * 10000 + v.w * 100000;
+    out[i * 8 + 3]* = w.x + w.y * 100 + w.z * 10000;
+    c := b;
+    out[i * 8 + 4]* = all(c&, 1) + held(.{ .b = c&, .k = 2 });
+    d := Bits{ .n = i, .rows = a, .v = c.v };
+    out[i * 8 + 5]* = all(d&, 2) + b.v[i % 4].y;
+};
+k3 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    work3(at.global.x, data, out);
+};
+
+run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    try h.check(s, device, "structs: workgroup memory in one"&, k, work);
+    try h.check(s, device, "structs: swapped"&, k2, work2);
+    try h.check(s, device, "structs: arrays in them"&, k3, work3);
+    return .ok;
+};

@@ -1,0 +1,30 @@
+// Kernels that do what goes wrong easily on the way to WGSL, by topic
+// (tests/kernels/): each runs on the GPU and on the CPU, with the same
+// numbers.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+order := import("kernels/order.nox");
+math := import("kernels/math.nox");
+memory := import("kernels/memory.nox");
+structs := import("kernels/structs.nox");
+own_wgsl := import("kernels/own_wgsl.nox");
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    name: [256]u8 = undefined;
+    println(f"adapter: {adapter.name(name mut&[..])} ({adapter.backend().tag_name()})");
+    device := try adapter.device(s, .{ });
+    defer device.drop();
+    try order.run(s, device);
+    try math.run(s, device);
+    try memory.run(s, device);
+    try structs.run(s, device);
+    try own_wgsl.run(s, device);
+    println(f"kernel cases: the GPU and the CPU agree, errors {device.errors()}");
+    return .ok;
+};
