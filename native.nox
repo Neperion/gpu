@@ -173,6 +173,7 @@ export {
     queue_write_buffer,
     queue_write_texture,
     queue_done_start,
+    queue_timestamp_period,
     surface_drop,
     surface_format,
     surface_configure,
@@ -2277,6 +2278,10 @@ queue_write_texture := proc(q: Queue, dest: *gpu.TexelCopyTexture, data: *[]u8, 
 
 on_work_done := proc.callconv(.C)(status: w.WGPUQueueWorkDoneStatus, message: w.WGPUStringView, user1: ?[*mut]u8, user2: ?[*mut]u8) {
     answer(user1, status == w.WGPUQueueWorkDoneStatus_Success, 0);
+};
+
+queue_timestamp_period := proc(q: Queue) -> f64 {
+    return f64.from(w.wgpuQueueGetTimestampPeriod(q));
 };
 
 queue_done_start := proc(q: Queue) -> u32 {
