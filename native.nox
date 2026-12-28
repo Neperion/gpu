@@ -303,6 +303,7 @@ static instances: [8]Instance = [null].repeat(8);
 static instance_on_xlib: [8]bool = [false].repeat(8);      // made for a window of xcb's, with `xlib_display`
 static devices: [32]Device = [null].repeat(32);
 static device_backends: [32]gpu.Backend = undefined;
+static device_makers: [32]u32 = undefined;       // each card's maker, by PCI id
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
 static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
 static tables: std.atomic.SpinLock = .{ };
@@ -348,21 +349,41 @@ map_ready := proc(slot: u32) -> bool {
     return waits[slot].word&.load(.acquire) != 0;
 };
 
+// How long to wait before asking wgpu again, after a pause of `pause`
+// nanoseconds: an eighth of the whole wait so far, so that an answer isn't
+// seen later than by that, and 1 ms at most.
+FIRST_PAUSE: u64 = 20_000;
+
+longer := proc(pause: u64) -> u64 {
+    return std.math.min(pause + pause / 8, 1_000_000);
+};
+
+// Pauses while `word*` is 0. Windows counts a wait for a word in whole
+// milliseconds of a clock that may tick every 16 ms; its sleep is exact.
+// (Few answers wake the word: wgpu's callbacks run in `pump`.) False when
+// the task was canceled.
+pause_while_0 := proc(s: Stream, word: *Word, pause: u64) -> bool {
+    if builtin.target.os == .windows {
+        return s.sleep(pause) == .ok;
+    }
+    return s.wait_while(word, 0, pause) == .ok;
+};
+
 // Waits for the answer of `slot` (wgpu runs callbacks only when asked:
 // `pump`), then frees it: its value, or `.map_failed`.
 finish := proc(s: Stream, slot: u32) -> Result(gpu.Error, usize) {
     t := waits[slot] mut&;
-    pause: u64 = 20_000;
+    pause := FIRST_PAUSE;
     while t*.word&.load(.acquire) == 0 {
         pump(false);
         if t*.word&.load(.acquire) != 0 {
             break;
         }
-        if s.wait_while(t*.word&, 0, pause) == .err {
+        if !pause_while_0(s, t*.word&, pause) {
             abandon(slot);               // (its callback may still come)
             return .canceled;
         }
-        pause = std.math.min(pause * 2, 1_000_000);
+        pause = longer(pause);
     }
     ok := t*.word&.load(.acquire) == DONE;
     value := t*.value;
@@ -587,6 +608,15 @@ adapter_backend := proc(a: Adapter) -> gpu.Backend {
     return backend_of(info.backendType);
 };
 
+NVIDIA: u32 = 0x10de;
+
+adapter_maker := proc(a: Adapter) -> u32 {
+    info := std.mem.zeroes(w.WGPUAdapterInfo);
+    _ = w.wgpuAdapterGetInfo(a, info mut&);
+    defer w.wgpuAdapterInfoFreeMembers(info);
+    return info.vendorID;
+};
+
 backend_of := proc(t: w.WGPUBackendType) -> gpu.Backend {
     switch t {
         w.WGPUBackendType_Vulkan do { return .vulkan }
@@ -791,6 +821,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
             tables mut&.lock();
             devices[index] = device;
             device_backends[index] = adapter_backend(a);
+            device_makers[index] = adapter_maker(a);
             tables mut&.unlock();
             return device;
         }
@@ -840,6 +871,11 @@ device_lost := proc(d: Device, message: *mut []u8) -> ?gpu.DeviceLost {
     at: usize = 0;
     out := put(message, at mut&, (*str).from(lost_texts[i]&[0..lost_lengths[i]]));
     return gpu.DeviceLost{ .reason = .destroyed if state == 1 else .unknown, .message = out };
+};
+
+is_lost := proc(d: Device) -> bool {
+    i := device_index(d)? orelse return false;
+    return lost_states[i]&.load(.acquire) != NOT_LOST;
 };
 
 device_destroy := proc(d: Device) {
@@ -2251,7 +2287,113 @@ queue_done_start := proc(q: Queue) -> u32 {
 
 // ------------------------------------------------------------ surfaces
 
+// What a window's next picture waits for. wgpu gives the wait a second. On
+// Vulkan, when it has a picture by then but the driver isn't done with it
+// (a fence that signals after work the queue already has), it takes the
+// device for lost, and wgpu-native ends the program. So one frame that
+// keeps the card busy for longer would be the last. `surface_texture`
+// therefore waits for that work itself first, and gives `.timeout` when it
+// takes too long.
+Shown := struct {
+    surface: Surface = null,
+    device: Device = null,
+    first: First = .nothing,
+    // the marks in the queue of the last two frames shown, the older first
+    // (each `queue_done_start`'s)
+    frames: [2]?u32 = [null, null],
+};
+
+// What is waited for before a picture: on Vulkan the frame before the last
+// one, whose picture may come round again. That costs no time, the card
+// has a frame to do meanwhile. AMD's driver on Windows does the whole queue
+// before it is done with a picture (tried on a card), so all of it is waited
+// for, which costs no frame either. The others on Windows are taken to be
+// like it, except NVIDIA's (tried too).
+First := union { nothing:, older_frame:, whole_queue: };
+
+first_of := proc(d: Device) -> First {
+    i := device_index(d)? orelse return .nothing;
+    if device_backends[i] != .vulkan {
+        return .nothing;
+    }
+    return .whole_queue if builtin.target.os == .windows and device_makers[i] != NVIDIA else .older_frame;
+};
+
+static shown: [32]Shown = [Shown{ }].repeat(32);     // (a window past the 32nd does without)
+MOST_WAIT: i64 = 900_000_000;
+
+// The place of `s` in `shown`: a new one, if it has none and `make`.
+shown_of := proc(s: Surface, make: bool) -> ?*mut Shown {
+    tables mut&.lock();
+    defer tables mut&.unlock();
+    for a: in shown mut&[..] {
+        if a*.surface == s {
+            return a;
+        }
+    }
+    if make {
+        for a: in shown mut&[..] {
+            if a*.surface == null {
+                a* = .{ .surface = s };
+                return a;
+            }
+        }
+    }
+    return null;
+};
+
+Shown.forget := proc(this: *mut Self) {
+    for frame: in this*.frames mut&[..] {
+        if frame*? => slot: {
+            abandon(slot);
+        }
+        frame* = null;
+    }
+};
+
+// Waits until the work that this window's next picture may have to wait
+// for is done: whether it is, before wgpu's second is over.
+Shown.ready := proc(this: *mut Self) -> bool {
+    switch this*.first {
+        .nothing do { return true }
+        .older_frame do {
+            older := this*.frames[0]? orelse return true;
+            return comes(older);
+        }
+        .whole_queue do {
+            now := mark(this*.device);
+            defer abandon(now);
+            return comes(now);
+        }
+    }
+};
+
+mark := proc(d: Device) -> u32 {
+    queue := w.wgpuDeviceGetQueue(d);
+    defer w.wgpuQueueRelease(queue);
+    return queue_done_start(queue);
+};
+
+// Waits for `slot`'s answer, but not for long: whether it came.
+comes := proc(slot: u32) -> bool {
+    s := Stream.blocking();
+    start := s.now(.monotonic);
+    pause := FIRST_PAUSE;
+    while !map_ready(slot) {
+        if s.now(.monotonic) - start > MOST_WAIT {
+            return false;
+        }
+        _ = s.sleep(pause);
+        pause = longer(pause);
+    }
+    return true;
+};
+
 surface_drop := proc(s: Surface) {
+    if shown_of(s, false)? => a: {
+        a.forget();
+        a*.surface = null;
+    }
     w.wgpuSurfaceRelease(s);
 };
 
@@ -2290,9 +2432,22 @@ surface_configure := proc(s: Surface, d: Device, config: *gpu.SurfaceConfigurati
     c.alphaMode = ALPHA_MODE[gpu.AlphaMode.tag_of(config*.alpha)];
     c.presentMode = PRESENT_MODE[gpu.PresentMode.tag_of(config*.present)];
     w.wgpuSurfaceConfigure(s, c&);
+    if shown_of(s, true)? => a: {
+        a.forget();
+        a*.device = d;
+        a*.first = first_of(d);
+    }
 };
 
 surface_texture := proc(s: Surface) -> Result(gpu.SurfaceError, Texture) {
+    if shown_of(s, false)? => a: {
+        if !a.ready() {
+            return .timeout;
+        }
+        if is_lost(a*.device) {
+            return .failed;              // (wgpu-native would end the program)
+        }
+    }
     st := std.mem.zeroes(w.WGPUSurfaceTexture);
     w.wgpuSurfaceGetCurrentTexture(s, st mut&);
     status := st.status;
@@ -2312,6 +2467,14 @@ surface_texture := proc(s: Surface) -> Result(gpu.SurfaceError, Texture) {
 
 surface_present := proc(s: Surface) {
     _ = w.wgpuSurfacePresent(s);
+    if shown_of(s, false)? => a: {
+        if a*.first == .older_frame {
+            if a*.frames[0]? => slot: {
+                abandon(slot);
+            }
+            a*.frames = [a*.frames[1], mark(a*.device)];
+        }
+    }
 };
 
 // ------------------------------------------------------------ gpu.nox's enums in webgpu.h (in their order)
