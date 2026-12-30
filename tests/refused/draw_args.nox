@@ -1,5 +1,5 @@
 // A draw read from plain numbers.
-// error: 'draw_indirect' can't be used with T = u32: an indirect draw reads `gpu.DrawArgs`
+// error: 'draw_indirect' can't be used with G = Buffer(u32): an indirect draw reads `gpu.DrawArgs`
 std := import("std.nox");
 using std.prelude;
 gpu := import("../../gpu.nox");

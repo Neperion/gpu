@@ -1,0 +1,131 @@
+// What data that changes for every draw costs the program: 5,000 draws a
+// frame, each with a place of its own, handed to the GPU in five ways. The
+// milliseconds are the processor's, from the first draw to the end of
+// `submit` (the best of 40 frames).
+//
+//   nox run -O fast tools/upload_time.nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+
+DRAWS := 5000;
+FRAMES := 40;
+SIZE: u32 = 256;
+
+Place := struct { at: Vec(2, f32), size: Vec(2, f32), color: Vec(4, f32) };
+
+put := proc(place: *Place, vertex: u32) -> gpu.Position {
+    x := place*.at.x + f32.from(vertex & 1) * place*.size.x;
+    y := place*.at.y + f32.from(vertex >> 1) * place*.size.y;
+    return .{ .x = x, .y = y };
+};
+
+by_binding := proc.vertex(place: *gpu.Uniform(Place), ids: gpu.VertexIds) -> gpu.Position {
+    p := place*.value;
+    return put(p&, ids.vertex);
+};
+
+by_instance := proc.vertex(place: Place, ids: gpu.VertexIds) -> gpu.Position {
+    p := place;
+    return put(p&, ids.vertex);
+};
+
+white := proc.fragment() -> Vec(4, f32) {
+    return Vec(4, f32).splat(1);
+};
+
+// The same by hand, for an offset given with the group.
+WGSL := builtin.read_file("upload_time.wgsl");
+
+place_of := proc(i: usize, frame: u32) -> Place {
+    n := u32.from(i);
+    return .{ .at = [f32.from((n + frame) % 100) / 50 - 1, f32.from(n / 100) / 25 - 1], .size = [0.01, 0.01], .color = [1, 1, 1, 1] };
+};
+
+// The best time of a frame that `record` draws.
+frame := proc(device: gpu.Device, view: gpu.TextureView, what: *str, record: proc(gpu.CommandEncoder, gpu.RenderPass, u32)) {
+    s := std.Stream.blocking();
+    best := 1.0e9;
+    for f: u32 in 0..FRAMES {
+        t := std.time.Timer.start(s);
+        encoder := device.encoder();
+        pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+        record(encoder, pass, f);
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+        ms := f64.from(t&.read(s)) / 1.0e6;
+        if ms < best {
+            best = ms;
+        }
+        _ = device.queue.done(s);
+    }
+    println(f"{best#.2} ms  {what}");
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    adapter := try instance.adapter(s, .{ });
+    device := try adapter.device(s, .{ });
+    texture := device.texture(.{ .size = .{ .width = SIZE, .height = SIZE }, .format = .rgba8unorm, .usage = .{ .render_attachment = true } });
+    view := texture.view();
+    target := [gpu.ColorTarget{ .format = .rgba8unorm }];
+    strip := gpu.PrimitiveState{ .topology = .triangle_strip };
+    bound := device.drawing(by_binding, white, .{ .targets = target&, .primitive = strip });
+    stepped := device.drawing(by_instance, white, .{ .targets = target&, .primitive = strip, .steps = [gpu.VertexStepMode{ .instance }]& });
+    empty := stepped.bind((), ());
+
+    module := device.shader("by hand"&, WGSL&);
+    layout := device.bind_group_layout("place"&, [gpu.LayoutEntry{ .binding = 0, .visibility = .{ .vertex = true }, .resource = .{ .buffer = .{ .kind = .uniform, .dynamic = true } } }]&);
+    by_hand := device.render_pipeline(.{
+        .layout = device.pipeline_layout("place"&, [layout]&),
+        .vertex = .{ .module = module, .entry = "put"& },
+        .primitive = strip,
+        .fragment = .{ .module = module, .entry = "white"&, .targets = target& },
+    });
+    all := device.buffer(u8, .{ .len = DRAWS * 256, .usage = .{ .uniform = true, .copy_dst = true } });
+    group := device.bind_group("all"&, layout, [gpu.BindGroupEntry.buffer(0, all, 0, Place.size)]&);
+
+    frame(device, view, "a new buffer and bind group for each draw"&, proc(e: gpu.CommandEncoder, pass: gpu.RenderPass, f: u32) {
+        for i: in 0..DRAWS {
+            buffer := device.buffer_with(""&, .{ .uniform = true }, [place_of(i, f)]&);
+            groups := bound.bind((buffer,), ());
+            pass.use(bound, groups, ());
+            pass.draw(4);
+            groups.drop();
+            buffer.drop();
+        }
+    });
+    frame(device, view, "`queue.write` for each draw, a dynamic offset"&, proc(e: gpu.CommandEncoder, pass: gpu.RenderPass, f: u32) {
+        pass.set_pipeline(by_hand);
+        for i: in 0..DRAWS {
+            device.queue.write(all.as(Place), i * 8, [place_of(i, f)]&);
+            pass.set_bind_group(0, group, [u32.from(i) * 256]&);
+            pass.draw(4);
+        }
+    });
+    frame(device, view, "`encoder.upload` and a bind group for each draw"&, proc(e: gpu.CommandEncoder, pass: gpu.RenderPass, f: u32) {
+        for i: in 0..DRAWS {
+            groups := bound.bind((e.upload([place_of(i, f)]&),), ());
+            pass.use(bound, groups, ());
+            pass.draw(4);
+            groups.drop();
+        }
+    });
+    frame(device, view, "`encoder.upload` for each draw, as a vertex buffer"&, proc(e: gpu.CommandEncoder, pass: gpu.RenderPass, f: u32) {
+        for i: in 0..DRAWS {
+            pass.use(stepped, empty, (e.upload([place_of(i, f)]&),));
+            pass.draw(4);
+        }
+    });
+    frame(device, view, "one `upload_room` for all, `first_instance`"&, proc(e: gpu.CommandEncoder, pass: gpu.RenderPass, f: u32) {
+        (places:, room:) = e.upload_room(Place, DRAWS);
+        pass.use(stepped, empty, (places,));
+        for p: in room, i: usize in 0.. {
+            p* = place_of(i, f);
+            pass.draw(4, 1, 0, u32.from(i));
+        }
+    });
+    return .ok;
+};

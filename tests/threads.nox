@@ -76,9 +76,9 @@ work := proc(sh: *mut Shared, id: usize) {
         }
         data := device.buffer(u32, .{ .label = "data"&, .len = N, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
         out := device.buffer(u32, .{ .label = "out"&, .len = N, .usage = .{ .map_read = true, .copy_dst = true } });
-        device.queue.write(data, 0, values[..]&);
         group := device.bind_group(""&, sh*.pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
         encoder := device.encoder();
+        encoder.write(data, 0, values[..]&);
         pass := encoder.compute_pass();
         pass.set_pipeline(sh*.pipeline);
         pass.set_bind_group(0, group);

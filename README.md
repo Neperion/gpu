@@ -101,6 +101,8 @@ corners := device.buffer_with("corners"&, .{ .vertex = true }, CORNERS&);  // ma
   them: right for tests, tools and results needed at once. A frame that
   must not wait copies into a buffer of its own and maps it (see "Waiting
   for the GPU").
+- What changes every frame, or for every draw, needs no buffer of its own:
+  `encoder.upload(places)` (see "Data for one frame").
 - Without a `usage` a buffer is for kernels, shaders and copies both ways.
   Any other use is named: `.usage = .{ .vertex = true, .copy_dst = true }`.
 - `numbers.as(gpu.DrawArgs)` sees the same memory as another type,
@@ -742,8 +744,64 @@ texels := try a.alloc(u8, usize.from(width * height) * 4);
 try device.read_texture(s, picture, texels);       // `picture` made with `.copy_src = true`
 ```
 
-gpu has no staging ring of its own: `queue.write` and
-`queue.write_texture` already copy through wgpu's and the browser's.
+### Data for one frame
+
+A camera, the places of a thousand things, vertices made anew: what a
+frame's commands read once goes up with them, without a buffer to make, to
+keep large enough and to drop.
+
+```nox
+encoder := device.encoder();
+camera := encoder.upload([Camera{ .size = size, .away = away }]&);      // a range of a buffer: a gpu.BufferRange(Camera)
+groups := quads.bind((camera,), (photo_view, sampler));
+defer groups.drop();
+pass := encoder.render_pass(...);
+pass.use(quads, groups, (corners, encoder.upload(moves)));              // `moves: *[]Vec(2, f32)`, made this frame
+pass.draw(4, u32.from(moves.len));
+pass.end();
+device.queue.submit([encoder.finish()]&);
+```
+
+- Each `upload` has a place of its own. Two `queue.write`s to one buffer
+  are both done before the next `submit`, so every draw in it sees the
+  second; what two draws are given by `upload` stays apart.
+- The range goes wherever a buffer does, to be read: a kernel's or
+  shader's `bind`, `use`, `set_vertex_buffer`, `set_index_buffer`,
+  `draw_indirect`. `range.range(10, 5)` is a part of it.
+- It is good until its encoder is submitted. Then the memory is for the
+  next encoder: a frame settles on one buffer and one write, however many
+  uploads it has. In debug and safe builds a late use is an error that
+  says so.
+- `(vertices:, room:) = encoder.upload_room(Vertex, 4 * count);` gives
+  room to write the items in place, instead of making a list first.
+- `encoder.write(particles, 10, some)` changes a buffer that stays, in its
+  turn among the encoder's commands: passes recorded before it see what
+  was there. `queue.write` comes before all of them. `write_texture` is
+  there for both too.
+
+For many draws with some data each, make that data a value that the vertex
+shader takes for each instance, upload it once for all of them, and tell
+each draw which one is its own:
+
+```nox
+place := proc.vertex(at: Vec(2, f32), thing: Thing) -> Corner { ... };  // `.steps = [.vertex, .instance]`
+
+pass.use(things, groups, (corners, encoder.upload(all)));
+for thing: in all, i: u32 in 0.. {
+    pass.draw(thing*.corners, 1, thing*.first, i);                      // `i`: its item of `all`
+}
+```
+
+What 5,000 draws, each with 32 bytes of its own, take of the processor
+(`tools/upload_time.nox`, `-O fast`, one core of a cloud machine):
+
+| | Desktop (Vulkan) | Chrome |
+|---|---|---|
+| a new buffer and bind group for each draw | 41 ms | 54 ms |
+| `encoder.upload` and a bind group for each draw | 32 ms | 14 ms |
+| `queue.write` for each draw, a dynamic offset | 7.2 ms | 2.8 ms |
+| `encoder.upload` for each draw, as a vertex buffer | 1.3 ms | 3.4 ms |
+| one `upload_room`, `first_instance` | 0.3 ms | 0.4 ms |
 
 ### Render bundles, multi-draw, pipeline statistics
 
@@ -987,6 +1045,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a 5x5 BC1 texture, a transient depth attachment (each where the engine has it) |
 | `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, a texture of another width read back as it was, texel blocks |
+| `tests/frame.nox` | what an encoder uploads: a kernel run five times with numbers of its own, 64 tiles drawn from an upload each, writes in their turn, two encoders at once, 600 frames in the same memory, a range used too late |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
 | `tests/external.nox` | a page's canvas (as it is and flipped) and a VideoFrame of it copied into a texture, and the frame read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (a browser only: it needs the page's pictures from `tests/page/browser.mjs`) |
@@ -1021,11 +1080,12 @@ node tests/page/example.mjs NOX/lib/js/nox.js MEDIA        # examples/web, after
 - `examples/`: see [Examples](#examples); their `build.nox` names gpu, media and codec as yours would.
 - `docs/everyday.md`: a whole program for each common job.
 - `docs/design.md`: what was chosen and why, and the tests that show it.
-- `layout.nox`, `upload.nox`, `readback.nox`: struct layout checks; buffers and textures made with their data, mipmaps; textures read back.
+- `layout.nox`, `upload.nox`, `readback.nox`: struct layout checks; buffers and textures made with their data, the memory behind `encoder.upload`, mipmaps; textures read back.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
 - `tools/kernel_time.nox`: four kernels in Nox timed beside the same in WGSL by hand.
 - `tools/call_time.nox`: gpu's calls timed beside the C calls of wgpu-native that they stand for.
+- `tools/upload_time.nox`: five ways to give 5,000 draws data of their own, timed.
 
 ## Limits
 
@@ -1045,7 +1105,8 @@ More than this at once stops the program with a message:
 WebGPU's own limits are in `device.limits()`. A mistake in a call (a
 buffer without a usage it needs, a size too large) doesn't stop the
 program: it is printed, counted in `device.errors()`, and can be caught
-(`push_error_scope`).
+(`push_error_scope`). One does, on the desktop: submitting commands that
+use a buffer or texture after its `destroy()`.
 
 ## Not yet
 

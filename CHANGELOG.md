@@ -31,6 +31,12 @@ which may break code. What does is marked **breaking** here.
 - **Typed buffers** (breaking): `gpu.Buffer(T)` knows what it holds, and
   every place and count is in items. `docs/design.md` says why, the
   README's "Buffers" how.
+- **Data for one frame**: `encoder.upload(items)` gives the encoder's
+  commands items to read, without a buffer to make or drop, and
+  `encoder.write` and `encoder.write_texture` change a buffer or a texture
+  in their turn among them. The README's "Data for one frame" has them.
+- `set_vertex_buffer`, `set_index_buffer`, `draw_indirect` and
+  `BindGroupEntry.buffer` take a range of a buffer too.
 - `backends/` holds the desktop's and the page's halves (`native.nox` and
   `web.nox` before). Programs import `gpu`, or `gpu/upload.nox` and the
   other files beside `gpu.nox`, and none in a folder.

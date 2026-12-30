@@ -32,6 +32,36 @@ mistake is a message and not a black window.
 - **Shown by**: `tests/refused/`, one program for each mix-up, which must
   not compile; `tests/buffers.nox` for the arithmetic.
 
+## What a frame uploads lives as long as its commands
+
+`encoder.upload(items)` gives a range of a buffer that the encoder's
+commands can read, and nothing else has to be done about it.
+
+- **The mistakes elsewhere**: WebGPU does a queue's writes before the
+  commands submitted next, whatever the order in the program. Two draws
+  that each write their place into one buffer are both drawn at the
+  second, and no error says so; this project's own `ui` had that bug. A
+  buffer and a bind group for each draw is right, and slow: PlayCanvas
+  went from 57 to 48 ms a frame by doing without. So engines write
+  themselves a ring of buffers, with a part for each frame under way and a
+  fence to wait for, and a frame that uploads more than the ring holds
+  either stops or overwrites what is still read. wgpu's `StagingBelt` and
+  `write_buffer_with` move the bytes well, but leave it to the program to
+  find a place for each piece.
+- **Here**: the encoder owns the memory. A piece is a few additions and a
+  copy; all pieces of an encoder go up in one write as it finishes; after
+  `submit` the next encoder has the memory. The queue keeps writes and
+  submits in order, so there is no ring, no fence and no number of frames
+  to choose. Encoders on several threads share nothing while they record.
+- **A late use is told of**: debug and safe builds destroy the memory at
+  `submit` instead of using it again, so that the GPU's checks find a
+  range kept for the next frame. A fast build would read that frame's data.
+- **What it costs**: 0.3 ms of the processor for 5,000 draws with data of
+  their own, against 41 ms with a buffer and a bind group each
+  (`tools/upload_time.nox`).
+- **Shown by**: `tests/frame.nox`, and `tests/threads.nox` for several
+  threads.
+
 ## Shaders in Nox, beside WGSL
 
 `proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids)`

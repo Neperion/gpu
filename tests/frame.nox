@@ -1,0 +1,309 @@
+// What an encoder uploads for its own commands (`CommandEncoder.upload`):
+// each piece stays what it was, however many there are; `encoder.write`
+// takes its turn among the commands; memory is used again frame after
+// frame; and in debug and safe builds a piece used too late is an error.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+
+SIZE: u32 = 64;                          // of the picture, both ways
+
+Step := struct { add: u32, times: u32 };
+Odd := struct { a: u32, b: u32, c: u32 };        // 12 bytes: 256 isn't a multiple of it
+
+// numbers = numbers * times + add
+change := proc.kernel(64)(numbers: *mut []u32, step: *Step, id: gpu.Ids) {
+    n := numbers[id.global.x] orelse return;
+    n* = u32.wrapping.add(u32.wrapping.mul(n*, step*.times), step*.add);
+};
+
+// The sum of a list of odd-sized items.
+sum := proc.kernel(1)(items: *[]Odd, out: *mut u32) {
+    total: u32 = 0;
+    for it: in items {
+        total += it*.a + 10 * it*.b + 100 * it*.c;
+    }
+    out* += total;
+};
+
+Corner := struct { place: gpu.Position, color: Vec(4, f32) };
+Tile := struct { x: u32, y: u32, color: Vec(3, f32) };
+
+// A tile of 8 by 8 pixels.
+place := proc.vertex(at: Vec(2, f32), tile: Tile) -> Corner {
+    x := (f32.from(tile.x) + at.x) / 4 - 1;
+    y := 1 - (f32.from(tile.y) + at.y) / 4;
+    return .{ .place = .{ .x = x, .y = y }, .color = [tile.color.x, tile.color.y, tile.color.z, 1] };
+};
+
+shade := proc.fragment(corner: Corner) -> Vec(4, f32) {
+    return corner.color;
+};
+
+static failures: u32 = 0;
+
+check := proc(good: bool, what: *str) {
+    println(f"{"ok  "& if good else "FAIL"&} {what}");
+    if !good {
+        failures += 1;
+    }
+};
+
+color_of := proc(i: u32) -> Vec(3, f32) {
+    return [f32.from(i % 8) / 7, f32.from(i / 8) / 7, f32.from(i % 3) / 2];
+};
+
+PAGE := builtin.target.arch == .wasm32;
+
+use_late := proc(device: gpu.Device, into: gpu.Buffer(u32)) {
+    encoder := device.encoder();
+    kept := encoder.upload([u32.from(1), 2, 3, 4]&);
+    device.queue.submit([encoder.finish()]&);
+    late := device.encoder();
+    late.copy_buffer_to_buffer(kept.buffer, 0, into, 0, 4);
+    device.queue.submit([late.finish()]&);
+};
+
+main := proc() -> Result(gpu.Error, i32) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ .label = "frame"& });
+    defer device.drop();
+
+    if !PAGE and std.process.args().len > 1 {
+        some := device.buffer(u32, .{ .len = 4 });
+        use_late(device, some);
+        return 0;
+    }
+
+    // ---- kernels: five dispatches, each with numbers of its own
+    kernel := device.kernel(change);
+    defer kernel.drop();
+    numbers := device.buffer(u32, .{ .label = "numbers"&, .len = 100 });
+    defer numbers.drop();
+    first: [100]u32 = undefined;
+    for n: in first mut&, i: u32 in 0.. {
+        n* = i;
+    }
+    device.queue.write(numbers, 0, first&);
+    want := first;
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    for i: u32 in 1..=5 {
+        step := encoder.upload([Step{ .add = i, .times = i + 1 }]&);
+        group := kernel.bind((numbers, step));
+        defer group.drop();
+        pass.run(kernel, group, kernel.groups(100));
+        for n: in want mut& {
+            n* = n* * (i + 1) + i;
+        }
+    }
+    pass.end();
+    device.queue.submit([encoder.finish()]&);
+    got: [100]u32 = undefined;
+    try device.read(s, numbers, 0, got mut&);
+    check(got == want, "five dispatches of one encoder, each with its own upload"&);
+
+    // ---- a write takes its turn (`queue.write` goes before all of them)
+    second := device.encoder();
+    early := device.buffer(u32, .{ .len = 100 });
+    defer early.drop();
+    second.write(numbers, 0, first&);
+    second.copy_buffer_to_buffer(numbers, 0, early, 0, 100);
+    second.write(numbers, 10, [u32.from(1000), 1001]&);
+    second.write(numbers, 50, std.mem.empty(u32));
+    device.queue.submit([second.finish()]&);
+    try device.read(s, early, 0, got mut&);
+    check(got == first, "a copy between two writes sees the first"&);
+    try device.read(s, numbers, 0, got mut&);
+    check(got[9] == 9 and got[10] == 1000 and got[11] == 1001 and got[12] == 12, "and what comes after sees both"&);
+
+    // ---- so do texels: a copy between two writes, of rows with a gap between them
+    small := device.texture(.{ .size = .{ .width = 7, .height = 5, .depth = 2 }, .format = .rgba8unorm, .usage = .{ .copy_src = true, .copy_dst = true } });
+    defer small.drop();
+    texels := device.buffer(u32, .{ .len = 2 * 64 * 5 * 2, .usage = .{ .copy_src = true, .copy_dst = true } });
+    defer texels.drop();
+    shade_of: [2 * 5 * 9]u32 = undefined;
+    for t: in shade_of mut&, i: u32 in 0.. {
+        t* = i;
+    }
+    painting := device.encoder();
+    all_of := gpu.Extent3D{ .width = 7, .height = 5, .depth = 2 };
+    painting.write_texture(.{ .texture = small }, std.mem.bytes_of(shade_of&), .{ .bytes_per_row = 36, .rows_per_image = 5 }, all_of);
+    painting.copy_texture_to_buffer(.{ .texture = small }, .{ .buffer = texels.any(), .bytes_per_row = 256, .rows_per_image = 5 }, all_of);
+    painting.write_texture(.{ .texture = small, .origin = .{ .x = 2, .y = 1, .z = 1 } }, std.mem.bytes_of([u32.from(1000), 1001, 1002, 1003]&), .{ }, .{ .width = 2, .height = 2 });
+    painting.write_texture(.{ .texture = small }, std.mem.empty(u8), .{ }, .{ .width = 0, .height = 2 });
+    painting.copy_texture_to_buffer(.{ .texture = small }, .{ .buffer = texels.any(), .offset = 256 * 10, .bytes_per_row = 256, .rows_per_image = 5 }, all_of);
+    device.queue.submit([painting.finish()]&);
+    seen: [2 * 64 * 5 * 2]u32 = undefined;
+    try device.read(s, texels, 0, seen mut&);
+    right := true;
+    for z: u32 in 0..2 {
+        for y: u32 in 0..5 {
+            for x: u32 in 0..7 {
+                here := usize.from((z * 5 + y) * 64 + x);
+                now := (z * 5 + y) * 9 + x;
+                right = right and seen[here] == now;
+                if z == 1 and (x == 2 or x == 3) and (y == 1 or y == 2) {
+                    now = 1000 + (y - 1) * 2 + x - 2;
+                }
+                right = right and seen[here + 640] == now;
+            }
+        }
+    }
+    check(right, "a texture written twice, copied after each"&);
+
+    // ---- items of 12 bytes, a part of a range, an upload written in place
+    adder := device.kernel(sum);
+    defer adder.drop();
+    total := device.buffer(u32, .{ .len = 1 });
+    defer total.drop();
+    third := device.encoder();
+    _ = third.upload([u8.from(1), 2, 3]&);
+    (odd:, room:) = third.upload_room(Odd, 300);
+    for it: in room, i: u32 in 0.. {
+        it* = .{ .a = i, .b = 1, .c = 0 };
+    }
+    bytes := third.upload([u8.from(7)]&);
+    check(odd.offset() == 256 and odd.range(64).offset() == 256 + 768 and odd.range(64).len == 236 and odd.range(2, 5).range(1).len == 4, "where a range of an upload is"&);
+    check(bytes.offset() == 256 + 15 * 256, "pieces start at multiples of 256 bytes"&);
+    third_pass := third.compute_pass();
+    all := adder.bind((odd, total));
+    defer all.drop();
+    part := adder.bind((odd.range(64, 10), total));
+    defer part.drop();
+    third_pass.run(adder, all, 1);
+    third_pass.run(adder, part, 1);
+    third_pass.end();
+    device.queue.submit([third.finish()]&);
+    result: [1]u32 = undefined;
+    try device.read(s, total, 0, result mut&);
+    check(result[0] == 299 * 150 + 3000 + 640 + 45 + 100, "a kernel reads 300 items of 12 bytes, and ten of them"&);
+
+    // ---- drawing: a tile a draw, by `first_instance`, by a range, by an indirect draw
+    texture := device.texture(.{ .size = .{ .width = SIZE, .height = SIZE }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer texture.drop();
+    view := texture.view();
+    defer view.drop();
+    tiles := device.drawing(place, shade, .{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]&, .steps = [gpu.VertexStepMode{ .vertex }, .instance]& });
+    defer tiles.drop();
+    nothing := tiles.bind((), ());
+    defer nothing.drop();
+    draw := device.encoder();
+    drawing := draw.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+    (many:, list:) = draw.upload_room(Tile, 64);
+    for t: in list, i: u32 in 0.. {
+        t* = .{ .x = i % 8, .y = i / 8, .color = color_of(i) };
+    }
+    corners := draw.upload([Vec(2, f32){ 0, 0 }, [1, 0], [0, 1], [1, 1]]&);
+    drawing.use(tiles, nothing, (corners, many));
+    drawing.set_index_buffer(draw.upload([u16.from(0), 1, 2, 2, 1, 3]&));
+    for i: u32 in 0..20 {
+        drawing.draw_indexed(6, 1, 0, 0, i);
+    }
+    for i: in 20..40 {
+        drawing.use(tiles, nothing, (corners, many.range(i, 1)));
+        drawing.set_index_buffer(draw.upload([u32.from(0), 1, 2, 2, 1, 3]&));
+        drawing.draw_indexed(6);
+    }
+    drawing.use(tiles, nothing, (corners, many.range(40)));
+    drawing.draw_indirect(draw.upload([gpu.DrawIndexedArgs{ .indices = 0, .instances = 0 }, .{ .indices = 6, .instances = 24 }]&), 1);
+    drawing.end();
+    pixels := device.buffer(u32, .{ .len = usize.from(SIZE * SIZE), .usage = .{ .copy_src = true, .copy_dst = true } });
+    defer pixels.drop();
+    draw.copy_texture_to_buffer(.{ .texture = texture }, .{ .buffer = pixels.any(), .bytes_per_row = SIZE * 4 }, .{ .width = SIZE, .height = SIZE });
+    device.queue.submit([draw.finish()]&);
+    picture: [64 * 64]u32 = undefined;
+    try device.read(s, pixels, 0, picture mut&);
+    wrong: usize = 0;
+    for p: in picture&, at: u32 in 0.. {
+        c := color_of(at / 64 / 8 * 8 + at % 64 / 8) * Vec(3, f32).splat(255) + Vec(3, f32).splat(0.5);
+        if p* != u32.from(c.x) | u32.from(c.y) << 8 | u32.from(c.z) << 16 | 0xff000000 {
+            wrong += 1;
+        }
+    }
+    check(wrong == 0, "64 tiles, each drawn from what was uploaded for it"&);
+
+    // ---- encoders side by side, submitted the other way round
+    device.queue.write(numbers, 0, first&);
+    a := device.encoder();
+    b := device.encoder();
+    for i: u32 in 0..50 {
+        a.write(numbers, usize.from(i), [i + 500]&);
+        b.write(numbers, usize.from(i) + 25, [i + 700]&);
+    }
+    finished := a.finish();
+    device.queue.submit([b.finish(), finished]&);
+    try device.read(s, numbers, 0, got mut&);
+    good := true;
+    for n: in got&, i: u32 in 0.. {
+        if n* != (i + 500 if i < 50 else i + 675 if i < 75 else i) {
+            good = false;
+        }
+    }
+    check(good, "two encoders at once keep apart what they upload"&);
+
+    // ---- much of it, and many frames: the memory is used again
+    big := std.heap.allocator.alloc(u32, 300_000).ok orelse return 1;
+    defer std.heap.allocator.free(big);
+    for n: in big, i: u32 in 0.. {
+        n* = i * 7;
+    }
+    copied := device.buffer(u32, .{ .len = 300_000 });
+    defer copied.drop();
+    most: u64 = 0;
+    for frame: u32 in 0..600 {
+        e := device.encoder();
+        if frame == 3 {
+            e.write(copied, 0, big);
+        }
+        for i: u32 in 0..100 {
+            e.write(numbers, usize.from(i), [frame * 100 + i]&);
+        }
+        device.queue.submit([e.finish()]&);
+        if frame == 599 {
+            if instance.report()? => r: {
+                most = r.buffers;
+            }
+        }
+    }
+    try device.read(s, numbers, 0, got mut&);
+    good = true;
+    for n: in got&, i: u32 in 0.. {
+        if n* != 59900 + i {
+            good = false;
+        }
+    }
+    check(good, "600 frames of 100 writes"&);
+    back := std.heap.allocator.alloc(u32, 300_000).ok orelse return 1;
+    defer std.heap.allocator.free(back);
+    try device.read(s, copied, 0, back);
+    check(std.mem.bytes_of(back).eq(std.mem.bytes_of(big)), "1.2 MB in one of them"&);
+    println(f"     {most} buffers after them");
+    // (a debug build keeps the handles of the last 240 for a while, to tell of a late use)
+    check(most <= (12 if builtin.mode == .fast else 260), "and few buffers are left"&);
+    check(device.errors() == 0, "no errors so far"&);
+
+    // ---- a range kept for later is told of, in debug and safe builds
+    if builtin.mode == .debug or builtin.mode == .safe {
+        if PAGE {
+            text: [512]u8 = undefined;
+            device.push_error_scope(.validation);
+            use_late(device, early);
+            told := try device.pop_error_scope(s, text mut&[..]);
+            check(told != null and told?.message.contains("good until"&), "an upload used after its encoder was submitted is an error"&);
+        } else {
+            // (which stops the program: another one does it)
+            here: [std.os.path_max + 1]u8 = undefined;
+            exe := std.os.exe_path(here mut&).ok orelse return 1;
+            r := std.process.run(s, std.heap.allocator, [exe, "late"&]&, .{ }).ok orelse return 1;
+            check(r.term != .{ .exited = 0 } and r.stderr.index_of("good until"&) != null, "an upload used after its encoder was submitted is an error"&);
+        }
+    }
+    println(f"{"all passed"& if failures == 0 else "FAILED"&}");
+    return 0 if failures == 0 else 1;
+};
