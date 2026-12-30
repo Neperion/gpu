@@ -5,6 +5,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Only the newest commit is tested: a push to a pull request stops the run
+# of the push before it, and on main it takes the place of those waiting.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
