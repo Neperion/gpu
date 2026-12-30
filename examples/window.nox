@@ -23,7 +23,7 @@ App := struct {
     device: gpu.Device,
     format: gpu.TextureFormat,
     pipeline: gpu.RenderPipeline,
-    time: gpu.Buffer,
+    time: gpu.Buffer(f32),
     group: gpu.BindGroup,
     start: f64,
     frame: usize = 0,
@@ -48,7 +48,7 @@ App.new := proc(win: media.Window, stop_after: usize) -> Result(gpu.Error, Self)
         .vertex = .{ .module = module, .entry = "vertex"& },
         .fragment = .{ .module = module, .entry = "fragment"&, .targets = [gpu.ColorTarget{ .format = format }]& },
     });
-    time := device.buffer(.{ .label = "time"&, .size = 16, .usage = .{ .uniform = true, .copy_dst = true } });
+    time := device.buffer(f32, .{ .label = "time"&, .len = 4, .usage = .{ .uniform = true, .copy_dst = true } });
     layout := pipeline.bind_group_layout(0);
     defer layout.drop();
     group := device.bind_group("time"&, layout, [gpu.BindGroupEntry.buffer(0, time)]&);

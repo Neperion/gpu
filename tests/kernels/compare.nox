@@ -24,11 +24,11 @@ check := proc(s: std.Stream, device: gpu.Device, name: *str, k: compl, work: com
 
     kernel := try device.kernel_start(k).await(s);
     defer kernel.drop();
-    from := device.buffer_with("data"&, .{ .storage = true }, std.mem.as_bytes(data&));
+    from := device.buffer_with("data"&, .{ .storage = true }, data&);
     defer from.drop();
-    to := device.buffer_with("out"&, .{ .storage = true, .copy_src = true }, std.mem.as_bytes(got&));
+    to := device.buffer_with("out"&, .{ .storage = true, .copy_src = true }, got&);
     defer to.drop();
-    back := device.buffer(.{ .size = ALL * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    back := device.buffer(u32, .{ .len = ALL, .usage = .{ .map_read = true, .copy_dst = true } });
     defer back.drop();
     group := kernel.bind([from, to]&);
     defer group.drop();
@@ -36,10 +36,10 @@ check := proc(s: std.Stream, device: gpu.Device, name: *str, k: compl, work: com
     pass := encoder.compute_pass();
     pass.run(kernel, group, kernel.groups(ITEMS));
     pass.end();
-    encoder.copy_buffer_to_buffer(to, 0, back, 0, ALL * 4);
+    encoder.copy_buffer_to_buffer(to, 0, back, 0, ALL);
     device.queue.submit([encoder.finish()]&);
     try back.map(s, .read);
-    back.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    back.read(0, got mut&[..]);
     back.unmap();
 
     if (try device.kernel_fault(s))? => fault: {

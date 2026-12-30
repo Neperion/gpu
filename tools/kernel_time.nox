@@ -136,11 +136,11 @@ Times.compare_textures := proc(this: *mut Self, k: compl, pixels: *[]u8, width: 
     defer given_view.drop();
     outs: [2]gpu.Texture = undefined;
     views: [2]gpu.TextureView = undefined;
-    backs: [2]gpu.Buffer = undefined;
+    backs: [2]gpu.Buffer(u8) = undefined;
     for out: in outs mut&, view: in views mut&, back: in backs mut& {
         out* = device.texture(.{ .size = size, .format = .rgba8unorm, .usage = .{ .storage_binding = true, .copy_src = true } });
         view* = out*.view();
-        back* = device.buffer(.{ .label = "back"&, .size = pixels.len, .usage = .{ .map_read = true, .copy_dst = true } });
+        back* = device.buffer(u8, .{ .label = "back"&, .len = pixels.len, .usage = .{ .map_read = true, .copy_dst = true } });
     }
     defer {
         for out: in outs, view: in views, back: in backs {
@@ -158,7 +158,7 @@ Times.compare_textures := proc(this: *mut Self, k: compl, pixels: *[]u8, width: 
     try this.run(k, timer mut&, ours, [gpu.BindGroupEntry.view(0, given_view), gpu.BindGroupEntry.view(1, views[1])]&, width / 8, height / 8);
     encoder := device.encoder();
     for out: in outs, back: in backs {
-        encoder.copy_texture_to_buffer(.{ .texture = out }, .{ .buffer = back, .bytes_per_row = width * 4, .rows_per_image = height }, size);
+        encoder.copy_texture_to_buffer(.{ .texture = out }, .{ .buffer = back.any(), .bytes_per_row = width * 4, .rows_per_image = height }, size);
     }
     device.queue.submit([encoder.finish()]&);
     a := std.heap.allocator;
@@ -180,14 +180,13 @@ Times.compare_textures := proc(this: *mut Self, k: compl, pixels: *[]u8, width: 
 with T: type {
     Times.compare := proc(this: *mut Self, k: compl, input: *[]T, x: u32, y: u32 = 1) -> Result(gpu.Error) {
         device := this*.device;
-        size := u64.from(input.len * T.size);
-        given := device.buffer_with("input"&, .{ .storage = true }, std.mem.bytes_of(input));
+        given := device.buffer_with("input"&, .{ .storage = true }, input);
         defer given.drop();
-        outs: [2]gpu.Buffer = undefined;
-        backs: [2]gpu.Buffer = undefined;
+        outs: [2]gpu.Buffer(T) = undefined;
+        backs: [2]gpu.Buffer(T) = undefined;
         for out: in outs mut&, back: in backs mut& {
-            out* = device.buffer(.{ .label = "output"&, .size = size, .usage = .{ .storage = true, .copy_src = true } });
-            back* = device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+            out* = device.buffer(T, .{ .label = "output"&, .len = input.len, .usage = .{ .storage = true, .copy_src = true } });
+            back* = device.buffer(T, .{ .label = "back"&, .len = input.len, .usage = .{ .map_read = true, .copy_dst = true } });
         }
         defer {
             for out: in outs, back: in backs {
@@ -204,7 +203,7 @@ with T: type {
         try this.run(k, timer mut&, ours, [gpu.BindGroupEntry.buffer(0, given), gpu.BindGroupEntry.buffer(1, outs[1])]&, x, y);
         encoder := device.encoder();
         for out: in outs, back: in backs {
-            encoder.copy_buffer_to_buffer(out, 0, back, 0, size);
+            encoder.copy_buffer_to_buffer(out, 0, back, 0, input.len);
         }
         device.queue.submit([encoder.finish()]&);
         a := std.heap.allocator;
@@ -212,7 +211,7 @@ with T: type {
         for back: in backs, r: in results mut& {
             r* = room(T, input.len);
             try back.map(this*.s, .read);
-            back.read(0, std.mem.mut_bytes_of(r*));
+            back.read(0, r*);
             back.unmap();
         }
         same := std.mem.bytes_of(results[0]).eq(std.mem.bytes_of(results[1]));

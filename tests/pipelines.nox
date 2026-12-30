@@ -79,9 +79,9 @@ main := proc() -> Result(gpu.Error) {
     for v: in values mut&[..], i: u32 in 0.. {
         v* = i;
     }
-    data := device.buffer(.{ .label = "data"&, .size = n * 4, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+    data := device.buffer(u32, .{ .label = "data"&, .len = n, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
     defer data.drop();
-    out := device.buffer(.{ .label = "out"&, .size = n * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    out := device.buffer(u32, .{ .label = "out"&, .len = n, .usage = .{ .map_read = true, .copy_dst = true } });
     defer out.drop();
     device.queue.write(data, 0, values[..]&);
 
@@ -108,11 +108,11 @@ main := proc() -> Result(gpu.Error) {
         pass.end();
         group.drop();
     }
-    encoder.copy_buffer_to_buffer(data, 0, out, 0, n * 4);
+    encoder.copy_buffer_to_buffer(data, 0, out, 0, n);
     device.queue.submit([encoder.finish()]&);
     try out.map(s, .read);
     got: [256]u32 = undefined;
-    out.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    out.read(0, got mut&[..]);
     out.unmap();
     for g: in got&[..], i: u32 in 0.. {
         want := (i + 1) * 256 - 1;           // x -> 2x + 1, eight times
@@ -187,10 +187,10 @@ main := proc() -> Result(gpu.Error) {
         }
     }
     encoder = device.encoder();
-    encoder.copy_buffer_to_buffer(data, 0, out, 0, n * 4);
+    encoder.copy_buffer_to_buffer(data, 0, out, 0, n);
     device.queue.submit([encoder.finish()]&);
     try out.map(s, .read);
-    out.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    out.read(0, got mut&[..]);
     out.unmap();
     println(f"{2 * MANY} at once, a third abandoned: the others give the right numbers: {got == want}, errors: {device.errors()}");
 

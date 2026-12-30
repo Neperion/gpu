@@ -16,6 +16,8 @@ export {
     PendingDrawing,
     drawing_start,
     use,
+    feeds,
+    FEEDS,
 }
 
 require := builtin.require;
@@ -302,35 +304,41 @@ with V: type, F: type {
 }
 
 // Whether `X`, a tuple, has a buffer for each value of a vertex shader of
-// type `V`.
+// type `V`, which holds such values.
 feeds := proc(V: type, X: type) -> compl bool {
     if X.kind != .tuple {
         return X.kind == .void and buffers_of(V) == 0;
     } else {
-        for f: in X.fields {
-            if f.value_type != gpu.Buffer and f.value_type != gpu.BufferRange {
-                return false;
+        n: usize = 0;
+        for P: in V.params {
+            if is_value(P) {
+                for f: in X.fields {
+                    if f.index == n and !kernels.holds(P, f.value_type) {
+                        return false;
+                    }
+                }
+                n += 1;
             }
         }
-        return X.len == buffers_of(V);
+        return n == X.len;
     }
 };
 
+FEEDS := "`use` takes a tuple with a `gpu.Buffer(T)`, or a range of one, for each value of type `T` that the vertex shader takes, in order: `pass.use(quads, groups, (corners, offsets))`, `()` when it takes none";
+
 // What `RenderPass.use` and `RenderBundleEncoder.use` do.
 with P: type, V: type, F: type, X: type {
-    require(feeds(V, X), "`use` takes a tuple with a `gpu.Buffer` or `gpu.BufferRange` for each value the vertex shader takes: `pass.use(quads, groups, (corners, offsets))`, `()` when it takes none");
-
     use := proc(pass: P, drawing: Drawing(V, F), groups: DrawingGroups, vertices: X) {
         pass.set_pipeline(drawing.pipeline);
         pass.set_bind_group(0, groups.vertex);
         pass.set_bind_group(1, groups.fragment);
         if X.kind == .tuple {
             for f: in X.fields, slot: u32 in 0.. {
-                if f.value_type == gpu.Buffer {
-                    pass.set_vertex_buffer(slot, f.get(vertices));
-                } else {
+                if f.value_type.has.field("from") {
                     range := f.get(vertices);
-                    pass.set_vertex_buffer(slot, range.buffer, range.offset, range.size);
+                    pass.set_vertex_buffer(slot, range.buffer, range.from, range.len);
+                } else {
+                    pass.set_vertex_buffer(slot, f.get(vertices));
                 }
             }
         }

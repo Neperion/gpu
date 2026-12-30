@@ -258,30 +258,22 @@ Test.no_fault := proc(this: *mut Self, name: *str) -> Result(gpu.Error) {
 };
 
 with T: type {
-    Test.read := proc(this: *mut Self, from: gpu.Buffer, out: *mut []T) -> Result(gpu.Error) {
-        size := u64.from(out.len * T.size);
-        back := this*.device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
-        defer back.drop();
-        encoder := this*.device.encoder();
-        encoder.copy_buffer_to_buffer(from, 0, back, 0, size);
-        this*.device.queue.submit([encoder.finish()]&);
-        try back.map(this*.s, .read);
-        back.read(0, std.mem.mut_bytes_of(out));
-        back.unmap();
-        return .ok;
+    Test.read := proc(this: *mut Self, from: gpu.Buffer(T), out: *mut []T) -> Result(gpu.Error) {
+        return this*.device.read(this*.s, from, 0, out);
     };
 
     // The pixels of a texture of `SIZE` by `SIZE`.
     Test.picture := proc(this: *mut Self, from: gpu.Texture, out: *mut []T) -> Result(gpu.Error) {
         row := (SIZE * T.size + 255) / 256 * 256;
-        rows := this*.device.buffer(.{ .label = "rows"&, .size = u64.from(row * SIZE), .usage = .{ .map_read = true, .copy_dst = true } });
+        across := usize.from(row / T.size);
+        rows := this*.device.buffer(T, .{ .label = "rows"&, .len = across * SIZE, .usage = .{ .map_read = true, .copy_dst = true } });
         defer rows.drop();
         encoder := this*.device.encoder();
-        encoder.copy_texture_to_buffer(.{ .texture = from }, .{ .buffer = rows, .bytes_per_row = row, .rows_per_image = SIZE }, .{ .width = SIZE, .height = SIZE });
+        encoder.copy_texture_to_buffer(.{ .texture = from }, .{ .buffer = rows.any(), .bytes_per_row = row, .rows_per_image = SIZE }, .{ .width = SIZE, .height = SIZE });
         this*.device.queue.submit([encoder.finish()]&);
         try rows.map(this*.s, .read);
-        for y: u32 in 0..SIZE {
-            rows.read(y * row, std.mem.mut_bytes_of(out[usize.from(y * SIZE)..usize.from((y + 1) * SIZE)]));
+        for y: usize in 0..SIZE {
+            rows.read(y * across, out[y * SIZE..(y + 1) * SIZE]);
         }
         rows.unmap();
         return .ok;
@@ -346,17 +338,17 @@ Test.quads := proc(this: *mut Self) -> Result(gpu.Error) {
     nearest := device.sampler(.{ });
     defer nearest.drop();
     camera := Camera{ .size = [64, 64], .away = [-4, -8] };
-    camera_buffer := device.buffer_with("camera"&, .{ .storage = true }, std.mem.as_bytes(camera&));
+    camera_buffer := device.buffer_with("camera"&, .{ .storage = true }, [camera]&);
     defer camera_buffer.drop();
-    corners := device.buffer_with("corners"&, .{ .vertex = true }, std.mem.bytes_of(QUAD&[..]));
+    corners := device.buffer_with("corners"&, .{ .vertex = true }, QUAD&[..]);
     defer corners.drop();
     items: [2]Item = [
         .{ .moved = [0, 0], .layer = 0, .tint = [[1, 1], [1, 1]] },
         .{ .moved = [30, 10], .layer = 1, .tint = [[1, 0.5], [0.5, 1]] },
     ];
-    items_buffer := device.buffer_with("items"&, .{ .vertex = true }, std.mem.bytes_of(items&[..]));
+    items_buffer := device.buffer_with("items"&, .{ .vertex = true }, items&[..]);
     defer items_buffer.drop();
-    order := device.buffer_with("order"&, .{ .index = true }, std.mem.bytes_of(ORDER&[..]));
+    order := device.buffer_with("order"&, .{ .index = true }, ORDER&[..]);
     defer order.drop();
 
     options := gpu.DrawingOptions{
@@ -371,8 +363,8 @@ Test.quads := proc(this: *mut Self) -> Result(gpu.Error) {
     groups := quads.bind((camera_buffer,), (photos_view, nearest));
     defer groups.drop();
     in_bundle := device.bundle_encoder(.{ .colors = [gpu.TextureFormat{ .rgba8unorm }]& });
-    in_bundle.use(later, groups, (corners, gpu.BufferRange{ .buffer = items_buffer }));
-    in_bundle.set_index_buffer(order, .uint16);
+    in_bundle.use(later, groups, (corners, items_buffer.range(0)));
+    in_bundle.set_index_buffer(order);
     in_bundle.draw_indexed(6, 2);
     bundle := in_bundle.finish();
     defer bundle.drop();
@@ -386,7 +378,7 @@ Test.quads := proc(this: *mut Self) -> Result(gpu.Error) {
             pass.execute_bundles([bundle]&);
         } else {
             pass.use(quads, groups, (corners, items_buffer));
-            pass.set_index_buffer(order, .uint16);
+            pass.set_index_buffer(order);
             pass.draw_indexed(6, 2);
         }
         pass.end();
@@ -426,12 +418,12 @@ Test.values := proc(this: *mut Self) -> Result(gpu.Error) {
         m* = .{ .at = [p.x, p.y, 0.125], .whole = 3 + i32.from(k) * 7, .pair = [k + 1, 70000 * (k + 1)], .list = [f32.from(k), 0.5], .deep = .{ .signs = [-1, 2, -3, 4], .one = 1 } };
     }
     more: [3]f32 = [10, 20, 30];
-    corners_buffer := device.buffer_with("corners"&, .{ .vertex = true }, std.mem.bytes_of(corners&[..]));
+    corners_buffer := device.buffer_with("corners"&, .{ .vertex = true }, corners&[..]);
     defer corners_buffer.drop();
-    more_buffer := device.buffer_with("more"&, .{ .vertex = true }, std.mem.bytes_of(more&[..]));
+    more_buffer := device.buffer_with("more"&, .{ .vertex = true }, more&[..]);
     defer more_buffer.drop();
     count := PIXELS * VALUES;
-    out := device.buffer(.{ .size = u64.from(count) * 4, .usage = .{ .storage = true, .copy_src = true } });
+    out := device.buffer(f32, .{ .len = usize.from(count), .usage = .{ .storage = true, .copy_src = true } });
     defer out.drop();
     target := this.target(.rgba8unorm);
     defer target.drop();
@@ -543,7 +535,7 @@ Test.discards := proc(this: *mut Self) -> Result(gpu.Error) {
     target := this.target(.rgba8unorm);
     defer target.drop();
     none: [64]u32 = [0].repeat(64);
-    seen := device.buffer_with("seen"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(none&[..]));
+    seen := device.buffer_with("seen"&, .{ .storage = true, .copy_src = true }, none&[..]);
     defer seen.drop();
     drawing := device.drawing(cover, powers, .{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& });
     defer drawing.drop();
@@ -590,7 +582,7 @@ Test.levels := proc(this: *mut Self) -> Result(gpu.Error) {
     defer view.drop();
     smooth := device.sampler(.{ .address_u = .repeat, .address_v = .repeat, .mag = .linear, .min = .linear, .mipmap = .linear });
     defer smooth.drop();
-    out := device.buffer(.{ .size = PIXELS * 4, .usage = .{ .storage = true, .copy_src = true } });
+    out := device.buffer(f32, .{ .len = PIXELS, .usage = .{ .storage = true, .copy_src = true } });
     defer out.drop();
     target := this.target(.rgba8unorm);
     defer target.drop();
@@ -638,7 +630,7 @@ Test.sides := proc(this: *mut Self) -> Result(gpu.Error) {
     target := this.target(.rgba8unorm);
     defer target.drop();
     none: [8]u32 = [0].repeat(8);
-    counts := device.buffer_with("counts"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(none&[..]));
+    counts := device.buffer_with("counts"&, .{ .storage = true, .copy_src = true }, none&[..]);
     defer counts.drop();
     options := gpu.DrawingOptions{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]&, .multisample = .{ .count = 4 } };
     front := device.drawing(cover, sides, options);
@@ -682,7 +674,7 @@ Test.checks := proc(this: *mut Self) -> Result(gpu.Error) {
     target := this.target(.rgba8unorm);
     defer target.drop();
     ones: [64]f32 = [1].repeat(64);
-    sizes := device.buffer_with("sizes"&, .{ .storage = true }, std.mem.bytes_of(ones&[..]));
+    sizes := device.buffer_with("sizes"&, .{ .storage = true }, ones&[..]);
     defer sizes.drop();
     options := gpu.DrawingOptions{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]&, .primitive = .{ .topology = .triangle_strip } };
     boxes := device.drawing(checked, one, options);
@@ -717,7 +709,7 @@ Test.checks := proc(this: *mut Self) -> Result(gpu.Error) {
     }
 
     none: [1]u32 = [0];
-    seen := device.buffer_with("seen"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(none&[..]));
+    seen := device.buffer_with("seen"&, .{ .storage = true, .copy_src = true }, none&[..]);
     defer seen.drop();
     options.primitive = .{ };
     lookup := device.drawing(cover, table, options);

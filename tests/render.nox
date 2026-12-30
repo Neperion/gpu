@@ -38,7 +38,7 @@ main := proc() -> Result(gpu.Error) {
         .{ .x = 1.0, .y = 1.0, .u = 1.0, .v = 0.0 },
         .{ .x = -1.0, .y = 1.0, .u = 0.0, .v = 0.0 },
     ];
-    vertices := device.buffer(.{ .label = "quad"&, .size = Vertex.size * 6, .usage = .{ .vertex = true, .copy_dst = true } });
+    vertices := device.buffer(Vertex, .{ .label = "quad"&, .len = 6, .usage = .{ .vertex = true, .copy_dst = true } });
     q.write(vertices, 0, quad[..]&);
 
     module := device.shader("render"&, SHADER&);
@@ -64,7 +64,7 @@ main := proc() -> Result(gpu.Error) {
         gpu.BindGroupEntry.sampler(1, sampler),
     ]&);
 
-    readback := device.buffer(.{ .label = "picture"&, .size = u64.from(SIZE) * 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    readback := device.buffer(u8, .{ .label = "picture"&, .len = usize.from(SIZE) * 256, .usage = .{ .map_read = true, .copy_dst = true } });
     encoder := device.encoder("frame"&);
     pass := encoder.render_pass(.{
         .colors = [gpu.ColorAttachment{ .view = target.view(), .clear = .{ .b = 1.0 } }]&,
@@ -77,7 +77,7 @@ main := proc() -> Result(gpu.Error) {
     pass.set_vertex_buffer(0, vertices);
     pass.draw(6);
     pass.end();
-    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = readback, .bytes_per_row = 256 }, .{ .width = SIZE, .height = SIZE });
+    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = readback.any(), .bytes_per_row = 256 }, .{ .width = SIZE, .height = SIZE });
     q.submit([encoder.finish()]&);
 
     try readback.map(s, .read);

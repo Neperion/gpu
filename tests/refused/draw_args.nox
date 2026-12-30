@@ -1,0 +1,11 @@
+// A draw read from plain numbers.
+// error: 'draw_indirect' can't be used with T = u32: an indirect draw reads `gpu.DrawArgs`
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+draw := proc(pass: gpu.RenderPass, numbers: gpu.Buffer(u32)) {
+    pass.draw_indirect(numbers);
+};
+
+main := proc() { };

@@ -47,6 +47,35 @@ gpu := import("gpu");
 Its own `build.nox` names wgpu-native for the desktop, so a build
 fetches it once and links it, with no flags (see Building).
 
+### Buffers
+
+A buffer holds items of one type, and says so in its own:
+
+```nox
+particles := device.buffer(Particle, .{ .len = COUNT });                  // a gpu.Buffer(Particle), all zeros
+device.queue.write(particles, 0, start[..]);                              // `start: *[]Particle`
+corners := device.buffer_with("corners"&, .{ .vertex = true }, CORNERS&);  // made with its items in it
+```
+
+- **Every place and count is in items, never bytes**: `queue.write(particles,
+  10, some)` starts at the eleventh particle, `particles.range(100, 50)` is
+  fifty of them from the hundred-and-first on. Copies, maps, vertex and
+  index buffers and indirect draws count the same way.
+- The compiler checks what goes where. Items of another type than the
+  buffer's, the buffers of a kernel in the wrong order, a vertex buffer of
+  another struct than the shader reads, indices that are neither `u16` nor
+  `u32`: none of them compiles. (`tests/refused/` has one of each.)
+- `try device.read(s, particles, 0, out)` copies items back and waits for
+  them: right for tests, tools and results needed at once. A frame that
+  must not wait copies into a buffer of its own and maps it (see "Waiting
+  for the GPU").
+- Without a `usage` a buffer is for kernels, shaders and copies both ways.
+  Any other use is named: `.usage = .{ .vertex = true, .copy_dst = true }`.
+- `numbers.as(gpu.DrawArgs)` sees the same memory as another type,
+  `buffer.any()` is what a descriptor takes that asks for bytes (a
+  texture's copy), and bytes without a type of their own are a
+  `gpu.Buffer(u8)`.
+
 ### Kernels: compute shaders in Nox
 
 A kernel is a procedure the GPU runs, once for each item of a grid. The
@@ -66,7 +95,7 @@ move := proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids) {
 ```nox
 mover := device.kernel(move);
 defer mover.drop();
-group := mover.bind([particles, time]&);           // its buffers, in the order of its parameters
+group := mover.bind((particles, time));            // its buffers, in the order of its parameters
 defer group.drop();
 
 encoder := device.encoder();
@@ -78,8 +107,8 @@ device.queue.submit([encoder.finish()]&);
 
 - `*[]T` and `*T` are read-only storage buffers, `*mut []T` and `*mut T`
   ones the kernel writes. `*gpu.Uniform(T)` is a uniform buffer (made with
-  `.uniform = true`), quicker to read on many cards. `bind_ranges` takes
-  parts of buffers.
+  `.uniform = true`), quicker to read on many cards. Each takes a
+  `gpu.Buffer(T)`, or a part of one: `bind((particles.range(0, 100), time))`.
 - `static.group tile: [64]f32;` at the top level is workgroup memory,
   `gpu.barrier()` and `gpu.storage_barrier()` make the workgroup wait, and
   `std.atomic.Value(u32)` in a buffer works from many invocations.
@@ -127,8 +156,8 @@ pass.run(smearer, group, (width + 7) / 8, (height + 7) / 8);
 ```
 
 - `bind` takes a tuple with an item for each parameter: a `TextureView`, a
-  `Sampler`, a `Buffer` or a `BufferRange`; or `[a, b]&` when they are all
-  buffers.
+  `Sampler`, a buffer or a range of one; or `[a, b]&` when they are all
+  buffers of one type.
 - `photo.sample(smooth, at, 0)` blends as the sampler `smooth:
   *gpu.Sampler` says. All of WGSL's texture types are there (arrays, cubes,
   3D, depth, multisampled). `*gpu.ExternalTexture` is a frame of a page's
@@ -207,8 +236,8 @@ pass.draw(4, moves_count);
 
 - A pointer is a binding, as in a kernel, and each shader has its own list
   of them; `()` for one that has none. A value of the vertex shader is
-  read from a vertex buffer: `use` takes one for each, laid out as the
-  struct is. `steps` says which of them go by instance (without it, none).
+  read from a vertex buffer: `use` takes one for each, a `gpu.Buffer(Quad)`
+  for a `Quad`. `steps` says which of them go by instance (without it, none).
 - The fragment shader takes what the vertex shader returns: a struct with a
   field of type `gpu.Position`, or that alone. It returns a color, a struct
   of a color for each target (a `gpu.Depth` among them is the pixel's
@@ -248,7 +277,7 @@ defer adapter.drop();
 device := try adapter.device(s, .{ });
 defer device.drop();
 
-data := device.buffer(.{ .size = 4000, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+data := device.buffer(u32, .{ .len = 1000 });
 device.queue.write(data, 0, values[..]&);
 module := device.shader("double"&, SHADER&);
 pipeline := device.compute_pipeline(.{ .module = module });
@@ -261,6 +290,7 @@ pass.set_bind_group(0, group);
 pass.dispatch(16);
 pass.end();
 device.queue.submit([encoder.finish()]&);
+try device.read(s, data, 0, values mut&[..]);
 ```
 
 - Names are WebGPU's, written the Nox way: `createBuffer` is
@@ -498,7 +528,7 @@ Error scopes catch the errors of the calls between `push_error_scope` and
 
 ```nox
 device.push_error_scope(.out_of_memory);
-big := device.buffer(.{ .size = 1 << 32, .usage = .{ .storage = true } });
+big := device.buffer(f32, .{ .len = 1 << 30 });
 text: [512]u8 = undefined;
 if try device.pop_error_scope(s, text mut&[..]) => e: {
     ... e.kind, e.message: try a smaller one ...
@@ -601,7 +631,7 @@ transient textures ordinary ones;
 ### Uploads
 
 ```nox
-corners := device.buffer_with("corners"&, .{ .vertex = true }, std.mem.as_bytes(CORNERS&));
+corners := device.buffer_with("corners"&, .{ .vertex = true }, CORNERS&);
 
 // a picture from media.image (rows packed; any format but depth/stencil)
 picture := device.texture_with(.{
@@ -633,8 +663,9 @@ recorder.draw(vertices);
 scene := recorder.finish("scene"&);
 pass.execute_bundles([scene]&);
 
-pass.multi_draw_indirect(args, 0, 64);                        // 64 draws, 16 bytes each
-pass.multi_draw_indirect_count(args, 0, counts, 0, 64);       // as many as a compute pass wrote
+draws := device.buffer(gpu.DrawArgs, .{ .len = 64, .usage = .{ .indirect = true, .storage = true } });
+pass.multi_draw_indirect(draws, 0, 64);                       // 64 draws
+pass.multi_draw_indirect_count(draws, 0, counts, 0, 64);      // as many as a compute pass wrote
 
 // how many invocations a pass ran (the desktop: `.pipeline_statistics`)
 set := device.query_set(.{ .kind = .pipeline_statistics, .count = 1,
@@ -643,8 +674,10 @@ pass.begin_statistics(set, 0); ... pass.end_statistics();
 encoder.resolve_query_set(set, 0, 1, resolved, 0);           // a u64 per statistic
 ```
 
-A page draws `multi_draw_indirect`'s draws one by one; the count buffer
-and statistics are wgpu-native's alone (`Device.has` says).
+A kernel fills such a buffer as `draws: *mut []gpu.DrawArgs`; with
+`gpu.DrawIndexedArgs` the draws are indexed. A page draws
+`multi_draw_indirect`'s draws one by one; the count buffer and statistics
+are wgpu-native's alone (`Device.has` says).
 
 ### A page's video and pictures
 
@@ -809,6 +842,8 @@ export can give the page a GPU object as it is: `extern device := proc()
 | Test | What |
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
+| `tests/buffers.nox` | typed buffers: places and counts in items, ranges in a kernel, one buffer seen as another type, copies between two, items smaller than 4 bytes |
+| `tests/refused.nox` | programs that must not compile, one for each way to mix up what buffers hold (`tests/refused/`), and what the compiler says of them (it runs `nox`) |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/kernel_cases.nox` | what goes wrong easily between Nox and WGSL, each on the GPU and on the CPU (`tests/kernels/`): the order things are worked out in, std.math, memory of an invocation and of a workgroup, uniform buffers, pointers in structs, WGSL of the program's own |
 | `tests/kernel_textures.nox` | each kind of texture read, sampled and written by kernels in Nox (mipmaps, arrays, cubes, 3D, depth, multisampled, storage formats), reads outside them, and the checks reported |
@@ -853,6 +888,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
 - `kernel.nox`: kernels written in Nox: their pipelines and bind groups, and what their checks report.
 - `drawing.nox`: vertex and fragment shaders written in Nox: a pipeline of the two, their groups and vertex buffers.
 - `build.nox`: wgpu-native, a release for each desktop system.
+- `docs/design.md`: what was chosen and why, and the tests that show it.
 - `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.

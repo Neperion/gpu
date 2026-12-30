@@ -38,7 +38,7 @@ main := proc() -> Result(gpu.Error) {
     if made.size() != 8 {
         return fail("buffer size"&);
     }
-    back := device.buffer(.{ .size = 8, .usage = .{ .map_read = true, .copy_dst = true } });
+    back := device.buffer(u8, .{ .len = 8, .usage = .{ .map_read = true, .copy_dst = true } });
     defer back.drop();
     {
         encoder := device.encoder();
@@ -86,11 +86,11 @@ main := proc() -> Result(gpu.Error) {
     mipmaps mut&.make(picture);
 
     // the 1 x 1 level of each layer: grey, then red
-    smallest := device.buffer(.{ .size = 512, .usage = .{ .map_read = true, .copy_dst = true } });
+    smallest := device.buffer(u8, .{ .len = 512, .usage = .{ .map_read = true, .copy_dst = true } });
     defer smallest.drop();
     {
         encoder := device.encoder();
-        encoder.copy_texture_to_buffer(.{ .texture = picture, .mip = 2 }, .{ .buffer = smallest, .bytes_per_row = 256, .rows_per_image = 1 }, .{ .width = 1, .height = 1, .depth = 2 });
+        encoder.copy_texture_to_buffer(.{ .texture = picture, .mip = 2 }, .{ .buffer = smallest.any(), .bytes_per_row = 256, .rows_per_image = 1 }, .{ .width = 1, .height = 1, .depth = 2 });
         device.queue.submit([encoder.finish()]&);
     }
     try smallest.map(s, .read);

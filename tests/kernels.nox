@@ -991,34 +991,30 @@ FAULTS := ["index out of bounds"&, "integer overflow"&, "division by zero"&, "sh
 
 Test := struct { device: gpu.Device, s: std.Stream, failed: u32 = 0 };
 
-with T: type {
-    // `out`, what `kernel` writes to its last buffer (its others: `ins`).
-    Test.run := proc(this: *mut Self, k: compl, ins: *[]gpu.Buffer, out: *mut []T, groups: u32) -> Result(gpu.Error) {
+with T: type, Ins: type {
+    // `out`, what `kernel` writes to its last buffer (its others: `ins`, a
+    // tuple of buffers).
+    Test.run := proc(this: *mut Self, k: compl, ins: Ins, out: *mut []T, groups: u32) -> Result(gpu.Error) {
         device := this*.device;
-        size := u64.from(out.len * T.size);
-        result := device.buffer_with("out"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(out));
+        result := device.buffer_with("out"&, .{ .storage = true, .copy_src = true }, out);
         defer result.drop();
-        back := device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
-        defer back.drop();
         kernel := device.kernel(k);
         defer kernel.drop();
-        buffers: [k.type.params.len - 1]gpu.Buffer = undefined;
-        for b: in ins, slot: in buffers mut& {
-            slot* = b*;
+        group: gpu.BindGroup = undefined;
+        if Ins == () {
+            group = kernel.bind((result,));
+        } else if Ins.len == 1 {
+            group = kernel.bind((ins.0, result));
+        } else {
+            group = kernel.bind((ins.0, ins.1, result));
         }
-        buffers[buffers.len - 1] = result;
-        group := kernel.bind(buffers&);
         defer group.drop();
         encoder := device.encoder();
         pass := encoder.compute_pass();
         pass.run(kernel, group, groups);
         pass.end();
-        encoder.copy_buffer_to_buffer(result, 0, back, 0, size);
         device.queue.submit([encoder.finish()]&);
-        try back.map(this*.s, .read);
-        back.read(0, std.mem.mut_bytes_of(out));
-        back.unmap();
-        return .ok;
+        return device.read(this*.s, result, 0, out);
     };
 }
 
@@ -1038,13 +1034,13 @@ Test.no_fault := proc(this: *mut Self, name: *str) -> Result(gpu.Error) {
 
 // `kernel`, `size` invocations to a workgroup, gives for `data` (in
 // `input`) what `on_cpu` does.
-Test.same := proc(this: *mut Self, name: *str, on_cpu: compl, kernel: compl, size: u32, input: gpu.Buffer, data: *[]u32) -> Result(gpu.Error) {
+Test.same := proc(this: *mut Self, name: *str, on_cpu: compl, kernel: compl, size: u32, input: gpu.Buffer(u32), data: *[]u32) -> Result(gpu.Error) {
     words: [ITEMS * EACH]u32 = [0].repeat(ITEMS * EACH);
     got := words;
     for i: u32 in 0..ITEMS {
         on_cpu(i, data, words mut&);
     }
-    try this.run(kernel, [input]&, got mut&, ITEMS / size);
+    try this.run(kernel, (input,), got mut&, ITEMS / size);
     try this.no_fault(name);
     for want: in words, g: in got, k: in 0.. {
         if want != g {
@@ -1081,7 +1077,7 @@ main := proc() -> Result(gpu.Error) {
     for x: in data mut& {
         x* = u32.truncate(random mut&.next());
     }
-    numbers := device.buffer_with("data"&, .{ .storage = true }, std.mem.bytes_of(data&[..]));
+    numbers := device.buffer_with("data"&, .{ .storage = true }, data&[..]);
     defer numbers.drop();
 
     // the same on both
@@ -1097,14 +1093,14 @@ main := proc() -> Result(gpu.Error) {
         f := f32.from(x* % 64) / 4 - 7;
         b* = .{ .mass = f32.from(x* / 64 % 100) / 8 + 0.5, .at = [f + 0.3, 2 - f, f32.from(x* / 7000 % 10)], .spin = [f, 0.125], .heat = f };
     }
-    space := device.buffer_with("bodies"&, .{ .storage = true }, std.mem.bytes_of(bodies&[..]));
+    space := device.buffer_with("bodies"&, .{ .storage = true }, bodies&[..]);
     defer space.drop();
     reals: [ITEMS * EACH]f32 = [0].repeat(ITEMS * EACH);
     got_reals := reals;
     for i: u32 in 0..ITEMS {
         floats(i, bodies&, reals mut&);
     }
-    try t mut&.run(floats_kernel, [space]&, got_reals mut&, ITEMS / 8);
+    try t mut&.run(floats_kernel, (space,), got_reals mut&, ITEMS / 8);
     try t mut&.no_fault("floats"&);
     for want: in reals, g: in got_reals, k: in 0.. {
         if math.fabs(want - g) > 0.002 * math.max(1.0, math.fabs(want)) or g != g {
@@ -1114,7 +1110,7 @@ main := proc() -> Result(gpu.Error) {
 
     // workgroups
     tiles: [16]u32 = [0].repeat(16);
-    try t mut&.run(sums, [numbers]&, tiles mut&, 8);
+    try t mut&.run(sums, (numbers,), tiles mut&, 8);
     try t mut&.no_fault("sums"&);
     for g: in 0..8 {
         sum: u32 = 0;
@@ -1128,10 +1124,10 @@ main := proc() -> Result(gpu.Error) {
         }
     }
     bins: [16]u32 = [0].repeat(16);
-    counts := device.buffer_with("bins"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(bins&[..]));
+    counts := device.buffer_with("bins"&, .{ .storage = true, .copy_src = true }, bins&[..]);
     defer counts.drop();
     totals: [1]Totals = [.{ .seen = .{ .raw = 0 }, .first = 0, .highest = -1000, .weird = 0 }];
-    try t mut&.run(count, [numbers, counts]&, totals mut&, 8);
+    try t mut&.run(count, (numbers, counts), totals mut&, 8);
     try t mut&.no_fault("count"&);
     highest: i32 = -1000;
     for x: in data {
@@ -1144,11 +1140,10 @@ main := proc() -> Result(gpu.Error) {
 
     // what fails says so
     if builtin.mode == .debug or builtin.mode == .safe {
-        nothing: [0]gpu.Buffer = [];
         for what: in FAULTS, k: u32 in 1.. {
             items: [40]Fault = [.{ .item = 1, .how = 0, .spare = 0, .done = 0 }].repeat(40);
             items[17] = .{ .item = 20, .how = k, .spare = 0, .done = 0 };
-            try t mut&.run(faulty, nothing&, items mut&, 3);
+            try t mut&.run(faulty, (), items mut&, 3);
             if (try device.kernel_fault(s))? => f: {
                 if !f.what.eq(what) or !f.kernel.eq("faulty"&) or f.id.x != 17 or f.count != 1 {
                     t mut&.wrong(f"fault {k}: {f&.fmt()}, not '{what}'");

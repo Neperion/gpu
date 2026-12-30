@@ -1,0 +1,11 @@
+// Indices of a type the GPU can't read.
+// error: 'set_index_buffer' can't be used with T = u8: an index buffer holds
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+set := proc(pass: gpu.RenderPass, order: gpu.Buffer(u8)) {
+    pass.set_index_buffer(order);
+};
+
+main := proc() { };

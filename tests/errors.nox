@@ -65,7 +65,7 @@ main := proc() -> Result(gpu.Error) {
     // error scopes: a buffer that can't be mapped for reading and be storage
     text: [1024]u8 = undefined;
     device.push_error_scope(.validation);
-    bad := device.buffer(.{ .label = "bad"&, .size = 64, .usage = .{ .map_read = true, .storage = true } });
+    bad := device.buffer(u32, .{ .label = "bad"&, .len = 16, .usage = .{ .map_read = true, .storage = true } });
     bad.drop();
     caught := try device.pop_error_scope(s, text mut&[..]);
     if caught? => e: {
@@ -79,7 +79,7 @@ main := proc() -> Result(gpu.Error) {
     // nested: the inner out-of-memory scope lets the validation error through to the outer one
     device.push_error_scope(.validation);
     device.push_error_scope(.out_of_memory);
-    bad2 := device.buffer(.{ .size = 64, .usage = .{ .map_write = true, .storage = true } });
+    bad2 := device.buffer(u32, .{ .len = 16, .usage = .{ .map_write = true, .storage = true } });
     bad2.drop();
     inner := try device.pop_error_scope(s, text mut&[..]);
     outer := try device.pop_error_scope(s, text mut&[..]);
@@ -89,16 +89,16 @@ main := proc() -> Result(gpu.Error) {
     // nothing wrong: nothing caught; an internal scope catches nothing either
     device.push_error_scope(.validation);
     device.push_error_scope(.internal);
-    ok := device.buffer(.{ .size = 64, .usage = .{ .storage = true } });
+    ok := device.buffer(u32, .{ .len = 16, .usage = .{ .storage = true } });
     ok.drop();
     if try device.pop_error_scope(s, text mut&[..]) != null or try device.pop_error_scope(s, text mut&[..]) != null {
         return fail("a scope caught an error where there was none"&);
     }
 
     // debug groups and markers
-    out := device.buffer(.{ .label = "out"&, .size = 256, .usage = .{ .storage = true, .copy_dst = true, .copy_src = true } });
+    out := device.buffer(u32, .{ .label = "out"&, .len = 64, .usage = .{ .storage = true, .copy_dst = true, .copy_src = true } });
     defer out.drop();
-    back := device.buffer(.{ .label = "back"&, .size = 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    back := device.buffer(u32, .{ .label = "back"&, .len = 64, .usage = .{ .map_read = true, .copy_dst = true } });
     defer back.drop();
     encoder := device.encoder();
     encoder.push_debug_group("frame"&);
@@ -109,7 +109,7 @@ main := proc() -> Result(gpu.Error) {
     pass.insert_debug_marker("here"&);
     pass.pop_debug_group();
     pass.end();
-    encoder.copy_buffer_to_buffer(out, 0, back, 0, 256);
+    encoder.copy_buffer_to_buffer(out, 0, back, 0, 64);
     encoder.pop_debug_group();
     device.queue.submit([encoder.finish()]&);
     try back.map(s, .read);                 // (waits for the commands; Deno's queue.done never comes)

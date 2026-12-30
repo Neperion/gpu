@@ -53,6 +53,8 @@ jobs:
         working-directory: gpu
         run: |
           nox run tests/compute.nox
+          nox run tests/buffers.nox
+          nox run tests/refused.nox
           nox run tests/kernels.nox
           nox run -O fast tests/kernels.nox
           nox run tests/kernel_cases.nox
@@ -92,7 +94,7 @@ jobs:
           nox build examples/window.nox --target wasm32-freestanding -o /tmp/window.wasm --js /tmp/window.js
           mkdir /tmp/pages
           cp ../nox/lib/js/nox.js /tmp/pages
-          for t in compute kernels kernel_cases kernel_textures shaders subgroups render timer surface pipelines errors layout newer upload bundles arrays external; do
+          for t in compute buffers kernels kernel_cases kernel_textures shaders subgroups render timer surface pipelines errors layout newer upload bundles arrays external; do
             nox build --target wasm32-freestanding tests/$t.nox -o /tmp/pages/$t.wasm --js /tmp/pages/$t.js
           done
       - name: Tests in a page (Chrome and Firefox)
@@ -158,7 +160,7 @@ jobs:
         working-directory: gpu
         run: |
           failed=
-          for t in compute kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
+          for t in compute buffers kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
             echo "== $t"
             nox run tests/$t.nox || failed="$failed $t"
           done

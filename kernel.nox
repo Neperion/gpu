@@ -18,6 +18,7 @@ export {
     fault,
     forget,
     // for drawing.nox
+    holds,
     Bindings,
     is_binding,
     bindings_of,
@@ -29,6 +30,7 @@ export {
 }
 
 require := builtin.require;
+Atomic := std.atomic.Value;
 
 // Whether a parameter is a binding: a pointer (the others are a kernel's or
 // shader's ids, and what a shader gets for each vertex or pixel).
@@ -69,11 +71,11 @@ fits := proc(K: type, X: type) -> compl bool {
     if X.kind == .pointer {
         if X.child.kind != .array {
             return false;
-        } else if X.child.child != gpu.Buffer or X.child.len != bindings_of(K) {
+        } else if X.child.len != bindings_of(K) {
             return false;
         }
         for P: in K.params {
-            if is_texture(P) or is_sampler(P) or is_external(P) {
+            if is_binding(P) and !fits_one(P, X.child.child) {
                 return false;
             }
         }
@@ -104,8 +106,47 @@ fits_one := proc(P: type, G: type) -> compl bool {
     } else if is_external(P) {
         return G == gpu.ExternalTexture;
     } else {
-        return G == gpu.Buffer or G == gpu.BufferRange;
+        return fits_buffer(P, G);
     }
+};
+
+// Whether a buffer of type `G`, or a part of one, holds what a kernel's or
+// shader's parameter `P` points to: `*[]T`, `*T` and `*gpu.Uniform(T)` take
+// a `gpu.Buffer(T)`, and `*[8]T` one of `T`s or of whole arrays. A buffer of
+// atomic numbers can be one of plain ones, for the program that fills it.
+fits_buffer := proc(P: type, G: type) -> compl bool {
+    if P.kind == .slice {
+        return holds(P.child.child, G);
+    } else if is_uniform_buffer(P.child) {
+        return holds(P.child.fields[0].value_type, G);
+    } else if P.child.kind == .array {
+        return holds(P.child, G) or holds(P.child.child, G);
+    } else {
+        return holds(P.child, G);
+    }
+};
+
+is_uniform_buffer := proc(T: type) -> compl bool {
+    if T.has.field("value") {
+        return T == gpu.Uniform(T.fields[0].value_type);
+    } else {
+        return false;
+    }
+};
+
+// Whether a buffer of type `G`, or a part of one, has items of type `T`.
+holds := proc(T: type, G: type) -> compl bool {
+    if T == Atomic(u32) {
+        return is_of(T, G) or is_of(u32, G);
+    } else if T == Atomic(i32) {
+        return is_of(T, G) or is_of(i32, G);
+    } else {
+        return is_of(T, G);
+    }
+};
+
+is_of := proc(T: type, G: type) -> compl bool {
+    return G == gpu.Buffer(T) or G == gpu.BufferRange(T);
 };
 
 // The bindings of a kernel or shader of type `K`: how they are laid out,
@@ -134,16 +175,6 @@ with K: type {
         self.bindings.layout.drop();
     };
 
-    // Parts of buffers, in the order of its parameters (the ids are not
-    // one), for a kernel that takes only buffers.
-    Kernel(K).bind_ranges := proc(self: Self, ranges: *[bindings_of(K)]gpu.BufferRange) -> gpu.BindGroup {
-        entries: [bindings_of(K) + 2]gpu.BindGroupEntry = undefined;
-        for e: in entries mut&, r: in ranges, k: u32 in 0.. {
-            e* = .{ .binding = k, .resource = .{ .buffer = r* } };
-        }
-        return self.bindings.group(entries mut&);
-    };
-
     // The group of `entries`, all but the last two filled in: the fault
     // record and the textures' layers go there.
     Bindings(K).group := proc(self: Self, entries: *mut [bindings_of(K) + 2]gpu.BindGroupEntry) -> gpu.BindGroup {
@@ -162,7 +193,7 @@ with K: type {
                 else { }
             }
         }
-        buffer := self.device.buffer_with("texture layers"&, .{ .uniform = true }, std.mem.as_bytes(layers&));
+        buffer := self.device.buffer_with("texture layers"&, .{ .uniform = true }, layers&);
         defer buffer.drop();             // (the group keeps it)
         entries[n]* = gpu.BindGroupEntry.buffer(u32.from(n), buffer);
         return self.device.bind_group(""&, self.layout, entries[..n + 1]);
@@ -175,11 +206,12 @@ with K: type {
 }
 
 with K: type, X: type {
-    require(fits(K, X), "`bind` takes a tuple with an item for each parameter of the kernel or shader that is a pointer: a `gpu.TextureView` for a texture, a `gpu.Sampler` for a sampler, a `gpu.ExternalTexture` for a video's frame, a `gpu.Buffer` or `gpu.BufferRange` for a buffer (`bind((view, sampler, buffer))`), or `[a, b]&` when they are all buffers");
+    require(fits(K, X), "`bind` takes a tuple with an item for each parameter of the kernel or shader that is a pointer, in order: a `gpu.Buffer(T)` or a range of one for a `*[]T` or `*T`, a `gpu.TextureView` for a texture, a `gpu.Sampler` for a sampler, a `gpu.ExternalTexture` for a video's frame (`bind((view, sampler, buffer))`), or `[a, b]&` when they are buffers of one type");
 
     // What it works on, in the order of its parameters (the ids are not
-    // one): `bind((photo_view, smooth, sizes))`, or `bind([a, b]&)` when
-    // it takes only buffers.
+    // one): `bind((photo_view, smooth, sizes))`, where a part of a buffer
+    // can be in the place of one (`sizes.range(0, 10)`), or `bind([a, b]&)`
+    // when it takes only buffers of one type.
     Kernel(K).bind := proc(self: Self, items: X) -> gpu.BindGroup {
         return self.bindings.bind(items);
     };
@@ -188,7 +220,7 @@ with K: type, X: type {
         entries: [bindings_of(K) + 2]gpu.BindGroupEntry = undefined;
         if X.kind == .pointer {
             for b: in items, k: u32 in 0.. {
-                entries[k] = gpu.BindGroupEntry.buffer(k, b*);
+                entries[k] = entry_of(k, b*);
             }
         } else if X.kind == .tuple {
             for f: in X.fields, k: u32 in 0.. {
@@ -198,14 +230,23 @@ with K: type, X: type {
                     entries[k] = gpu.BindGroupEntry.sampler(k, f.get(items));
                 } else if f.value_type == gpu.ExternalTexture {
                     entries[k] = gpu.BindGroupEntry.external(k, f.get(items));
-                } else if f.value_type == gpu.Buffer {
-                    entries[k] = gpu.BindGroupEntry.buffer(k, f.get(items));
                 } else {
-                    entries[k] = .{ .binding = k, .resource = .{ .buffer = f.get(items) } };
+                    entries[k] = entry_of(k, f.get(items));
                 }
             }
         }
         return self.group(entries mut&);
+    };
+}
+
+with G: type {
+    // A buffer, or a part of one, at `binding`.
+    entry_of := proc(binding: u32, b: G) -> gpu.BindGroupEntry {
+        if G.has.field("from") {
+            return gpu.BindGroupEntry.buffer(binding, b.buffer, b.from, b.len);
+        } else {
+            return gpu.BindGroupEntry.buffer(binding, b);
+        }
     };
 }
 
@@ -487,11 +528,11 @@ static kernels: ?*mut Known = null;
 static kernel_count: u32 = 0;
 
 // Each device's fault record, made for its first kernel or shader with checks.
-Record := struct { device: gpu.Device, buffer: gpu.Buffer };
+Record := struct { device: gpu.Device, buffer: gpu.Buffer(u32) };
 static records: [32]?Record = [null].repeat(32);
 static tables: std.atomic.SpinLock = .{ };
 
-RECORD_BYTES := 24;                      // builtin.gpu.Kernel's six `u32`s
+RECORD_LEN := 6;                         // builtin.gpu.Kernel's six `u32`s
 
 lock := proc() {
     if builtin.target.os != .freestanding {
@@ -516,7 +557,7 @@ know := proc(known: *mut Known, stage: FaultStage, name: *str, checks: *str) -> 
     return known*.number;
 };
 
-record := proc(device: gpu.Device) -> gpu.Buffer {
+record := proc(device: gpu.Device) -> gpu.Buffer(u32) {
     lock();
     defer unlock();
     for r: in records mut& {
@@ -526,7 +567,7 @@ record := proc(device: gpu.Device) -> gpu.Buffer {
     }
     for r: in records mut& {
         if r* == null {
-            buffer := device.buffer(.{ .label = "kernel faults"&, .size = RECORD_BYTES, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+            buffer := device.buffer(u32, .{ .label = "kernel faults"&, .len = RECORD_LEN });
             r* = Record{ .device = device, .buffer = buffer };
             return buffer;
         }
@@ -534,7 +575,7 @@ record := proc(device: gpu.Device) -> gpu.Buffer {
     panic("gpu: more than 32 devices with kernels");
 };
 
-record_of := proc(device: gpu.Device) -> ?gpu.Buffer {
+record_of := proc(device: gpu.Device) -> ?gpu.Buffer(u32) {
     lock();
     defer unlock();
     for r: in records& {
@@ -594,15 +635,15 @@ write_fault := proc(this: *KernelFault, out: *mut Formatter) {
 
 fault := proc(device: gpu.Device, s: std.Stream) -> Result(gpu.Error, ?KernelFault) {
     buffer := record_of(device)? orelse return null;
-    out := device.buffer(.{ .label = "kernel faults, read"&, .size = RECORD_BYTES, .usage = .{ .map_read = true, .copy_dst = true } });
+    out := device.buffer(u32, .{ .label = "kernel faults, read"&, .len = RECORD_LEN, .usage = .{ .map_read = true, .copy_dst = true } });
     defer out.drop();
     encoder := device.encoder("kernel faults"&);
-    encoder.copy_buffer_to_buffer(buffer, 0, out, 0, RECORD_BYTES);
+    encoder.copy_buffer_to_buffer(buffer, 0, out, 0, RECORD_LEN);
     encoder.clear_buffer(buffer);
     device.queue.submit([encoder.finish()]&);
     try out.map(s, .read);
-    words: [6]u32 = undefined;
-    out.read(0, std.mem.mut_bytes_of(words mut&[..]));
+    words: [RECORD_LEN]u32 = undefined;
+    out.read(0, words mut&);
     out.unmap();
     if words[0] == 0 {
         return null;
