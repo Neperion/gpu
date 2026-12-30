@@ -14,38 +14,62 @@ one API on the desktop and in a page, with timers for passes. Shaders
 ## Getting started
 
 You need [Nox](https://github.com/Neperion/nox) (its README says how to
-install it or build it from source with a C compiler) and a C compiler.
-The libraries import each other by path, so clone them side by side in
-one folder:
+install it or build it from source) and a C compiler. In your program's
+folder:
 
 ```sh
-git clone https://github.com/Neperion/nox      # or install a release
-git clone https://github.com/Neperion/gpu
-git clone https://github.com/Neperion/media      # only for examples/window.nox
+nox fetch --save gpu https://github.com/Neperion/gpu/archive/COMMIT.tar.gz
 ```
 
-gpu downloads [wgpu-native](https://github.com/gfx-rs/wgpu-native) by
-itself on the first desktop build (see Building). The windowed example
-opens its window with [media](https://github.com/Neperion/media).
-
-## Use
-
-gpu is a package (the compiler's tooling.md, "Packages"): the
-program's `build.nox` names it, and `import("gpu")` loads it.
+COMMIT is the newest one of [gpu's page](https://github.com/Neperion/gpu/commits/main).
+This downloads gpu and writes it into the program's `build.nox`. Then, in
+`double.nox`:
 
 ```nox
-// build.nox, beside the program (or in a folder above it)
-deps := .{
-    .gpu = .{ .path = "../gpu" },
+std := import("std.nox");
+using std.prelude;
+gpu := import("gpu");
+
+START: [4]u32 = [1, 2, 3, 4];
+
+// Runs on the GPU, once for each number.
+double := proc.kernel(64)(numbers: *mut []u32, id: gpu.Ids) {
+    n := numbers[id.global.x] orelse return;            // (past the last one)
+    n* *= 2;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    adapter := try gpu.Instance.new().adapter(s, .{ });
+    device := try adapter.device(s, .{ });
+
+    numbers := device.buffer_with("numbers"&, .{ .storage = true, .copy_src = true }, START&);
+    doubler := device.kernel(double);
+    group := doubler.bind((numbers,));                  // what its parameters are, in order
+
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.run(doubler, group, doubler.groups(4));        // workgroups enough for 4 numbers
+    pass.end();
+    device.queue.submit([encoder.finish()]&);
+
+    out: [4]u32 = undefined;
+    try device.read(s, numbers, 0, out mut&);
+    println(f"{out}");
+    return .ok;
 };
 ```
 
-```nox
-gpu := import("gpu");
-```
+`nox run double.nox` prints `[2, 4, 6, 8]`. The first build downloads
+[wgpu-native](https://github.com/gfx-rs/wgpu-native) too, once, and links
+it (see Building).
 
-Its own `build.nox` names wgpu-native for the desktop, so a build
-fetches it once and links it, with no flags (see Building).
+`examples/window.nox` draws in a window, which
+[media](https://github.com/Neperion/media) opens: `nox run
+examples/window.nox` in a clone of this repository. On Linux, media needs
+`libwayland-dev libxcb1-dev libasound2-dev`.
+
+## Use
 
 ### Buffers
 
@@ -711,7 +735,7 @@ needs a texture with `.copy_dst` and `.render_attachment`, in a format of
 
 The desktop has neither, because it has no page. A desktop program
 decodes its pictures itself (`media.image`) and uploads the texels
-(`upload.texture_with`).
+(`device.texture_with`).
 
 ### Binding arrays, f64 and 64-bit ints
 
@@ -799,8 +823,8 @@ nox run app.nox              # a program whose build.nox names gpu
 nox run tests/compute.nox    # gpu's own tests and examples, in its folder
 ```
 
-On Windows the program finds `wgpu_native.dll` beside it or on the PATH:
-copy it from the package's `lib` folder in the compiler's cache.
+On Windows, Nox puts `wgpu_native.dll` beside the program it builds, where
+the program finds it: give the two to others together.
 
 A program that imports `gpu.nox` by its path rather than as a package
 links an unpacked release itself (`$NOX_WGPU`):
@@ -843,6 +867,8 @@ export can give the page a GPU object as it is: `extern device := proc()
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
 | `tests/buffers.nox` | typed buffers: places and counts in items, ranges in a kernel, one buffer seen as another type, copies between two, items smaller than 4 bytes |
+| `tests/readme.nox` | the program of Getting started, taken from this page, built and run as a program of yours (it runs `nox`) |
+| `tests/leaks.nox` | everything made and dropped over and over: wgpu holds as many objects after as before (desktop) |
 | `tests/refused.nox` | programs that must not compile, one for each way to mix up what buffers hold (`tests/refused/`), and what the compiler says of them (it runs `nox`) |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/kernel_cases.nox` | what goes wrong easily between Nox and WGSL, each on the GPU and on the CPU (`tests/kernels/`): the order things are worked out in, std.math, memory of an invocation and of a workgroup, uniform buffers, pointers in structs, WGSL of the program's own |
@@ -874,25 +900,46 @@ then
 ```sh
 deno run --unstable-webgpu -A tests/page/run.mjs NOX/lib/js/nox.js tests/compute.wasm
 node tests/page/browser.mjs chrome NOX/lib/js/nox.js tests/*.wasm     # or firefox, safari: through its WebDriver
-node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after building window.wasm (Chrome, through Playwright)
+node tests/page/example.mjs NOX/lib/js/nox.js MEDIA        # examples/web, after building window.wasm (Chrome, through Playwright); MEDIA: a clone of media
 ```
 
 ## Layout
 
 - `gpu.nox`: the API.
-- `native.nox`: the desktop, through wgpu-native's C header (`webgpu/wgpu.h`).
-- `web.nox`: a page; descriptors go to `js/gpu.js` as WebGPU's own
+- `backends/native.nox`: the desktop, through wgpu-native's C header (`webgpu/wgpu.h`).
+- `backends/web.nox`: a page; descriptors go to `js/gpu.js` as WebGPU's own
   dictionaries (structs with its names, which the glue makes objects),
   commands one function each.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
 - `kernel.nox`: kernels written in Nox: their pipelines and bind groups, and what their checks report.
 - `drawing.nox`: vertex and fragment shaders written in Nox: a pipeline of the two, their groups and vertex buffers.
 - `build.nox`: wgpu-native, a release for each desktop system.
+- `examples/`: a triangle in a window or a page; its `build.nox` names gpu and media as yours would.
 - `docs/design.md`: what was chosen and why, and the tests that show it.
 - `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
 - `tools/kernel_time.nox`: four kernels in Nox timed beside the same in WGSL by hand.
+
+## Limits
+
+More than this at once stops the program with a message:
+
+| What | At most |
+|---|---|
+| Devices | 32 |
+| Answers of the GPU waited for (`map_start`, `done_start`, pipelines made in the background) | 256 |
+| Error scopes open on one thread (desktop) | 64 |
+| Bindings in a group, and in its layout (desktop) | 64 |
+| Constants of a shader (desktop) | 32 |
+| Vertex buffers, and values in each (desktop) | 8 and 16 |
+| Colour targets, groups in a pipeline's layout, `view_formats` (desktop) | 8 |
+| Files in a `ShaderWatch` | 32 |
+
+WebGPU's own limits are in `device.limits()`. A mistake in a call (a
+buffer without a usage it needs, a size too large) doesn't stop the
+program: it is printed, counted in `device.errors()`, and can be caught
+(`push_error_scope`).
 
 ## Not yet
 

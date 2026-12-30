@@ -360,6 +360,7 @@ Wgsl.drop := proc(this: *mut Self) {
     this*.changed mut&.drop(std.heap.allocator);
 };
 
+// The module of the shader's text.
 Wgsl.module := proc(this: *Self, device: gpu.Device) -> gpu.ShaderModule {
     return device.shader(this*.part.name, this*.part.wgsl);
 };
@@ -446,6 +447,7 @@ kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
     return .{ .pipeline = device.compute_pipeline(parts&.descriptor(module)), .bindings = parts.bindings, .size = parts.size };
 };
 
+// `kernel` without waiting (`Device.kernel_start`).
 kernel_start := proc(device: gpu.Device, k: compl) -> PendingKernel(k.type) {
     parts := parts_of(device, k);
     defer parts mut&.drop();
@@ -546,6 +548,8 @@ unlock := proc() {
     }
 };
 
+// The number of a shader in the fault record, given to it the first time: what
+// `fault` finds its name and checks by.
 know := proc(known: *mut Known, stage: FaultStage, name: *str, checks: *str) -> u32 {
     lock();
     defer unlock();
@@ -633,6 +637,7 @@ write_fault := proc(this: *KernelFault, out: *mut Formatter) {
     out.print(")");
 };
 
+// The first check that failed since the last call (`Device.kernel_fault`).
 fault := proc(device: gpu.Device, s: std.Stream) -> Result(gpu.Error, ?KernelFault) {
     buffer := record_of(device)? orelse return null;
     out := device.buffer(u32, .{ .label = "kernel faults, read"&, .len = RECORD_LEN, .usage = .{ .map_read = true, .copy_dst = true } });

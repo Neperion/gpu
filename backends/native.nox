@@ -12,7 +12,7 @@ std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 c := import("c");
-gpu := import("gpu.nox");
+gpu := import("../gpu.nox");
 w := import("webgpu/wgpu.h");
 Stream := std.Stream;
 Word := std.atomic.Value(u32);
@@ -2158,11 +2158,15 @@ render_multi_draw_indirect_count := proc(p: RenderPass, b: Buffer, offset: u64, 
 
 render_execute_bundles := proc(p: RenderPass, bundles: *[]gpu.RenderBundle) {
     raw: [64]RenderBundle = undefined;
-    assert(bundles.len <= raw.len);
-    for b: in bundles, r: in raw mut&[0..bundles.len] {
-        r* = b*.raw;
+    rest := bundles;
+    while rest.len > 0 {
+        n := std.math.min(rest.len, raw.len);
+        for b: in rest[..n], r: in raw mut&[..n] {
+            r* = b*.raw;
+        }
+        w.wgpuRenderPassEncoderExecuteBundles(p, n, raw[&]);
+        rest = rest[n..];
     }
-    w.wgpuRenderPassEncoderExecuteBundles(p, bundles.len, raw[&]);
 };
 
 device_bundle_encoder := proc(d: Device, desc: *gpu.RenderBundleDescriptor) -> RenderBundleEncoder {
@@ -2239,15 +2243,20 @@ queue_drop := proc(q: Queue) {
 
 queue_submit := proc(q: Queue, commands: *[]gpu.CommandBuffer) {
     raw: [16]CommandBuffer = undefined;
-    if commands.len > raw.len {
-        std.panic("gpu: more than 16 command buffers in one submit");
-    }
-    for c: in commands, r: in raw mut&[0..commands.len] {
-        r* = c*.raw;
-    }
-    w.wgpuQueueSubmit(q, commands.len, raw[&]);
-    for r: in raw&[0..commands.len] {
-        w.wgpuCommandBufferRelease(r*);
+    rest := commands;
+    while true { // (none is a submit too: it sends the queue's writes)
+        n := std.math.min(rest.len, raw.len);
+        for c: in rest[..n], r: in raw mut&[..n] {
+            r* = c*.raw;
+        }
+        w.wgpuQueueSubmit(q, n, raw[&]);
+        for r: in raw&[..n] {
+            w.wgpuCommandBufferRelease(r*);
+        }
+        rest = rest[n..];
+        if rest.len == 0 {
+            return;
+        }
     }
 };
 

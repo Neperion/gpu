@@ -1,0 +1,180 @@
+// Nothing stays behind: everything gpu makes is made and dropped over and
+// over, and wgpu must hold as many objects of each kind after as before
+// (`instance.report()`, so the desktop only). The message about `wrong` is
+// one of a mistake made on purpose.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+SIZE := 64;
+ROUNDS := 6;
+WARM := 1;
+
+double := proc.kernel(64)(numbers: *mut []u32, id: gpu.Ids) {
+    n := numbers[id.global.x] orelse return;
+    n* = u32.wrapping.mul(n*, 2);
+};
+
+Corner := struct { place: gpu.Position, light: f32 };
+
+place := proc.vertex(at: Vec(2, f32), light: *f32) -> Corner {
+    return .{ .place = gpu.Position.from([at.x, at.y, 0.0, 1.0]), .light = light* };
+};
+
+shade := proc.fragment(at: Corner) -> Vec(4, f32) {
+    return Vec(4, f32).splat(at.light);
+};
+
+WGSL := "@group(0) @binding(0) var<storage, read_write> n: array<u32>;\n@compute @workgroup_size(1) fn main() { n[0] = n[0] + 1u; }\n";
+WRONG := "@compute @workgroup_size(1) fn main() { let a: u32 = 1.5; }\n";
+CORNERS: [3]Vec(2, f32) = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+
+// One of everything, used and dropped.
+round := proc(s: std.Stream, a: std.mem.Allocator, device: gpu.Device, mipmaps: *mut gpu.Mipmaps) -> Result(gpu.Error) {
+    numbers := device.buffer(u32, .{ .label = "numbers"&, .len = SIZE });
+    defer numbers.drop();
+    light := device.buffer_with("light"&, .{ .storage = true }, [f32.from(0.5)]&);
+    defer light.drop();
+    corners := device.buffer_with("corners"&, .{ .vertex = true }, CORNERS&);
+    defer corners.drop();
+
+    // a kernel and a drawing in Nox, made now and in the background
+    doubler := device.kernel(double);
+    defer doubler.drop();
+    coming := device.kernel_start(double);
+    other := try coming.await(s);
+    defer other.drop();
+    options := gpu.DrawingOptions{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& };
+    drawing := device.drawing(place, shade, options);
+    defer drawing.drop();
+    drawing_coming := device.drawing_start(place, shade, options);
+    second := try drawing_coming.await(s);
+    defer second.drop();
+    group := doubler.bind((numbers,));
+    defer group.drop();
+    groups := drawing.bind((light,), ());
+    defer groups.drop();
+
+    // a shader in WGSL, with its layouts and groups by hand
+    module := device.shader("count"&, WGSL&);
+    defer module.drop();
+    layout := device.bind_group_layout("count"&, [gpu.LayoutEntry.buffer(0, .{ .compute = true }, .storage)]&);
+    defer layout.drop();
+    both := device.pipeline_layout("count"&, [layout]&);
+    defer both.drop();
+    pipeline := device.compute_pipeline(.{ .module = module, .layout = both });
+    defer pipeline.drop();
+    late := try device.compute_pipeline_start(.{ .module = module }).await(s);
+    defer late.drop();
+    its_own := late.bind_group_layout(0);
+    defer its_own.drop();
+    by_hand := device.bind_group("count"&, layout, [gpu.BindGroupEntry.buffer(0, numbers)]&);
+    defer by_hand.drop();
+
+    // one with a mistake (printed), its message read; and a scope that
+    // catches an error
+    wrong := device.shader("wrong"&, WRONG&);
+    said := try wrong.messages(s, a);
+    known := said.items.len > 0;
+    said mut&.drop(a);
+    wrong.drop();
+    device.push_error_scope(.validation);
+    bad := device.buffer(u32, .{ .len = SIZE, .usage = .{ .map_read = true, .storage = true } });
+    bad.drop();
+    message: [512]u8 = undefined;
+    if (try device.pop_error_scope(s, message mut&[..])) == null or !known {
+        eprintln("the mistakes made on purpose weren't noticed");
+        std.os.exit(1);
+    }
+
+    // textures: a picture with its mipmaps, and one to draw in
+    texels: [64]u8 = [200].repeat(64);
+    picture := device.texture_with(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8unorm, .mip_levels = gpu.mip_levels(4, 4), .usage = .{ .texture_binding = true, .render_attachment = true } }, texels&);
+    defer picture.drop();
+    mipmaps.make(picture);
+    canvas := device.texture(.{ .size = .{ .width = 16, .height = 16 }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer canvas.drop();
+    seen := canvas.view();
+    defer seen.drop();
+    sampler := device.sampler(.{ .mag = .linear });
+    defer sampler.drop();
+    queries := device.query_set(.{ .kind = .occlusion, .count = 2 });
+    defer queries.drop();
+
+    // a bundle, and all of it recorded, submitted and read back
+    recorder := device.bundle_encoder(.{ .colors = [gpu.TextureFormat{ .rgba8unorm }]& });
+    recorder.use(drawing, groups, (corners,));
+    recorder.draw(3);
+    bundle := recorder.finish();
+    defer bundle.drop();
+    encoder := device.encoder();
+    work := encoder.compute_pass();
+    work.run(doubler, group, 1);
+    work.set_pipeline(pipeline);
+    work.set_bind_group(0, by_hand);
+    work.dispatch(1);
+    work.end();
+    pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = seen }]&, .occlusion = queries });
+    pass.begin_occlusion_query(0);
+    pass.use(drawing, groups, (corners,));
+    pass.draw(3);
+    pass.end_occlusion_query();
+    pass.execute_bundles([bundle]&);
+    pass.end();
+    device.queue.submit([encoder.finish()]&);
+    out: [SIZE]u32 = undefined;
+    try device.read(s, numbers, 0, out mut&);
+    if (try device.kernel_fault(s)) != null {
+        eprintln("a check failed in the kernel");
+        std.os.exit(1);
+    }
+
+    // answers given up on
+    device.queue.done_start().abandon();
+    device.compute_pipeline_start(.{ .module = module }).abandon();
+    if gpu.Timer.new(device)? => made: {
+        timer := made;
+        defer timer mut&.drop();
+        _ = timer mut&.span("round"&);
+    }
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    if gpu.is_web {
+        println("skipped: a page has no report");
+        return .ok;
+    }
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    timed := [gpu.Feature{ .timestamp_query }];
+    device := try adapter.device(s, .{ .features = timed& if adapter.has(.timestamp_query) else []& });
+    defer device.drop();
+    mipmaps := gpu.Mipmaps.new(device);
+    defer mipmaps mut&.drop();
+
+    // (the first ones make what is kept: a kernel's record of faults, a
+    // pipeline for mipmaps, the threads of the background)
+    before: gpu.Report = .{ };
+    for i: in 0..ROUNDS {
+        try round(s, std.heap.allocator, device, mipmaps mut&);
+        try device.queue.done(s);
+        if i == WARM {
+            before = instance.report()?;
+        }
+    }
+    after := instance.report()?;
+    if after != before {
+        eprintln(f"objects were left behind:\nafter {WARM + 1} rounds: {before}\nafter {ROUNDS}: {after}");
+        std.os.exit(1);
+    }
+    if device.errors() != ROUNDS {
+        eprintln(f"{device.errors()} errors, and {ROUNDS} were made on purpose");
+        std.os.exit(1);
+    }
+    println(f"nothing left behind after {ROUNDS} rounds");
+    return .ok;
+};

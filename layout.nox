@@ -39,6 +39,7 @@ LayoutProblem := union {
     total_size:,        // the structs have other sizes
 };
 
+// Where a Nox struct and a WGSL one differ first (`layout_difference`).
 LayoutDifference := struct {
     name: *str,          // the WGSL struct (the inner one, for a field that is a struct)
     member: *str = ""&,  // its member (or the Nox field, for `.extra`); "" for the struct itself
