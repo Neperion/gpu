@@ -42,5 +42,12 @@ jobs:
         shell: bash
         run: |
           nox build -O fast tests/probe.nox -o probe.exe
-          for k in 0 1 2 3 4 5 6 7 8 9 10 11; do echo "== dxc $k"; timeout 10 ./probe.exe $k 2>&1 | grep "mask\|submitted\|done" || true; done
-          ls "/c/Program Files (x86)/Windows Kits/10/bin/"
+          nox build -O fast tests/kernels.nox -o kernels.exe
+          nox build tests/kernels.nox -o kernels_debug.exe
+          (Get() { powershell -Command "(Get-Item $1).VersionInfo.ProductVersion"; }; Get 'C:\Windows\System32\d3d10warp.dll') || true
+          mkdir warp && curl -sSL -o warp/w.zip https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/1.0.23/microsoft.direct3d.warp.1.0.23.nupkg
+          (cd warp && 7z x -y w.zip > /dev/null && ls -la build/native/bin/x64)
+          for k in 0 5 6; do echo "== system's warp $k"; timeout 10 ./probe.exe $k 2>&1 | grep "mask\|submitted\|done" || true; done
+          cp warp/build/native/bin/x64/d3d10warp.dll .
+          for k in 0 1 2 3 4 5 6 7 8 9 10 11; do echo "== new warp $k"; timeout 10 ./probe.exe $k 2>&1 | grep "mask\|submitted\|done" || true; done
+          for f in kernels kernels_debug; do echo "== $f"; timeout 300 ./$f.exe 2>&1 | tail -5 || true; done
