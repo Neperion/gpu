@@ -7,7 +7,7 @@ one API on the desktop and in a page, with timers for passes. Shaders
 | Where | Through | State |
 |---|---|---|
 | Linux | [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 (Vulkan) | works (tested on an NVIDIA GTX 1060, an Intel HD 4600, and Mesa's lavapipe on x86-64 and AArch64; windows on Wayland and X11) |
-| Windows | wgpu-native (Direct3D 12 or Vulkan) | works (cross-built with MinGW, run on an NVIDIA GPU) |
+| Windows | wgpu-native (Direct3D 12 or Vulkan) | works (tested on an NVIDIA GPU, and on GitHub's machines, which have no graphics card) |
 | macOS | wgpu-native (Metal) | works (tested on a Mac with an A18 Pro, and on GitHub's virtual Macs, there as an Intel program too) |
 | Page (`--target wasm32-freestanding`) | the browser's WebGPU (`js/gpu.js`) | works (tested in Chrome, Firefox, Safari 27 on macOS 26, and Deno) |
 
@@ -478,8 +478,11 @@ binds both as a read-only storage texture and as an ordinary one loses the
 Direct3D 12 device (wgpu 31 still does it): bind it one way.
 
 Without a graphics card, Direct3D 12 runs shaders on the processor (WARP,
-"Microsoft Basic Render Driver"). Its `tanh` goes on rising past 1: it gives
-1.1 for 8.75.
+"Microsoft Basic Render Driver"). Good for a test, but it has mistakes of its
+own: `tanh` goes on rising past 1 (1.1 for 8.75), and with DXC the kernel
+`unions` of [tests/kernels.nox](tests/kernels.nox) never ends in a `-O fast`
+build. Microsoft's newer WARP (1.0.23 on NuGet) ends it but gives wrong
+numbers in another, `corners`. With FXC all of them are right.
 
 ### Windows
 

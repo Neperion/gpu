@@ -229,8 +229,12 @@ jobs:
             echo "== $t"
             timeout 300 nox run tests/$t.nox || failed="$failed $t"
           done
-          for t in kernels kernel_cases kernel_textures shaders subgroups; do
+          for t in kernel_cases kernel_textures shaders subgroups; do
             echo "== $t -O fast"
             timeout 300 nox run -O fast tests/$t.nox || failed="$failed $t-fast"
           done
+          # (with DXC, WARP never comes back from one of these kernels, and a
+          # newer one, 1.0.23, does but counts wrong in another: FXC then)
+          echo "== kernels -O fast (FXC)"
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -v "Windows Kits" | paste -sd:) timeout 300 nox run -O fast tests/kernels.nox || failed="$failed kernels-fast"
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
