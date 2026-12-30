@@ -42,7 +42,5 @@ jobs:
         shell: bash
         run: |
           nox build -O fast tests/probe.nox -o probe.exe
-          for k in 0 1 2 3 4 5 6 7 8; do echo "== dxc $k"; timeout 20 ./probe.exe $k || echo "exit $?"; done
-          mkdir nodxc && cp probe.exe wgpu_native.dll nodxc/ 2>/dev/null || cp probe.exe nodxc/
-          export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v "Windows Kits" | paste -sd:)
-          for k in 0 1 2 3 4 5 6 7 8; do echo "== fxc $k"; (cd nodxc && timeout 30 ./probe.exe $k || echo "exit $?"); done
+          for k in 0 1 2 3 4 5 6 7 8 9 10 11; do echo "== dxc $k"; timeout 10 ./probe.exe $k 2>&1 | grep "mask\|submitted\|done" || true; done
+          ls "/c/Program Files (x86)/Windows Kits/10/bin/"

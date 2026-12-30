@@ -1060,12 +1060,12 @@ Test.same := proc(this: *mut Self, name: *str, on_cpu: compl, kernel: compl, siz
 part := proc(which: u32, i: u32, data: *[]u32, out: *mut []u32) {
     mine := out[usize.from(i) * EACH..][..EACH];
     s := shape_of(data[i]*);
-    if which == 0 {
+    if which >> 0 & 1 == 1 {
         was := s&.size();
         s mut&.grow(3);
         mine[0]* = u32.bitcast(i32.from((was * 4 + s&.size()) * 4));
     }
-    if which == 1 {
+    if which >> 1 & 1 == 1 {
         shapes: [3]Shape = [s, .dot, shape_of(i)];
         shapes[i % 3] mut&.grow(1.5);
         n: u32 = 0;
@@ -1084,7 +1084,7 @@ part := proc(which: u32, i: u32, data: *[]u32, out: *mut []u32) {
         side := shapes[2].square orelse 0.5 + f32.from(i);
         mine[2]* = u32.from(side) + (shapes[0].count orelse 1000);
     }
-    if which == 2 {
+    if which >> 2 & 1 == 1 {
         spent: u32 = 0;
         r := quarter(data[i]* % 2000, spent mut&);
         switch r {
@@ -1104,23 +1104,23 @@ part := proc(which: u32, i: u32, data: *[]u32, out: *mut []u32) {
         }
         mine[4]* = spent;
     }
-    if which == 3 {
+    if which >> 3 & 1 == 1 {
         mine[4]* = wide(i * 7).ok orelse 100;
         mine[5]* = 0;
         if wide(i * 6).err => e: {
             mine[5]* = 1 if e.zero else 2 if e.odd else e.large;
         }
     }
-    if which == 4 {
+    if which >> 4 & 1 == 1 {
         maybe: ?Shape = s if i % 2 == 0 else null;
         mine[6]* = u32.from(maybe != null) + u32.from((maybe? orelse Shape{ .count = 4 }).count orelse 9);
     }
-    if which == 5 {
+    if which >> 5 & 1 == 1 {
         mine[7]* = u32.from(both(i).ok);
         even(data[i]* % 1000).ok orelse return;
         mine[7]* += 2;
     }
-    if which == 6 {
+    if which >> 6 & 1 == 1 {
         room := Room{ .shape = shape_of(i), .at = [1, 2], .seats = [i, 2, 3], .kind = .odd };
         other := Room{ .shape = shape_of(i / 14 * 14), .at = [1, 2], .seats = [i, 2 + i % 2, 3], .kind = .{ .large = i } if i % 3 == 0 else .odd };
         mine[2]* += alike(room, room) * 1000 + alike(room, other) * 200_000;
@@ -1128,46 +1128,76 @@ part := proc(which: u32, i: u32, data: *[]u32, out: *mut []u32) {
 };
 
 p0 := proc(i: u32, data: *[]u32, out: *mut []u32) {
-    part(0, i, data, out);
-};
-k0 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
-    part(0, at.global.x, data, out);
-};
-p1 := proc(i: u32, data: *[]u32, out: *mut []u32) {
-    part(1, i, data, out);
-};
-k1 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
-    part(1, at.global.x, data, out);
-};
-p2 := proc(i: u32, data: *[]u32, out: *mut []u32) {
-    part(2, i, data, out);
-};
-k2 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
-    part(2, at.global.x, data, out);
-};
-p3 := proc(i: u32, data: *[]u32, out: *mut []u32) {
     part(3, i, data, out);
 };
-k3 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+k0 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
     part(3, at.global.x, data, out);
 };
+p1 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(7, i, data, out);
+};
+k1 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(7, at.global.x, data, out);
+};
+p2 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(15, i, data, out);
+};
+k2 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(15, at.global.x, data, out);
+};
+p3 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(31, i, data, out);
+};
+k3 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(31, at.global.x, data, out);
+};
 p4 := proc(i: u32, data: *[]u32, out: *mut []u32) {
-    part(4, i, data, out);
+    part(63, i, data, out);
 };
 k4 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
-    part(4, at.global.x, data, out);
+    part(63, at.global.x, data, out);
 };
 p5 := proc(i: u32, data: *[]u32, out: *mut []u32) {
-    part(5, i, data, out);
+    part(127, i, data, out);
 };
 k5 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
-    part(5, at.global.x, data, out);
+    part(127, at.global.x, data, out);
 };
 p6 := proc(i: u32, data: *[]u32, out: *mut []u32) {
-    part(6, i, data, out);
+    part(126, i, data, out);
 };
 k6 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
-    part(6, at.global.x, data, out);
+    part(126, at.global.x, data, out);
+};
+p7 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(125, i, data, out);
+};
+k7 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(125, at.global.x, data, out);
+};
+p8 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(123, i, data, out);
+};
+k8 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(123, at.global.x, data, out);
+};
+p9 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(119, i, data, out);
+};
+k9 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(119, at.global.x, data, out);
+};
+p10 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(111, i, data, out);
+};
+k10 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(111, at.global.x, data, out);
+};
+p11 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    part(95, i, data, out);
+};
+k11 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    part(95, at.global.x, data, out);
 };
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
@@ -1209,31 +1239,40 @@ main := proc() -> Result(gpu.Error) {
     }
     eprintln(f"  piece {piece}");
     if piece == 0 {
-        try t mut&.same("p0"&, p0, k0, 16, numbers, data&);
+        try t mut&.same("mask 3"&, p0, k0, 16, numbers, data&);
     }
     if piece == 1 {
-        try t mut&.same("p1"&, p1, k1, 16, numbers, data&);
+        try t mut&.same("mask 7"&, p1, k1, 16, numbers, data&);
     }
     if piece == 2 {
-        try t mut&.same("p2"&, p2, k2, 16, numbers, data&);
+        try t mut&.same("mask 15"&, p2, k2, 16, numbers, data&);
     }
     if piece == 3 {
-        try t mut&.same("p3"&, p3, k3, 16, numbers, data&);
+        try t mut&.same("mask 31"&, p3, k3, 16, numbers, data&);
     }
     if piece == 4 {
-        try t mut&.same("p4"&, p4, k4, 16, numbers, data&);
+        try t mut&.same("mask 63"&, p4, k4, 16, numbers, data&);
     }
     if piece == 5 {
-        try t mut&.same("p5"&, p5, k5, 16, numbers, data&);
+        try t mut&.same("mask 127"&, p5, k5, 16, numbers, data&);
     }
     if piece == 6 {
-        try t mut&.same("p6"&, p6, k6, 16, numbers, data&);
+        try t mut&.same("mask 126"&, p6, k6, 16, numbers, data&);
     }
     if piece == 7 {
-        try t mut&.same("unions"&, unions, unions_kernel, 16, numbers, data&);
+        try t mut&.same("mask 125"&, p7, k7, 16, numbers, data&);
     }
     if piece == 8 {
-        try t mut&.same("leaving"&, leaving, leaving_kernel, 16, numbers, data&);
+        try t mut&.same("mask 123"&, p8, k8, 16, numbers, data&);
+    }
+    if piece == 9 {
+        try t mut&.same("mask 119"&, p9, k9, 16, numbers, data&);
+    }
+    if piece == 10 {
+        try t mut&.same("mask 111"&, p10, k10, 16, numbers, data&);
+    }
+    if piece == 11 {
+        try t mut&.same("mask 95"&, p11, k11, 16, numbers, data&);
     }
     if piece < 100 {
         eprintln(f"  done {t.failed}");
