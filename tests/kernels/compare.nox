@@ -1,0 +1,56 @@
+// Runs `work` by a kernel and on the CPU, with the same data, and compares:
+// `k` calls `work(i, data, out)` for each of its 64 invocations `i`, which
+// may write to `out[i * 8..i * 8 + 8]`.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+export { check }
+
+ITEMS := 64;
+ALL := ITEMS * 8;
+
+check := proc(s: std.Stream, device: gpu.Device, name: *str, k: compl, work: compl) -> Result(gpu.Error) {
+    data: [ITEMS]u32 = undefined;
+    for d: in data mut&, i: u32 in 0.. {
+        d* = i * 7919 % 1000;
+    }
+    data[0] = 5;
+    want: [ALL]u32 = [0].repeat(ALL);
+    got := want;
+    for i: u32 in 0..ITEMS {
+        work(i, data&[..], want mut&[..]);
+    }
+
+    kernel := try device.kernel_start(k).await(s);
+    defer kernel.drop();
+    from := device.buffer_with("data"&, .{ .storage = true }, std.mem.as_bytes(data&));
+    defer from.drop();
+    to := device.buffer_with("out"&, .{ .storage = true, .copy_src = true }, std.mem.as_bytes(got&));
+    defer to.drop();
+    back := device.buffer(.{ .size = ALL * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer back.drop();
+    group := kernel.bind([from, to]&);
+    defer group.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.run(kernel, group, kernel.groups(ITEMS));
+    pass.end();
+    encoder.copy_buffer_to_buffer(to, 0, back, 0, ALL * 4);
+    device.queue.submit([encoder.finish()]&);
+    try back.map(s, .read);
+    back.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    back.unmap();
+
+    if (try device.kernel_fault(s))? => fault: {
+        println(f"{name}: {fault&.fmt()}");
+        return .map_failed;
+    }
+    for w: in want&, g: in got&, i: usize in 0.. {
+        if w* != g* {
+            println(f"{name}: invocation {i / 8}, number {i % 8}: {g*}, on the CPU {w*}");
+            return .map_failed;
+        }
+    }
+    return .ok;
+};

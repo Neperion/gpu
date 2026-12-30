@@ -1,0 +1,140 @@
+// Memory besides the buffers: a variable of each invocation, workgroup
+// memory that is read together, uniform buffers.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+h := import("compare.nox");
+
+export { run }
+
+Inner := struct { a: Vec(3, f32), b: f32 };
+Params := struct { size: u32, scale: f32, off: Vec(2, u32), inner: Inner, rows: [4]Vec(4, f32) };
+static.thread depth: u32 = 7;
+static.thread seeds: [4]u32 = undefined;
+static.thread bag: Inner = .{ .a = [1, 2, 3], .b = 0.5 };
+static.thread at2: Vec(2, u32) = [3, 4];
+static.group n: u32;
+static.group rows: [2000]u32 = undefined;
+
+deeper := proc(p: *mut u32) {
+    p* += 1;
+    depth += 1;
+};
+value := proc() -> u32 {
+    depth += 1;
+    return depth;
+};
+inner := proc(p: *Inner) -> f32 {
+    depth += 3;
+    return p*.b + p*.a.y;
+};
+two := proc(p: *u32) -> u32 {
+    depth += 5;
+    return p*;
+};
+
+m2 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    depth = 7;
+    bag = .{ .a = [1, 2, 3], .b = 0.5 };
+    at2 = [3, 4];
+    deeper(depth mut&);
+    x := depth + value() * 100;
+    seeds[i % 4] = x;
+    seeds[(i + 1) % 4] = 5;
+    seeds[(i + 2) % 4] = 6;
+    seeds[(i + 3) % 4] = depth;
+    for s: in seeds mut& {
+        s* += depth;
+    }
+    bag.a[data[i]* % 3] = 2;
+    out[i * 8]* = seeds[data[i]* % 4] + x + u32.from(inner(bag&) * 2);
+    out[i * 8 + 1]* = depth + two(depth&) * 100;
+    at2[data[i]* % 2] += value();
+    out[i * 8 + 2]* = at2.x + at2.y * 1000;
+    out[i * 8 + 3]* = value() if data[i]* % 2 == 0 else depth;
+    out[i * 8 + 4]* = depth;
+    s := 0;
+    while depth < 40 {
+        depth += data[i]* % 7 + 1;
+        s += 1;
+    }
+    out[i * 8 + 5]* = s;
+    switch depth % 3 {
+        0 do {
+            depth = 1;
+        }
+        1 do {
+            _ = value();
+        }
+        else {
+            depth += depth;
+        }
+    }
+    out[i * 8 + 6]* = depth;
+};
+k2 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    m2(at.global.x, data, out);
+};
+
+k3 := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    if at.local_index == 0 {
+        n = data[0]*;
+    }
+    rows[at.local_index] = at.global.x;
+    gpu.barrier();
+    m := gpu.group_load(n&);
+    for i: u32 in 0..m {
+        rows[at.local_index] += i;
+        gpu.barrier();
+    }
+    out[at.global.x * 8]* = m + rows[(at.local_index + 1) % 16] + gpu.group_load(rows[3]&);
+};
+m3 := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    group := i / 16 * 16;
+    out[i * 8]* = data[0]* + (group + (i + 1) % 16 + 10) + group + 3 + 10;
+};
+// (a uniform buffer)
+look := proc(pr: *gpu.Uniform(Params), i: u32) -> f32 {
+    return pr*.scale * f32.from(pr*.size) + pr*.rows[i % 4].x + pr*.inner.b;
+};
+inner2 := proc(p: *Inner) -> f32 {
+    return p*.b + p*.a.y;
+};
+k1 := proc.kernel(16)(pr: *gpu.Uniform(Params), one: *gpu.Uniform(Vec(4, f32)), out: *mut []f32, at: gpu.Ids) {
+    p := pr*.value;
+    out[at.global.x]* = look(pr, at.global.x) + p.scale + inner2(pr*.inner&) + one*.value.y * 1000 + f32.from(pr*.off.y) * 10000;
+};
+
+uniform := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    params := Params{ .size = 8, .scale = 0.25, .off = [1, 2], .inner = .{ .a = [1, 2, 3], .b = 0.5 }, .rows = [[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [4, 0, 0, 0]] };
+    one: Vec(4, f32) = [0, 3, 0, 0];
+    kernel := device.kernel(k1);
+    a := device.buffer_with("params"&, .{ .uniform = true }, std.mem.as_bytes(params&));
+    b := device.buffer_with("one"&, .{ .uniform = true }, std.mem.as_bytes(one&));
+    c := device.buffer(.{ .size = 64, .usage = .{ .storage = true, .copy_src = true } });
+    r := device.buffer(.{ .size = 64, .usage = .{ .map_read = true, .copy_dst = true } });
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.run(kernel, kernel.bind([a, b, c]&), 1);
+    pass.end();
+    encoder.copy_buffer_to_buffer(c, 0, r, 0, 64);
+    device.queue.submit([encoder.finish()]&);
+    try r.map(s, .read);
+    got: [16]f32 = undefined;
+    r.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    for v: in got&, i: u32 in 0.. {
+        want := 23005.25 + f32.from(i % 4 + 1);
+        if v* != want {
+            println(f"memory: uniform buffers: item {i} is {v*}, not {want}");
+            return .map_failed;
+        }
+    }
+    return .ok;
+};
+
+run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    try h.check(s, device, "memory: of each invocation"&, k2, m2);
+    try h.check(s, device, "memory: a workgroup reads together"&, k3, m3);
+    try uniform(s, device);
+    return .ok;
+};

@@ -1,0 +1,94 @@
+// WGSL of the program's own: texts in procedures, and functions of a file
+// (own.wgsl) that `extern` declares.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../../gpu.nox");
+h := import("compare.nox");
+
+export { run }
+
+gpu.wgsl(builtin.read_file("own.wgsl"));
+Pair := struct { a: u32, b: Vec(2, u32) };
+Turned := struct { b: Vec(2, u32), a: u32 };
+extern swapped: proc(p: Turned) -> Pair;
+extern count: proc(hits: *mut []u32, i: u32) -> u32;
+extern row_sum: proc(rows: *mut [3]Vec(4, u32)) -> u32;
+extern bump: proc(n: *mut u32) -> ();
+extern loop_: proc(x: u32) -> u32;
+
+hash := proc(x: u32) -> u32 {
+    return x * 3 + 1;
+}; // (a name own.wgsl has too)
+Rows := struct { n: u32, rows: [3]Vec(4, u32) };
+
+// what the texts do, on the CPU and on the GPU
+sum := proc(a: u32, b: u32) -> u32 {
+    return a + b;
+};
+sum_gpu := proc(a: u32, b: u32) -> u32 {
+    return gpu.wgsl("let a = %[b]; let b = %[a]; %[sum] = a + b", .{ .a = a, .b = b }, struct { sum: u32 }).sum;
+};
+twice := proc(x: u32) -> u32 {
+    return x * 2 + 5;
+};
+twice_gpu := proc(x: u32) -> u32 {
+    return gpu.wgsl("for (var i = 0; i < %[n]; i++) { if i == 1 { break; } %[x] += %[x]; } %[x] += %[five];", .{ .x = x, .n = 3, .five = 5 }, struct { x: u32 }).x;
+};
+work := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    x := data[i]*;
+    o := i * 8;
+    out[o]* = sum(x, hash(x)) + twice(x % 100);
+    m := Turned{ .a = x, .b = [i, 7] };
+    s := Pair{ .a = m.b.x + 1, .b = [m.a, m.b.y] };
+    out[o + 1]* = s.a + s.b.x * 3 + s.b.y;
+    r := Rows{ .n = 4, .rows = [[1, 2, 3, i], [4, 5, 6, x % 50], [i, i, i, i]] };
+    t: u32 = 0;
+    for w: in r.rows mut& {
+        t += w*.sum();
+        w*.x = t;
+    }
+    out[o + 2]* = t + r.rows[0].x + r.rows[1].x * 2 + r.rows[2].x * 3;
+    n: u32 = 9;
+    n += 1;
+    out[o + 3]* = n + (x % 10) * 7;
+    k := x % 3;
+    v: Vec(3, u32) = [1, 2, 3];
+    v[k] += 10;
+    out[o + 4]* = v.x + v.y * 100 + v.z * 10000;
+    out[o + 5]* = i + 1;
+    y := (x + 1 if x % 2 == 0 else 0) + sum(1, 2) if i % 3 > 0 else 4;
+    out[o + 6]* = y;
+    out[o + 7]* = data[(i + 1) % 64]* + 1;
+};
+work_gpu := proc(i: u32, data: *[]u32, out: *mut []u32) {
+    x := gpu.wgsl("%[x] = %[data][%[i]];", .{ .data = data, .i = i }, struct { x: u32 }).x;
+    o := i * 8;
+    gpu.wgsl("%[out][%[o]] = %[v];", .{ .out = out, .o = o, .v = sum_gpu(x, hash(x)) + twice_gpu(x % 100) });
+    s := swapped(Turned{ .a = x, .b = [i, 7] });
+    out[o + 1]* = s.a + s.b.x * 3 + s.b.y;
+    r := Rows{ .n = 4, .rows = [[1, 2, 3, i], [4, 5, 6, x % 50], [i, i, i, i]] };
+    t := row_sum(r.rows mut&);
+    out[o + 2]* = t + r.rows[0].x + r.rows[1].x * 2 + r.rows[2].x * 3;
+    n: u32 = 9;
+    bump(n mut&);
+    out[o + 3]* = n + loop_(x % 10);
+    k := x % 3;
+    v: Vec(3, u32) = [1, 2, 3];
+    gpu.wgsl("%[at] += 10u;", .{ .at = v[k] mut& });
+    out[o + 4]* = v.x + v.y * 100 + v.z * 10000;
+    // an item of a buffer, and a struct made of the outputs
+    all := gpu.wgsl("%[a] = %[i] + 1u; %[b] = vec2u(%[i]);", .{ .i = i }, struct { a: u32, b: Vec(2, u32) });
+    gpu.wgsl("%[one] = %[a];", .{ .one = out[o + 5], .a = all.a });
+    y := (x + 1 if x % 2 == 0 else 0) + sum_gpu(1, 2) if i % 3 > 0 and gpu.wgsl("%[ok] = %[i] >= 0;", .{ .i = i }, struct { ok: bool }).ok else 4;
+    out[o + 6]* = y;
+    out[o + 7]* = gpu.wgsl("%[y] = %[p] + 1u;", .{ .p = data[(i + 1) % 64] }, struct { y: u32 }).y;
+};
+k := proc.kernel(16)(data: *[]u32, out: *mut []u32, at: gpu.Ids) {
+    work_gpu(at.global.x, data, out);
+};
+
+run := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    try h.check(s, device, "own WGSL"&, k, work);
+    return .ok;
+};

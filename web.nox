@@ -577,7 +577,7 @@ extent := proc(e: gpu.Extent3D) -> GPUExtent3D {
 // ------------------------------------------------------------ waiting
 
 // An answer gpu.js gives once a promise is kept: `word` 0 until then, then
-// DONE or FAILED; `value` the number of the object that came with it.
+// DONE or FAILED (2); `value` the number of the object that came with it.
 Wait := struct {
     word: Word = .{ .raw = 0 },
     value: u32 = 0,
@@ -586,7 +586,6 @@ Wait := struct {
 };
 
 DONE: u32 = 1;
-FAILED: u32 = 2;
 WAITS := 256;
 
 static waits: [WAITS]Wait = [Wait{ }].repeat(WAITS);

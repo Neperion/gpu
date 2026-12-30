@@ -103,6 +103,9 @@ export {
     barrier,
     storage_barrier,
     texture_barrier,
+    Uniform,
+    group_load,
+    wgsl,
     Texture1d,
     Texture2d,
     Texture2dArray,
@@ -281,6 +284,9 @@ Ids := builtin.gpu.Ids;
 barrier := builtin.gpu.barrier;
 storage_barrier := builtin.gpu.storage_barrier;
 texture_barrier := builtin.gpu.texture_barrier;
+Uniform := builtin.gpu.Uniform;
+group_load := builtin.gpu.group_load;
+wgsl := builtin.gpu.wgsl;
 
 // Subgroups (`Feature.subgroups`; lib/builtin/gpu.nox says what each does).
 SubgroupIds := builtin.gpu.SubgroupIds;

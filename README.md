@@ -77,10 +77,19 @@ device.queue.submit([encoder.finish()]&);
 ```
 
 - `*[]T` and `*T` are read-only storage buffers, `*mut []T` and `*mut T`
-  ones the kernel writes. `bind_ranges` takes parts of buffers.
+  ones the kernel writes. `*gpu.Uniform(T)` is a uniform buffer (made with
+  `.uniform = true`), quicker to read on many cards. `bind_ranges` takes
+  parts of buffers.
 - `static.group tile: [64]f32;` at the top level is workgroup memory,
   `gpu.barrier()` and `gpu.storage_barrier()` make the workgroup wait, and
   `std.atomic.Value(u32)` in a buffer works from many invocations.
+  `gpu.group_load(p)` waits and gives all of them the same value.
+  `static.thread depth: u32 = 0;` is a variable of each invocation's own.
+- WGSL of your own goes into a kernel the way assembly goes into a
+  program: `gpu.wgsl("%[sum] = %[a] + %[b];", .{ .a = a, .b = b }, struct {
+  sum: u32 }).sum` in a procedure, and `gpu.wgsl(builtin.read_file(
+  "noise.wgsl"));` at the top level for a file of functions, which
+  `extern simplex: proc(p: Vec(3, f32)) -> f32;` declares.
 - A kernel calls other procedures, `std.math` and `std.math.vec` among
   them, and they can be the CPU's too. What a GPU can't do (text, `u64`,
   recursion) is a compile error. The language reference's "GPU kernels"
@@ -801,6 +810,7 @@ export can give the page a GPU object as it is: `extern device := proc()
 |---|---|
 | `tests/compute.nox` | a compute shader, a buffer read back |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
+| `tests/kernel_cases.nox` | what goes wrong easily between Nox and WGSL, each on the GPU and on the CPU (`tests/kernels/`): the order things are worked out in, std.math, memory of an invocation and of a workgroup, uniform buffers, pointers in structs, WGSL of the program's own |
 | `tests/kernel_textures.nox` | each kind of texture read, sampled and written by kernels in Nox (mipmaps, arrays, cubes, 3D, depth, multisampled, storage formats), reads outside them, and the checks reported |
 | `tests/subgroups.nox` | what a kernel's subgroups and a triangle's pixels share (sums, bits, votes, shuffles, quads), against the same worked out on the CPU |
 | `tests/shaders.nox` | vertex and fragment shaders in Nox: every kind of value from vertex buffers and on to the pixel, textures sampled without a level and in a vertex shader, two colors and a depth as results, discarded pixels, front and back, samples, a render bundle, and the checks of both reported |
@@ -870,3 +880,4 @@ node tests/page/example.mjs NOX/lib/js/nox.js ../media     # examples/web, after
   or of an array in a struct (write the whole vector, or a copy of the
   array), and a `switch` on a variable that its cases set, as in a state
   machine (write `switch state | 0u`). A kernel in Nox does so.
+- Chrome takes a constant `-0.0` in a shader for `0.0` (WGSL allows that).
