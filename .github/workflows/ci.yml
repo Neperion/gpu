@@ -49,5 +49,7 @@ jobs:
           (cd warp && 7z x -y w.zip > /dev/null && ls -la build/native/bin/x64)
           for k in 0 5 6; do echo "== system's warp $k"; timeout 10 ./probe.exe $k 2>&1 | grep "mask\|submitted\|done" || true; done
           cp warp/build/native/bin/x64/d3d10warp.dll .
+          powershell -Command "Get-ItemProperty HKLM:/SOFTWARE/Microsoft/Windows/CurrentVersion/AppModelUnlock" || true
+          (timeout 10 ./probe.exe 5 > /dev/null 2>&1 &) ; sleep 4; powershell -Command "(Get-Process probe).Modules | Where-Object { \$_.ModuleName -match 'warp|dxc|d3d12' } | Format-List ModuleName,FileName,FileVersion" || true; sleep 7
           for k in 0 1 2 3 4 5 6 7 8 9 10 11; do echo "== new warp $k"; timeout 10 ./probe.exe $k 2>&1 | grep "mask\|submitted\|done" || true; done
           for f in kernels kernels_debug; do echo "== $f"; timeout 300 ./$f.exe 2>&1 | tail -5 || true; done
