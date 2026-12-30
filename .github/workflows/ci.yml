@@ -1,191 +1,8 @@
-name: CI
+name: Which part of a kernel WARP hangs on (never merge)
 on:
   push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-
+    branches: [claude/try-warp-7y3nuj]
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    env:
-      # Mesa's lavapipe: Vulkan on the processor
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: gpu
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/media
-          path: media
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/nox
-          path: nox
-      - id: nox
-        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        id: nox-cache
-        with:
-          path: nox/bin
-          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
-      - name: Build Nox
-        if: steps.nox-cache.outputs.cache-hit != 'true'
-        run: cd nox && sh bootstrap/build.sh
-      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
-      - name: Packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev
-      - name: Packages for Windows and a page
-        if: runner.arch == 'X64'
-        run: |
-          sudo apt-get install -y gcc-mingw-w64-x86-64 clang lld
-          # compiler-rt for wasm32 of the clang that `clang` runs (the runner's may be newer than Ubuntu's)
-          v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
-          sudo apt-get install -y libclang-rt-$v-dev-wasm32
-      - name: Tests (lavapipe)
-        working-directory: gpu
-        run: |
-          nox run tests/compute.nox
-          nox run tests/buffers.nox
-          nox run tests/readme.nox
-          nox run tests/leaks.nox
-          nox run tests/refused.nox
-          nox run tests/kernels.nox
-          nox run -O fast tests/kernels.nox
-          nox run tests/kernel_cases.nox
-          nox run -O fast tests/kernel_cases.nox
-          nox run tests/kernel_textures.nox
-          nox run -O fast tests/kernel_textures.nox
-          nox run tests/shaders.nox
-          nox run -O fast tests/shaders.nox
-          nox run tests/subgroups.nox
-          nox run -O fast tests/subgroups.nox
-          nox run tests/render.nox
-          nox run tests/timer.nox
-          nox run tests/pipelines.nox
-          nox run tests/errors.nox
-          nox run tests/external.nox
-          nox run tests/threads.nox
-          nox run tests/layout.nox
-          nox run tests/reload.nox
-          nox run tests/newer.nox
-          nox run tests/upload.nox
-          nox run tests/bundles.nox
-          nox run tests/arrays.nox
-          xvfb-run -a nox run tests/slow_frame.nox
-          nox build tools/shader_time.nox -o /tmp/shader_time
-          /tmp/shader_time tests/compute.wgsl tests/timer.wgsl
-          /tmp/shader_time --parallel tests/compute.wgsl tests/timer.wgsl
-          nox run -O fast tools/kernel_time.nox -- --rounds 2
-          nox build tools/wgsl_check.nox -o /tmp/wgsl_check
-          /tmp/wgsl_check tests/compute.wgsl tests/timer.wgsl tests/layout.wgsl
-      - name: Quality bar (docs/reference/libraries.md in Nox)
-        if: runner.arch == 'X64' && hashFiles('nox/tools/library.nox') != ''
-        working-directory: gpu
-        run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target wasm32-freestanding
-      - name: Build for Windows and a page
-        if: runner.arch == 'X64'
-        working-directory: gpu
-        run: |
-          nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
-          nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
-          nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
-          nox build examples/window.nox --target wasm32-freestanding -o /tmp/window.wasm --js /tmp/window.js
-          mkdir /tmp/pages
-          cp ../nox/lib/js/nox.js /tmp/pages
-          for t in compute buffers kernels kernel_cases kernel_textures shaders subgroups render timer surface pipelines errors layout newer upload bundles arrays external; do
-            nox build --target wasm32-freestanding tests/$t.nox -o /tmp/pages/$t.wasm --js /tmp/pages/$t.js
-          done
-      - name: Tests in a page (Chrome and Firefox)
-        if: runner.arch == 'X64'
-        working-directory: gpu
-        run: |
-          export PATH="$CHROMEWEBDRIVER:$GECKOWEBDRIVER:$PATH"
-          node tests/page/browser.mjs chrome /tmp/pages/nox.js /tmp/pages/*.wasm
-          node tests/page/browser.mjs firefox /tmp/pages/nox.js /tmp/pages/*.wasm
-      - uses: actions/upload-artifact@v4   # for Safari, below
-        if: runner.arch == 'X64'
-        with:
-          name: pages
-          path: /tmp/pages
-          retention-days: 1
-
-  safari:
-    needs: test
-    runs-on: macos-26   # Safari has WebGPU from macOS 26 on
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: pages
-          path: /tmp/pages
-      - name: Tests in a page (Safari)
-        run: |
-          sudo safaridriver --enable
-          # in a virtual machine Safari has a graphics card only when asked
-          defaults write -g WebKitAllowWebGPUOnVMs -bool true
-          # not the bundles: on many of GitHub's Macs, Apple's driver for virtual
-          # machines hangs on Metal's indirect command buffers (without a browser
-          # too), which Safari makes them from, and then runs nothing more
-          rm /tmp/pages/bundles.wasm
-          node tests/page/browser.mjs safari /tmp/pages/nox.js /tmp/pages/*.wasm
-
-  macos:
-    runs-on: macos-15   # Apple silicon, its GPU (Metal) through Apple's virtual machine
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: gpu
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/media
-          path: media
-      - uses: actions/checkout@v4
-        with:
-          repository: Neperion/nox
-          path: nox
-      - id: nox
-        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        id: nox-cache
-        with:
-          path: nox/bin
-          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
-      - name: Build Nox
-        if: steps.nox-cache.outputs.cache-hit != 'true'
-        run: cd nox && sh bootstrap/build.sh --from seed
-      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
-      - name: Tests (Metal)
-        working-directory: gpu
-        run: |
-          failed=
-          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
-            echo "== $t"
-            nox run tests/$t.nox || failed="$failed $t"
-          done
-          for t in kernels kernel_cases kernel_textures shaders subgroups; do
-            echo "== $t -O fast"
-            nox run -O fast tests/$t.nox || failed="$failed $t-fast"
-          done
-          nox build tools/shader_time.nox -o /tmp/shader_time && /tmp/shader_time tests/compute.wgsl tests/timer.wgsl || failed="$failed shader_time"
-          # some as programs for Intel Macs, which Rosetta runs
-          for t in compute render kernels shaders; do
-            echo "== $t (x86-64)"
-            nox run --target x86_64-macos tests/$t.nox || failed="$failed $t-x86_64"
-          done
-          # a window for 100 frames (stopped after a minute)
-          for target in aarch64 x86_64; do
-            nox build --target $target-macos examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window-$target"
-          done
-          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
-
   windows:
     runs-on: windows-latest   # Direct3D 12 on the processor (WARP): the machine has no graphics card
     steps:
@@ -220,17 +37,12 @@ jobs:
         if: steps.nox-cache.outputs.cache-hit != 'true'
         shell: cmd
         run: cd nox && call bootstrap\build.cmd --from seed
-      - name: Tests (Direct3D 12)
+      - name: Pieces
         working-directory: gpu
         shell: bash
         run: |
-          failed=
-          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
-            echo "== $t"
-            timeout 300 nox run tests/$t.nox || failed="$failed $t"
-          done
-          for t in kernels kernel_cases kernel_textures shaders subgroups; do
-            echo "== $t -O fast"
-            timeout 300 nox run -O fast tests/$t.nox || failed="$failed $t-fast"
-          done
-          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+          nox build -O fast tests/probe.nox -o probe.exe
+          for k in 0 1 2 3 4 5 6 7 8; do echo "== dxc $k"; timeout 20 ./probe.exe $k || echo "exit $?"; done
+          mkdir nodxc && cp probe.exe wgpu_native.dll nodxc/ 2>/dev/null || cp probe.exe nodxc/
+          export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v "Windows Kits" | paste -sd:)
+          for k in 0 1 2 3 4 5 6 7 8; do echo "== fxc $k"; (cd nodxc && timeout 30 ./probe.exe $k || echo "exit $?"); done
