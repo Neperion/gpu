@@ -88,6 +88,7 @@ jobs:
         if: runner.arch == 'X64'
         working-directory: gpu
         run: |
+          (cd ../media && nox fetch)    # the packages media imports, for the window
           nox build tests/compute.nox --target x86_64-windows -o /tmp/compute.exe
           nox build tools/shader_time.nox --target x86_64-windows -o /tmp/shader_time.exe
           nox build examples/window.nox --target x86_64-windows -o /tmp/window.exe
@@ -174,7 +175,8 @@ jobs:
             echo "== $t (x86-64)"
             nox run --target x86_64-macos tests/$t.nox || failed="$failed $t-x86_64"
           done
-          # a window for 100 frames (stopped after a minute)
+          # a window for 100 frames (stopped after a minute); media's own packages first
+          (cd ../media && nox fetch)
           for target in aarch64 x86_64; do
             nox build --target $target-macos examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window-$target"
           done
