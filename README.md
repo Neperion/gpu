@@ -477,6 +477,10 @@ kernels written in Nox are told by the library. A texture that one group
 binds both as a read-only storage texture and as an ordinary one loses the
 Direct3D 12 device (wgpu 31 still does it): bind it one way.
 
+Without a graphics card, Direct3D 12 runs shaders on the processor (WARP,
+"Microsoft Basic Render Driver"). Its `tanh` goes on rising past 1: it gives
+1.1 for 8.75.
+
 ### Windows
 
 `instance.surface(window)` takes a `std.WindowHandle` (xcb, Xlib, Wayland,
