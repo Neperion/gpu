@@ -1,9 +1,10 @@
 // Getting data onto the GPU in one call: buffers made with their bytes,
 // textures with their texels, and mipmaps made by the GPU itself.
 // gpu.nox's methods (`Device.buffer_with`, `Device.texture_with`,
-// `gpu.Mipmaps`) are these.
+// `CommandEncoder.upload`, `gpu.Mipmaps`) are these.
 std := import("std.nox");
 using std.prelude;
+builtin := import("builtin");
 gpu := import("gpu.nox");
 
 export {
@@ -12,6 +13,8 @@ export {
     mip_levels,
     buffer_with,
     texture_with,
+    Pool,
+    Uploads,
     Mipmaps,
 }
 
@@ -61,6 +64,238 @@ texture_with := proc(device: gpu.Device, d: gpu.TextureDescriptor, texels: *[]u8
     whole := gpu.Extent3D{ .width = across * block.width, .height = down * block.height, .depth = layers };
     device.queue.write_texture(.{ .texture = texture }, texels, .{ .bytes_per_row = across * block.bytes, .rows_per_image = down }, whole);
     return texture;
+};
+
+// ------------------------------------------------------------ what an encoder uploads
+
+// `CommandEncoder.upload` cuts pieces off a large buffer, one after the
+// other, and writes them into the program's own copy of it, which goes to
+// the GPU in one write when the encoder finishes. Once the commands are
+// submitted, the buffer and its copy are for the next encoder: the queue
+// does writes and submits in order, so there is no waiting for the GPU,
+// and no ring with a part for each frame under way.
+
+// Where a piece may start: a buffer is bound from a multiple of 256 bytes
+// on (WebGPU's `min_uniform_buffer_offset_alignment`, at most).
+STEP := 256;
+Step := struct { bytes: align(256) [STEP]u8 };
+
+// A buffer has at least so many steps, and is made larger than it has to be
+// up to so many: 64 KB and 4 MB.
+SMALLEST := 256;
+AHEAD := 16384;
+
+// Memory that no encoder used while this many were submitted is let go of.
+PATIENCE := 240;
+
+// Debug and safe builds never use a buffer again: it is destroyed once its
+// commands are submitted, so that the GPU's checks tell of a late use (for
+// which its handle stays a while: `Pool.spent`).
+KEEPS := builtin.mode != .debug and builtin.mode != .safe;
+
+// A buffer and what it is to hold.
+Chunk := struct {
+    buffer: ?gpu.Buffer(u8) = null,
+    memory: *mut []Step,
+    used: usize = 0,                     // steps taken
+    turn: u64 = 0,                       // when it was last given back (`Pool.turn`)
+};
+
+Chunk.drop := proc(self: Self) {
+    if self.buffer? => b: {
+        b.destroy();
+        b.drop();
+    }
+    std.heap.allocator.free(self.memory);
+};
+
+// What one encoder has uploaded: used by one thread at a time, as the
+// encoder is.
+Uploads := struct {
+    pool: *mut Pool,
+    chunks: List(Chunk) = .{ },
+    next: ?*mut Uploads = null,          // in `Pool.idle`
+};
+
+Spent := struct { buffer: gpu.Buffer(u8), turn: u64 };
+
+// A device's memory for uploads that no encoder has at the moment.
+Pool := struct {
+    device: gpu.Device = undefined,
+    lock: std.atomic.SpinLock = .{ },
+    free: List(Chunk) = .{ },
+    spent: List(Spent) = .{ },
+    idle: ?*mut Uploads = null,
+    turn: u64 = 0,                       // how many encoders with uploads were submitted
+    // how many steps one encoder took at most: of the last `PATIENCE`
+    // ones, and of those before them
+    most: usize = 0,
+    most_before: usize = 0,
+};
+
+NO_MEMORY := "gpu: no memory for uploads";
+
+// A new device's; `Adapter.device` says whose.
+Pool.new := proc() -> *mut Self {
+    this := std.heap.allocator.create(Self).ok orelse std.panic(NO_MEMORY);
+    this* = .{ };
+    return this;
+};
+
+Pool.drop := proc(this: *mut Self) {
+    a := std.heap.allocator;
+    for c: in this*.free.elems {
+        c*.drop();
+    }
+    this*.free mut&.drop(a);
+    for b: in this*.spent.elems {
+        b*.buffer.drop();
+    }
+    this*.spent mut&.drop(a);
+    while this*.idle? => u: {
+        this*.idle = u*.next;
+        u*.chunks mut&.drop(a);
+        a.destroy(u);
+    }
+    a.destroy(this);
+};
+
+// Only one thread at a time from here to `leave`.
+Pool.enter := proc(this: *mut Self) {
+    if builtin.target.os != .freestanding {
+        this*.lock mut&.lock();
+    }
+};
+
+// Lets the next thread in.
+Pool.leave := proc(this: *mut Self) {
+    if builtin.target.os != .freestanding {
+        this*.lock mut&.unlock();
+    }
+};
+
+// The uploads of a new encoder.
+Pool.encoder := proc(this: *mut Self) -> *mut Uploads {
+    this.enter();
+    defer this.leave();
+    if this*.idle? => u: {
+        this*.idle = u*.next;
+        u*.next = null;
+        return u;
+    }
+    u := std.heap.allocator.create(Uploads).ok orelse std.panic(NO_MEMORY);
+    u* = .{ .pool = this };
+    return u;
+};
+
+// Memory for `need` steps or more: as much as one encoder took lately (up to
+// `AHEAD`), so that a frame soon finds all of its own in one buffer.
+Pool.take := proc(this: *mut Self, need: usize) -> Chunk {
+    this.enter();
+    defer this.leave();
+    want := std.math.max(need, std.math.min(std.math.max(this*.most, this*.most_before), AHEAD));
+    for c: in this*.free.elems, i: usize in 0.. {
+        if c*.memory.len >= want {
+            chunk := this*.free mut&.swap_remove(i);
+            chunk.used = 0;
+            return chunk;
+        }
+    }
+    len: usize = SMALLEST;
+    while len < want {
+        len *= 2;
+    }
+    memory := std.heap.allocator.alloc(Step, len).ok orelse std.panic(NO_MEMORY);
+    return .{ .memory = memory };
+};
+
+// Room for `len` bytes: the buffer, where in it, and where to write them.
+Uploads.room := proc(this: *mut Self, len: usize) -> (gpu.Buffer(u8), usize, *mut []u8) {
+    steps := (len + STEP - 1) / STEP;
+    chunks := this*.chunks mut&;
+    left: usize = 0;
+    need := steps;
+    if chunks.last()? => c: {
+        left = c.memory.len - c.used;
+        need = std.math.max(steps, std.math.min(2 * c.memory.len, AHEAD));
+    }
+    if chunks*.elems.len == 0 or left < steps {
+        chunk := this*.pool.take(need);
+        if chunk.buffer == null {
+            chunk.buffer = this*.pool*.device.buffer(u8, .{
+                .label = "encoder.upload (good until the encoder is submitted)"&,
+                .len = chunk.memory.len * STEP,
+                .usage = .{ .vertex = true, .index = true, .uniform = true, .storage = true, .indirect = true, .copy_src = true, .copy_dst = true },
+            });
+        }
+        if chunks.append(std.heap.allocator, chunk) != .ok {
+            std.panic(NO_MEMORY);
+        }
+    }
+    chunk := chunks*.elems[chunks*.elems.len - 1];
+    at := chunk*.used * STEP;
+    chunk*.used += steps;
+    return (chunk*.buffer?, at, std.mem.mut_bytes_of(chunk*.memory)[at..at + len]);
+};
+
+// What was uploaded goes to the GPU, before what is submitted next.
+Uploads.send := proc(this: *Self) {
+    for c: in this*.chunks.elems {
+        if c*.used > 0 {
+            this*.pool*.device.queue.write(c*.buffer?, 0, std.mem.bytes_of(c*.memory[..c*.used]));
+        }
+    }
+};
+
+// Its commands are with the queue: the memory is for the next encoder.
+Uploads.submitted := proc(this: *mut Self) {
+    pool := this*.pool;
+    pool.enter();
+    defer pool.leave();
+    if this*.chunks.elems.len > 0 {
+        pool*.turn += 1;
+        used: usize = 0;
+        for c: in this*.chunks.elems {
+            used += c*.used;
+            chunk := c*;
+            chunk.turn = pool*.turn;
+            if !KEEPS {
+                buffer := chunk.buffer?;
+                buffer.destroy();
+                chunk.buffer = null;
+                if pool*.spent mut&.append(std.heap.allocator, .{ .buffer = buffer, .turn = pool*.turn }) != .ok {
+                    std.panic(NO_MEMORY);
+                }
+            }
+            if pool*.free mut&.append(std.heap.allocator, chunk) != .ok {
+                std.panic(NO_MEMORY);
+            }
+        }
+        this*.chunks mut&.clear();
+        pool*.most = std.math.max(pool*.most, used);
+        if pool*.turn % PATIENCE == 0 {
+            pool*.most_before = pool*.most;
+            pool*.most = 0;
+        }
+        i: usize = 0;
+        while i < pool*.free.elems.len {
+            if pool*.turn - pool*.free.elems[i]*.turn > PATIENCE {
+                pool*.free mut&.swap_remove(i).drop();
+            } else {
+                i += 1;
+            }
+        }
+        i = 0;
+        while i < pool*.spent.elems.len {
+            if pool*.turn - pool*.spent.elems[i]*.turn > PATIENCE {
+                pool*.spent mut&.swap_remove(i).buffer.drop();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    this*.next = pool*.idle;
+    pool*.idle = this;
 };
 
 // Draws each mip level of a texture from the one above it, filtered

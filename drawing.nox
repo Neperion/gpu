@@ -336,12 +336,7 @@ with P: type, V: type, F: type, X: type {
         pass.set_bind_group(1, groups.fragment);
         if X.kind == .tuple {
             for f: in X.fields, slot: u32 in 0.. {
-                if f.value_type.has.field("from") {
-                    range := f.get(vertices);
-                    pass.set_vertex_buffer(slot, range.buffer, range.from, range.len);
-                } else {
-                    pass.set_vertex_buffer(slot, f.get(vertices));
-                }
+                pass.set_vertex_buffer(slot, f.get(vertices));
             }
         }
     };

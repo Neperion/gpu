@@ -1,5 +1,5 @@
 // Indices of a type the GPU can't read.
-// error: 'set_index_buffer' can't be used with T = u8: an index buffer holds
+// error: 'set_index_buffer' can't be used with G = Buffer(u8): an index buffer holds
 std := import("std.nox");
 using std.prelude;
 gpu := import("../../gpu.nox");

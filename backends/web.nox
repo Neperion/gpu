@@ -1176,7 +1176,9 @@ device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescript
 
 module_for := proc(d: Device, module: *mut gpu.ShaderModule, wgsl: ?gpu.ShaderPart) -> ?gpu.ShaderModule {
     part := wgsl? orelse return null;
-    module* = (gpu.Device{ .raw = d, .queue = std.mem.zeroes(gpu.Queue) }).shader(part.name, part.wgsl);
+    device: gpu.Device = undefined;      // (all that `shader` needs of it is the handle)
+    device.raw = d;
+    module* = device.shader(part.name, part.wgsl);
     return module*;
 };
 

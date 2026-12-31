@@ -1644,7 +1644,8 @@ Job.keep := proc(this: *mut Self) {
     }
 };
 Job.make := proc(this: *mut Self) {
-    device := gpu.Device{ .raw = this*.device, .queue = .{ .raw = null } };
+    device: gpu.Device = undefined;      // (all that a job needs of it is the handle)
+    device.raw = this*.device;
     slot := this*.slot;
     wanted := waits[slot].taken&.load(.acquire) != ABANDONED;     // (else dropped before its turn came)
     value: usize = 0;

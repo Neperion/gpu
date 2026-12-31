@@ -227,7 +227,7 @@ with K: type, X: type {
         entries: [bindings_of(K) + 2]gpu.BindGroupEntry = undefined;
         if X.kind == .pointer {
             for b: in items, k: u32 in 0.. {
-                entries[k] = entry_of(k, b*);
+                entries[k] = gpu.BindGroupEntry.buffer(k, b*);
             }
         } else if X.kind == .tuple {
             for f: in X.fields, k: u32 in 0.. {
@@ -238,7 +238,7 @@ with K: type, X: type {
                 } else if f.value_type == gpu.ExternalTexture {
                     entries[k] = gpu.BindGroupEntry.external(k, f.get(items));
                 } else {
-                    entries[k] = entry_of(k, f.get(items));
+                    entries[k] = gpu.BindGroupEntry.buffer(k, f.get(items));
                 }
             }
         }
@@ -264,17 +264,6 @@ with K: type, X: type, N: type {
         pass.run(self, group, groups_for(usize.from(x), self.size[0]), groups_for(usize.from(y), self.size[1]), groups_for(usize.from(z), self.size[2]));
         pass.end();
         device.queue.submit([encoder.finish()]&);
-    };
-}
-
-with G: type {
-    // A buffer, or a part of one, at `binding`.
-    entry_of := proc(binding: u32, b: G) -> gpu.BindGroupEntry {
-        if G.has.field("from") {
-            return gpu.BindGroupEntry.buffer(binding, b.buffer, b.from, b.len);
-        } else {
-            return gpu.BindGroupEntry.buffer(binding, b);
-        }
     };
 }
 
