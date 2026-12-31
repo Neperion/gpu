@@ -305,6 +305,7 @@ static instance_on_xlib: [8]bool = [false].repeat(8);      // made for a window 
 static devices: [32]Device = [null].repeat(32);
 static device_backends: [32]gpu.Backend = undefined;
 static device_makers: [32]u32 = undefined;       // each card's maker, by PCI id
+static device_allocators: [32]std.mem.Allocator = undefined;     // `DeviceOptions.allocator`, for what error scopes catch
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
 static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
 static tables: std.atomic.SpinLock = .{ };
@@ -789,6 +790,7 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     }
     tables mut&.unlock();
     index := place? orelse std.panic("gpu: more than 32 devices");
+    device_allocators[index] = options*.allocator;
     device_error_counts[index] mut&.store(0, .relaxed);
     lost_states[index] mut&.store(NOT_LOST, .relaxed);
     desc := std.mem.zeroes(w.WGPUDeviceDescriptor);
@@ -894,7 +896,7 @@ Scope := struct {
     device: usize,                   // its place in `devices`
     kind: gpu.ErrorKind,             // what it catches
     caught: ?gpu.ErrorKind = null,   // the first error it caught
-    text: ?*mut []u8 = null,         // and its text (std.heap.allocator's)
+    text: ?*mut []u8 = null,         // and its text (the device's allocator's)
 };
 
 SCOPES := 64;
@@ -926,7 +928,7 @@ scope_catch := proc(device: usize, kind: gpu.ErrorKind, message: *str) -> bool {
         if sc*.device == device and sc*.kind == kind {
             if sc*.caught == null {
                 sc*.caught = kind;
-                switch std.heap.allocator.alloc(u8, message.len) {
+                switch device_allocators[device].alloc(u8, message.len) {
                     .ok => copy: do {
                         std.mem.copy(copy, message[..]);
                         sc*.text = copy;
@@ -957,7 +959,7 @@ scope_pop := proc(device: usize, message: *mut []u8) -> ?gpu.DeviceError {
             out: *str = ""&;
             if sc.text? => t: {
                 out = put(message, at mut&, (*str).from(t[..]));
-                std.heap.allocator.free(t);
+                device_allocators[device].free(t);
             }
             return gpu.DeviceError{ .kind = kind, .message = out };
         }
@@ -1027,14 +1029,18 @@ device_errors := proc(d: Device) -> u32 {
     return device_error_counts[i]&.load(.relaxed);
 };
 
+LEAST := gpu.Limits{ };
+
 limits_from := proc(l: *w.WGPULimits, native: *w.WGPUNativeLimits) -> gpu.Limits {
-    return .{
+    limits := gpu.Limits{
         .max_texture_dimension_1d = l*.maxTextureDimension1D,
         .max_texture_dimension_2d = l*.maxTextureDimension2D,
         .max_texture_dimension_3d = l*.maxTextureDimension3D,
         .max_texture_array_layers = l*.maxTextureArrayLayers,
         .max_bind_groups = l*.maxBindGroups,
-        .max_bind_groups_plus_vertex_buffers = l*.maxBindGroupsPlusVertexBuffers,
+        // (wgpu-native v29 leaves this one and the next to last at 0: it has
+        // no such limit)
+        .max_bind_groups_plus_vertex_buffers = std.math.max(l*.maxBindGroupsPlusVertexBuffers, LEAST.max_bind_groups_plus_vertex_buffers),
         .max_bindings_per_bind_group = l*.maxBindingsPerBindGroup,
         .max_dynamic_uniform_buffers_per_pipeline_layout = l*.maxDynamicUniformBuffersPerPipelineLayout,
         .max_dynamic_storage_buffers_per_pipeline_layout = l*.maxDynamicStorageBuffersPerPipelineLayout,
@@ -1051,7 +1057,7 @@ limits_from := proc(l: *w.WGPULimits, native: *w.WGPUNativeLimits) -> gpu.Limits
         .max_buffer_size = l*.maxBufferSize,
         .max_vertex_attributes = l*.maxVertexAttributes,
         .max_vertex_buffer_array_stride = l*.maxVertexBufferArrayStride,
-        .max_inter_stage_shader_variables = l*.maxInterStageShaderVariables,
+        .max_inter_stage_shader_variables = std.math.max(l*.maxInterStageShaderVariables, LEAST.max_inter_stage_shader_variables),
         .max_color_attachments = l*.maxColorAttachments,
         .max_color_attachment_bytes_per_sample = l*.maxColorAttachmentBytesPerSample,
         .max_compute_workgroup_storage_size = l*.maxComputeWorkgroupStorageSize,
@@ -1063,6 +1069,12 @@ limits_from := proc(l: *w.WGPULimits, native: *w.WGPUNativeLimits) -> gpu.Limits
         .max_immediate_size = native*.maxImmediateSize,
         .max_binding_array_elements_per_shader_stage = native*.maxBindingArrayElementsPerShaderStage,
     };
+    // An adapter without a limit says the largest number there is, which
+    // wgpu-native would take for "not given" when it is asked for.
+    for f: in gpu.Limits.fields {
+        f.set(limits mut&, std.math.min(f.get(limits), f.value_type.max - 1));
+    }
+    return limits;
 };
 
 limits_to := proc(l: *gpu.Limits) -> w.WGPULimits {
@@ -1431,14 +1443,13 @@ pipeline_layout_drop := proc(l: PipelineLayout) {
     w.wgpuPipelineLayoutRelease(l);
 };
 
-device_bind_group := proc(d: Device, label: *str, layout: BindGroupLayout, entries: *[]gpu.BindGroupEntry) -> BindGroup {
+device_bind_group := proc(a: std.mem.Allocator, d: Device, label: *str, layout: BindGroupLayout, entries: *[]gpu.BindGroupEntry) -> BindGroup {
     out: [ENTRIES]w.WGPUBindGroupEntry;
     arrays: [ENTRIES]w.WGPUBindGroupEntryExtras;
     if entries.len > ENTRIES {
         std.panic("gpu: more than 64 entries in a bind group");
     }
     // the raw handles of binding arrays, all in one list
-    a := std.heap.allocator;
     total: usize = 0;
     for e: in entries {
         switch e*.resource {
@@ -1536,6 +1547,7 @@ compute_pipeline_drop := proc(p: ComputePipeline) {
 // pipelines. A thread ends when nothing is left to make.
 Job := struct {
     device: Device,
+    a: std.mem.Allocator,                // the device's, which may be gone by the time a thread gets here
     slot: u32,                           // where its pipeline is awaited
     what: What,
     // WGSL that is still to be made a module of, for the descriptor's
@@ -1554,19 +1566,20 @@ static makers: usize = 0;                // the threads at work
 static jobs: std.atomic.SpinLock = .{ }; // guards these three
 MOST_MAKERS := 8;
 
-device_compute_pipeline_start := proc(d: Device, desc: gpu.ComputePipelineDescriptor, wgsl: ?gpu.ShaderPart) -> u32 {
-    return start(d, .{ .compute = desc }, .compute, wgsl, null);
+device_compute_pipeline_start := proc(device: gpu.Device, desc: gpu.ComputePipelineDescriptor, wgsl: ?gpu.ShaderPart) -> u32 {
+    return start(device, .{ .compute = desc }, .compute, wgsl, null);
 };
 
-device_render_pipeline_start := proc(d: Device, desc: gpu.RenderPipelineDescriptor, vertex: ?gpu.ShaderPart, fragment: ?gpu.ShaderPart) -> u32 {
-    return start(d, .{ .render = desc }, .render, vertex, fragment);
+device_render_pipeline_start := proc(device: gpu.Device, desc: gpu.RenderPipelineDescriptor, vertex: ?gpu.ShaderPart, fragment: ?gpu.ShaderPart) -> u32 {
+    return start(device, .{ .render = desc }, .render, vertex, fragment);
 };
 
-start := proc(d: Device, what: What, kind: Kind, first: ?gpu.ShaderPart, second: ?gpu.ShaderPart) -> u32 {
+start := proc(device: gpu.Device, what: What, kind: Kind, first: ?gpu.ShaderPart, second: ?gpu.ShaderPart) -> u32 {
     slot := take_wait();
     waits[slot].kind = kind;
-    job := std.heap.allocator.create(Job).ok orelse std.panic(NO_MEMORY);
-    job* = .{ .device = d, .slot = slot, .what = what, .first = first, .second = second, .memory = std.heap.ArenaAllocator.new(std.heap.allocator) };
+    a := device.allocator();
+    job := a.create(Job).ok orelse std.panic(NO_MEMORY);
+    job* = .{ .device = device.raw, .a = a, .slot = slot, .what = what, .first = first, .second = second, .memory = std.heap.ArenaAllocator.new(a) };
     job.keep();
     // (this thread keeps two of the processor's for the program and its frames)
     most := std.math.clamp(std.thread.cpu_count(), 3, MOST_MAKERS + 2) - 2;
@@ -1583,7 +1596,7 @@ start := proc(d: Device, what: What, kind: Kind, first: ?gpu.ShaderPart, second:
     }
     jobs mut&.unlock();
     if one_more {
-        switch std.thread.Thread.spawn(std.heap.allocator, make_pipelines, ()) {
+        switch std.thread.Thread.spawn(a, make_pipelines, ()) {
             .ok => t: do { t.detach() }
             .err do { make_pipelines() }     // (no thread to be had: made here)
         }
@@ -1644,15 +1657,13 @@ Job.keep := proc(this: *mut Self) {
     }
 };
 Job.make := proc(this: *mut Self) {
-    device: gpu.Device = undefined;      // (all that a job needs of it is the handle)
-    device.raw = this*.device;
     slot := this*.slot;
     wanted := waits[slot].taken&.load(.acquire) != ABANDONED;     // (else dropped before its turn came)
     value: usize = 0;
     switch this*.what {
         .compute mut& => d: do {
             if wanted {
-                make_module(device, d*.module mut&, this*.first);
+                this.make_module(d*.module mut&, this*.first);
                 value = usize.from(device_compute_pipeline(this*.device, d));
             }
             drop_layout(d*.layout);
@@ -1660,9 +1671,9 @@ Job.make := proc(this: *mut Self) {
         }
         .render mut& => d: do {
             if wanted {
-                make_module(device, d*.vertex.module mut&, this*.first);
+                this.make_module(d*.vertex.module mut&, this*.first);
                 if d*.fragment? mut& => f: {
-                    make_module(device, f*.module mut&, this*.second);
+                    this.make_module(f*.module mut&, this*.second);
                 }
                 value = usize.from(device_render_pipeline(this*.device, d));
             }
@@ -1675,7 +1686,8 @@ Job.make := proc(this: *mut Self) {
     }
     w.wgpuDeviceRelease(this*.device);
     this*.memory mut&.drop();
-    std.heap.allocator.destroy(this);
+    a := this*.a;
+    a.destroy(this);
     answer(user_of(slot), value != 0, value);
 };
 
@@ -1717,9 +1729,9 @@ drop_layout := proc(layout: ?gpu.PipelineLayout) {
     }
 };
 
-make_module := proc(device: gpu.Device, module: *mut gpu.ShaderModule, wgsl: ?gpu.ShaderPart) {
+Job.make_module := proc(this: *Self, module: *mut gpu.ShaderModule, wgsl: ?gpu.ShaderPart) {
     if wgsl? => part: {
-        module* = device.shader(part.name, part.wgsl);
+        module* = gpu.shader_of(this*.a, this*.device, part.name, [part]&);
     }
 };
 

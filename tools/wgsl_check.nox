@@ -40,15 +40,7 @@ main := proc() -> Result(gpu.Error) {
     defer instance.drop();
     adapter := try instance.adapter(s, .{ });
     defer adapter.drop();
-    features: List(gpu.Feature) = .{ };
-    for v: in gpu.Feature.variants {
-        f: gpu.Feature = undefined;
-        v.set(f mut&, ());
-        if adapter.has(f) {
-            _ = features mut&.append(a, f);
-        }
-    }
-    device := try adapter.device(s, .{ .label = "wgsl_check"&, .features = features.elems, .limits = adapter.limits() });
+    device := try adapter.device(s, .{ .label = "wgsl_check"& });
     defer device.drop();
 
     modules: usize = 0;

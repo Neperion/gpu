@@ -260,7 +260,7 @@ main := proc() -> Result(gpu.Error) {
         println("skipped: the adapter can't time passes");
         return .ok;
     }
-    device := try adapter.device(s, .{ .label = "kernel_time"&, .features = [gpu.Feature{ .timestamp_query }]& });
+    device := try adapter.device(s, .{ .label = "kernel_time"& });
     defer device.drop();
     name: [256]u8 = undefined;
     println(f"{adapter.name(name mut&[..])} ({adapter.backend().tag_name()}), built with -O {builtin.mode.tag_name()}, {rounds} rounds");

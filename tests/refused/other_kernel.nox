@@ -1,0 +1,19 @@
+// A second kernel that takes its buffers the other way round.
+// error: the second kernel, for devices that can't run the first, must take the same buffers, textures and samplers, in the same order
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+fast := proc.kernel(1)(out: *mut []u32, step: *f32, sub: gpu.SubgroupIds) {
+    out[sub.index]* = u32.from(step*);
+};
+
+plain := proc.kernel(1)(step: *f32, out: *mut []u32, id: gpu.Ids) {
+    out[id.global.x]* = u32.from(step*);
+};
+
+made := proc(device: gpu.Device) {
+    device.kernel(fast, plain).drop();
+};
+
+main := proc() { };

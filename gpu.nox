@@ -270,6 +270,7 @@ export {
     DebugCall,
     ShaderSource,
     WholeMessage,
+    shader_of,
     // the backend itself: `gpu.backend.w` is webgpu.h on the desktop
     backend,
     is_web,
@@ -655,8 +656,8 @@ QueryType := union { occlusion:, timestamp:, pipeline_statistics: };    // the l
 // What a window's alpha does: nothing, or let what is behind show through
 // (colours already multiplied by it).
 AlphaMode := union { opaque:, premultiplied: };
-// What a device can have beyond plain WebGPU. Ask `Adapter.has`, then name it
-// in `DeviceOptions.features`.
+// What a device can have beyond plain WebGPU. It has all that its GPU does,
+// without being asked: `Device.has` says which.
 Feature := union {
     depth_clip_control:,
     depth32float_stencil8:,
@@ -697,9 +698,9 @@ Feature := union {
     // more number types in WGSL
     shader_f64:,                         // f64
     shader_int64:,                       // i64, u64 (not their atomics)
-    // a vertex shader may write to storage buffers and textures. A debug or
-    // safe build asks for it by itself where the adapter has it: the checks
-    // of vertex shaders in Nox write down what failed (`kernel_fault`)
+    // a vertex shader may write to storage buffers and textures. The checks
+    // of vertex shaders in Nox write down what failed with it (`kernel_fault`),
+    // so a debug or safe build's `.plain` device has it too
     vertex_writable_storage:,
 };
 
@@ -909,31 +910,96 @@ Adapter.info := proc(self: Self, buffer: *mut []u8) -> AdapterInfo {
     return impl.adapter_info(self.raw, buffer);
 };
 
-// The most the adapter allows (ask for them in `DeviceOptions.limits`).
+// The most the adapter allows, which is what its devices allow.
 Adapter.limits := proc(self: Self) -> Limits {
     return impl.adapter_limits(self.raw);
 };
 
-// Whether the adapter can do `feature`. A device only has the ones it is made
-// with (`DeviceOptions.features`).
+// Whether the adapter can do `feature`, and so its devices.
 Adapter.has := proc(self: Self, feature: Feature) -> bool {
     return impl.adapter_has(self.raw, feature);
 };
 
-// What a device is made with. A feature or limit that the adapter lacks gives
-// `.no_device`: ask `Adapter.has` and `Adapter.limits` first.
+// What a device is made with. It has every feature and the highest limits
+// of its GPU, whatever is said here: there is nothing to ask for, and
+// `Device.has` and `Device.limits` say what it got.
 DeviceOptions := struct {
     label: *str = ""&,
+    // what the program can't do without: where the GPU lacks some of it,
+    // there is no device, and a line says what is missing
     features: *[]Feature = std.mem.empty(Feature),
-    limits: ?Limits = null,              // null: WebGPU's defaults; `adapter.limits()`: all the adapter has
+    limits: ?Limits = null,
+    // nothing but `features` and `limits` (WebGPU's own where null): how the
+    // program runs on a GPU that has no more than that
+    plain: bool = false,
+    // for what gpu keeps in the program's memory: what `upload` wrote,
+    // shaders' names and errors, a `Timer`'s times. The threads that share
+    // the device use it at the same time, and so do those that make
+    // pipelines in the background
+    allocator: std.mem.Allocator = std.heap.allocator,
 };
 
 // A device of the adapter, or `.no_device` when it lacks what `options` asks
 // for.
 Adapter.device := proc(self: Self, s: std.Stream, options: DeviceOptions) -> Result(Error, Device) {
+    if self.lacks(options&) {
+        return .no_device;
+    }
+    if options.plain {
+        return self.open(s, options);
+    }
+    all: [Feature.variants.len]Feature = undefined;
+    n: usize = 0;
+    for v: in Feature.variants {
+        v.set(all[n] mut&, ());
+        if self.has(all[n]) {
+            n += 1;
+        }
+    }
+    full := options;
+    full.features = all&[0..n];
+    full.limits = self.limits();
+    switch self.open(s, full) {
+        .ok => device: do { return device }
+        .err => e: do {
+            if e != .no_device {
+                return e;
+            }
+        }
+    }
+    // (a driver that promises more than it gives)
+    eprintln("gpu: trying again with only what the program asked for");
+    return self.open(s, options);
+};
+
+// Whether the adapter lacks something the program can't do without, which
+// is printed. Internal.
+Adapter.lacks := proc(self: Self, options: *DeviceOptions) -> bool {
+    lacks := false;
+    for f: in options*.features {
+        if !self.has(f*) {
+            eprintln(f"gpu: no device: this GPU doesn't have `.{f*.tag_name()}`, which the program asks for");
+            lacks = true;
+        }
+    }
+    if options*.limits? => wanted: {
+        most := self.limits();
+        for f: in Limits.fields {
+            (needs:, has:) = (u64.from(f.get(wanted)), u64.from(f.get(most)));
+            if has > needs if f.name&.starts_with("min_"&) else has < needs {
+                eprintln(f"gpu: no device: this GPU's `{f.name}` is {has}, and the program asks for {needs}");
+                lacks = true;
+            }
+        }
+    }
+    return lacks;
+};
+
+// A device with what `options` says and nothing else. Internal.
+Adapter.open := proc(self: Self, s: std.Stream, options: DeviceOptions) -> Result(Error, Device) {
     switch impl.adapter_device(self.raw, s, options&) {
         .ok => raw: do {
-            device := Device{ .raw = raw, .queue = .{ .raw = impl.device_queue(raw) }, .uploads = upload.Pool.new() };
+            device := Device{ .raw = raw, .queue = .{ .raw = impl.device_queue(raw) }, .uploads = upload.Pool.new(options.allocator) };
             device.uploads*.device = device;
             return device;
         }
@@ -941,8 +1007,8 @@ Adapter.device := proc(self: Self, s: std.Stream, options: DeviceOptions) -> Res
     }
 };
 
-// WebGPU's limits, by its names. `Limits.default()` is what every device
-// has at least.
+// WebGPU's limits, by its names. `Limits.default()` is what every WebGPU
+// device has at least.
 Limits := struct {
     max_texture_dimension_1d: u32 = 8192,
     max_texture_dimension_2d: u32 = 8192,
@@ -975,9 +1041,7 @@ Limits := struct {
     max_compute_workgroup_size_y: u32 = 256,
     max_compute_workgroup_size_z: u32 = 64,
     max_compute_workgroups_per_dimension: u32 = 65535,
-    // bytes of `var<immediate>` data: 0 asks for none (a page's devices
-    // all have some; the desktop's need `.immediates`)
-    max_immediate_size: u32 = 0,
+    max_immediate_size: u32 = 0,         // bytes of `var<immediate>` data (0 without `.immediates`)
     max_binding_array_elements_per_shader_stage: u32 = 0,   // the desktop's: slots of all binding arrays a stage sees (0: none)
 };
 
@@ -1021,14 +1085,20 @@ Device.drop := proc(self: Self) {
     impl.device_drop(self.raw);
 };
 
-// What the device was given.
+// The most the device allows.
 Device.limits := proc(self: Self) -> Limits {
     return impl.device_limits(self.raw);
 };
 
-// Whether the device was made with `feature`.
+// Whether the device has `feature`: it does when its GPU does (but see
+// `DeviceOptions.plain`).
 Device.has := proc(self: Self, feature: Feature) -> bool {
     return impl.device_has(self.raw, feature);
+};
+
+// The allocator it was made with (`DeviceOptions.allocator`).
+Device.allocator := proc(self: Self) -> std.mem.Allocator {
+    return self.uploads*.a;
 };
 
 // How many errors the GPU reported so far that no error scope caught
@@ -1677,8 +1747,13 @@ ShaderPart := struct { name: *str, wgsl: *str };
 //       gpu.ShaderPart{ .name = "shaders/lighting.wgsl"&, .wgsl = LIGHTING& },
 //   ]&);
 Device.shader_parts := proc(self: Self, label: *str, parts: *[]ShaderPart) -> ShaderModule {
-    source := ShaderSource.new(label, parts);
-    a := std.heap.allocator;
+    return shader_of(self.allocator(), self.raw, label, parts);
+};
+
+// The same with only a device's handle, for the threads that make pipelines
+// (the program may have dropped the device meanwhile). Internal.
+shader_of := proc(a: std.mem.Allocator, device: impl.Device, label: *str, parts: *[]ShaderPart) -> ShaderModule {
+    source := ShaderSource.new(a, label, parts);
     text: std.List(u8) = .{ };
     defer text mut&.drop(a);
     for p: in parts, i: usize in 0.. {
@@ -1691,7 +1766,7 @@ Device.shader_parts := proc(self: Self, label: *str, parts: *[]ShaderPart) -> Sh
         }
     }
     wgsl := (*str).from(text.elems) if parts.len != 1 else parts[0]*.wgsl;
-    return .{ .raw = impl.device_shader(self.raw, label, wgsl, source), .source = source };
+    return .{ .raw = impl.device_shader(device, label, wgsl, source), .source = source };
 };
 
 ShaderModule.drop := proc(self: Self) {
@@ -1887,6 +1962,7 @@ ShaderSource := struct {
     lines: [*]u32,                       // the line each part begins on, from 1
     offsets: [*]u64,                     // and its first byte
     block: *mut []u8,
+    a: std.mem.Allocator,
     error: *mut []u8 = std.mem.empty(u8),  // the desktop's: its message line, once there is one
 };
 
@@ -1901,13 +1977,13 @@ WholeMessage := struct {
 };
 
 // The record of `parts`, with copies of their names. Internal.
-ShaderSource.new := proc(label: *str, parts: *[]ShaderPart) -> *mut Self {
+ShaderSource.new := proc(a: std.mem.Allocator, label: *str, parts: *[]ShaderPart) -> *mut Self {
     n := parts.len;
     bytes: usize = Self.size + n * (8 + 16 + 4) + label.len;
     for p: in parts {
         bytes += p*.name.len;
     }
-    block := std.heap.allocator.alloc(u8, bytes + 16).ok orelse std.panic("gpu: no memory for a shader's names");
+    block := a.alloc(u8, bytes + 16).ok orelse std.panic("gpu: no memory for a shader's names");
     base := usize.from(block.ptr);
     at := (base + Self.size + 7) / 8 * 8;
     names := ([*mut]*str).from(at);
@@ -1940,16 +2016,17 @@ ShaderSource.new := proc(label: *str, parts: *[]ShaderPart) -> *mut Self {
         }
     }
     source := (*mut Self).from(base);
-    source* = .{ .label = copy(label, at mut&), .count = n, .names = names, .lines = lines, .offsets = offsets, .block = block };
+    source* = .{ .label = copy(label, at mut&), .count = n, .names = names, .lines = lines, .offsets = offsets, .block = block, .a = a };
     return source;
 };
 
 // Frees the record and its message. Internal.
 ShaderSource.free := proc(this: *mut Self) {
+    a := this*.a;
     if this*.error.len > 0 {
-        std.heap.allocator.free(this*.error);
+        a.free(this*.error);
     }
-    std.heap.allocator.free(this*.block);
+    a.free(this*.block);
 };
 
 // The byte where character `column` (from 1) of line `line` (from 1) of
@@ -1982,7 +2059,7 @@ chars_on := proc(text: *str, at: usize, n: u32) -> usize {
 // `messages`, and prints it as a compiler would: its part, line and
 // column, the line, and marks under what it is about.
 ShaderSource.keep_error := proc(this: *mut Self, wgsl: *str, m: WholeMessage) {
-    a := std.heap.allocator;
+    a := this*.a;
     offset: usize = 0;
     length: usize = 0;
     if m.line > 0 {
@@ -2244,7 +2321,7 @@ BindGroup := struct { raw: impl.BindGroup };
 
 // A group with something at every binding of `layout`.
 Device.bind_group := proc(self: Self, label: *str, layout: BindGroupLayout, entries: *[]BindGroupEntry) -> BindGroup {
-    return .{ .raw = impl.device_bind_group(self.raw, label, layout.raw, entries) };
+    return .{ .raw = impl.device_bind_group(self.allocator(), self.raw, label, layout.raw, entries) };
 };
 
 BindGroup.drop := proc(self: Self) {
@@ -2267,8 +2344,21 @@ BindGroup.drop := proc(self: Self) {
 //
 // The compiler writes it as WGSL, with a debug or safe build's checks
 // (`kernel_fault`).
-Device.kernel := proc(self: Self, k: compl) -> Kernel(k.type) {
-    return kernels.kernel(self, k);
+//
+// A kernel can use what only some GPUs have (subgroups, `f16`, a workgroup
+// of 1,024), with another that works on the same bindings in its place on
+// the others:
+//
+//   sums := device.kernel(sums_by_subgroups, sums_plain);
+Device.kernel := proc(self: Self, k: compl, otherwise: compl = ()) -> Kernel(k.type) {
+    return kernels.kernel(self, k, otherwise);
+};
+
+// Whether the device has what kernel `k` needs: its features, its bindings,
+// the size of its workgroups (but not how much memory those share, which
+// only the GPU's compiler knows).
+Device.can_run := proc(self: Self, k: compl) -> bool {
+    return kernels.can_run(self, k);
 };
 
 // `kernel` without waiting, as `compute_pipeline_start` (its WGSL is
@@ -2277,8 +2367,8 @@ Device.kernel := proc(self: Self, k: compl) -> Kernel(k.type) {
 //   sums_coming := device.kernel_start(sums);
 //   light_coming := device.kernel_start(light);
 //   sums_kernel := try sums_coming.await(s);      // both are being made meanwhile
-Device.kernel_start := proc(self: Self, k: compl) -> PendingKernel(k.type) {
-    return kernels.kernel_start(self, k);
+Device.kernel_start := proc(self: Self, k: compl, otherwise: compl = ()) -> PendingKernel(k.type) {
+    return kernels.kernel_start(self, k, otherwise);
 };
 
 // The first check that failed in a kernel or shader written in Nox (an index
@@ -2307,14 +2397,23 @@ Device.kernel_fault := proc(self: Self, s: std.Stream) -> Result(Error, ?KernelF
 //
 // The fragment shader takes what the vertex shader returns. The compiler
 // writes both as WGSL, with a debug or safe build's checks (`kernel_fault`).
-Device.drawing := proc(self: Self, vertex: compl, fragment: compl, options: DrawingOptions) -> Drawing(vertex.type, fragment.type) {
-    return drawings.drawing(self, vertex, fragment, options);
+//
+// `otherwise` is a fragment shader for the devices that lack something
+// `fragment` needs, as for `kernel`.
+Device.drawing := proc(self: Self, vertex: compl, fragment: compl, options: DrawingOptions, otherwise: compl = ()) -> Drawing(vertex.type, fragment.type) {
+    return drawings.drawing(self, vertex, fragment, options, otherwise);
+};
+
+// Whether the device has what a vertex or fragment shader needs, as
+// `can_run` for a kernel.
+Device.can_draw := proc(self: Self, shader: compl) -> bool {
+    return drawings.can_draw(self, shader);
 };
 
 // `drawing` without waiting, as `kernel_start`. What `options` points to is
 // the caller's again at once.
-Device.drawing_start := proc(self: Self, vertex: compl, fragment: compl, options: DrawingOptions) -> PendingDrawing(vertex.type, fragment.type) {
-    return drawings.drawing_start(self, vertex, fragment, options);
+Device.drawing_start := proc(self: Self, vertex: compl, fragment: compl, options: DrawingOptions, otherwise: compl = ()) -> PendingDrawing(vertex.type, fragment.type) {
+    return drawings.drawing_start(self, vertex, fragment, options, otherwise);
 };
 
 // ------------------------------------------------------------ pipelines
@@ -2500,12 +2599,12 @@ RenderPipeline.bind_group_layout := proc(self: Self, index: u32) -> BindGroupLay
 //   a := try a_coming.await(s);         // both are being made meanwhile
 //   b := try b_coming.await(s);
 Device.compute_pipeline_start := proc(self: Self, d: ComputePipelineDescriptor) -> PendingCompute {
-    return .{ .slot = impl.device_compute_pipeline_start(self.raw, d, null) };
+    return .{ .slot = impl.device_compute_pipeline_start(self, d, null) };
 };
 
 // `render_pipeline` without waiting, as `compute_pipeline_start`.
 Device.render_pipeline_start := proc(self: Self, d: RenderPipelineDescriptor) -> PendingRender {
-    return .{ .slot = impl.device_render_pipeline_start(self.raw, d, null, null) };
+    return .{ .slot = impl.device_render_pipeline_start(self, d, null, null) };
 };
 
 // A pipeline on its way: `is_done()`, `await(s)`, `poll()` and `abandon()`
@@ -3257,6 +3356,7 @@ Surface.present := proc(self: Self) {
 // that many of them, and gives `Timer.new` a larger number of `frames`.
 // Passes there is no room for run untimed, and `missed()` counts them.
 Timer := struct {
+    a: std.mem.Allocator,                // the device's
     device: Device,
     set: QuerySet,
     resolved: Buffer(u64),
@@ -3294,7 +3394,7 @@ Timer.new := proc(device: Device, options: TimerOptions = .{ }) -> ?Self {
     if frames == 0 or spans == 0 or frames * spans > 2048 {
         panic(f"gpu: a timer of {frames} frames of {spans} spans: `frames * spans` goes from 1 to 2048");
     }
-    a := std.heap.allocator;
+    a := device.allocator();
     stamps := spans * 2;
     stride := (stamps + 31) / 32 * 32;           // (where WebGPU can resolve to)
     all := a.alloc(TimerFrame, frames).ok orelse panic("gpu: no memory for a timer");
@@ -3302,6 +3402,7 @@ Timer.new := proc(device: Device, options: TimerOptions = .{ }) -> ?Self {
         f* = .{ .readback = device.buffer(u64, .{ .label = "timer read back"&, .len = stamps, .usage = .{ .map_read = true, .copy_dst = true } }) };
     }
     return Self{
+        .a = a,
         .device = device,
         .set = device.query_set(.{ .label = "timer"&, .kind = .timestamp, .count = u32.from(spans * 2 * frames) }),
         .resolved = device.buffer(u64, .{ .label = "timer resolved"&, .len = stride * frames, .usage = .{ .query_resolve = true, .copy_src = true } }),
@@ -3315,7 +3416,7 @@ Timer.new := proc(device: Device, options: TimerOptions = .{ }) -> ?Self {
 };
 
 Timer.drop := proc(this: *mut Self) {
-    a := std.heap.allocator;
+    a := this*.a;
     for f: in this*.frames {
         if f*.mapping? => pending: {
             pending.abandon();
@@ -3431,7 +3532,7 @@ Timer.add := proc(this: *mut Self, label: *str, ms: f64) {
             return;
         }
     }
-    a := std.heap.allocator;
+    a := this*.a;
     kept := this*.seen mut&.append(a, label) == .ok and this*.sums mut&.append(a, ms) == .ok and this*.samples mut&.append(a, 1) == .ok;
     if !kept {
         panic("gpu: no memory for a timer");

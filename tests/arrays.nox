@@ -70,30 +70,7 @@ main := proc() -> Result(gpu.Error) {
     textures := adapter.has(.texture_binding_array) and adapter.has(.sampled_texture_and_storage_buffer_array_non_uniform_indexing);
     buffers := adapter.has(.buffer_binding_array) and adapter.has(.storage_resource_binding_array);
     wide := adapter.has(.shader_int64) and adapter.has(.shader_f64);
-    wanted: [7]gpu.Feature = undefined;
-    n: usize = 0;
-    if textures {
-        wanted[n] = .texture_binding_array;
-        n += 1;
-        wanted[n] = .sampled_texture_and_storage_buffer_array_non_uniform_indexing;
-        n += 1;
-    }
-    if buffers {
-        wanted[n] = .buffer_binding_array;
-        n += 1;
-        wanted[n] = .storage_resource_binding_array;
-        n += 1;
-    }
-    if wide {
-        wanted[n] = .shader_int64;
-        n += 1;
-        wanted[n] = .shader_f64;
-        n += 1;
-    }
-    // binding arrays need room for their slots: the adapter's limit
-    limits := gpu.Limits{ };
-    limits.max_binding_array_elements_per_shader_stage = adapter.limits().max_binding_array_elements_per_shader_stage;
-    device := try adapter.device(s, .{ .label = "arrays"&, .features = wanted&[0..n], .limits = limits });
+    device := try adapter.device(s, .{ .label = "arrays"& });
     defer device.drop();
     out := device.buffer(u32, .{ .len = 4, .usage = .{ .storage = true, .copy_src = true } });
     defer out.drop();

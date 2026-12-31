@@ -214,17 +214,16 @@ The invocations of a kernel that the GPU runs in step, a subgroup, can add
 up, compare and swap what each has without memory in between
 (`gpu.subgroup_add(x)`, `gpu.subgroup_shuffle(x, n)`, `gpu.quad_swap_x(x)`,
 ...; the language reference's "GPU kernels" has them all, and
-`tests/subgroups.nox` uses each). The device must be asked for it, where the
-adapter has it:
+`tests/subgroups.nox` uses each). Not every GPU has them, so name a plain
+kernel for the others:
 
 ```nox
-if adapter.has(.subgroups) {
-    device := try adapter.device(s, .{ .features = [gpu.Feature{ .subgroups }]& });
-}
+sums := device.kernel(sums_by_subgroups, sums_plain);
 ```
 
-wgpu-native has subgroups on Vulkan and Metal, and on Direct3D 12 only with
-Microsoft's `dxcompiler.dll`.
+"What only some GPUs have" below says more. wgpu-native has subgroups on
+Vulkan and Metal, and on Direct3D 12 only with Microsoft's
+`dxcompiler.dll`.
 
 In debug and safe builds a kernel keeps Nox's checks. An invocation whose
 index is out of bounds, or whose integers overflow, writes nothing more,
@@ -247,7 +246,7 @@ if (try device.kernel_fault(s))? => fault: {
 
 Asking waits for the GPU, so do it now and then, not after every pass.
 The checks use one storage buffer more (binding N, after the kernel's own;
-WebGPU's default limit is 8 for a shader). `-O fast` has neither.
+some GPUs allow a shader only 8). `-O fast` has neither.
 
 `builtin.gpu.kernel(move).wgsl` is the shader's text, to read or to use
 with `device.shader` yourself.
@@ -308,9 +307,39 @@ src/quads.nox:9:18: index out of bounds in vertex shader 'place' (vertex 2, inst
 ```
 
 A page's vertex shaders can't write to a buffer, so there such a triangle
-is missing without a word. On the desktop, debug and safe builds ask for a
-device whose shaders can (`Feature.vertex_writable_storage`) where there is
-one.
+is missing without a word. On the desktop it is told where the GPU has
+`Feature.vertex_writable_storage`.
+
+### What only some GPUs have
+
+A device has every feature and the highest limits of its GPU: there is
+nothing to ask for. `device.has(.shader_f16)` and `device.limits()` say what
+it got.
+
+```nox
+// 16-bit floats where the GPU has them, a workgroup of 1,024 where it can:
+// the first kernel. The second one everywhere else
+blur := device.kernel(blur_by_halves, blur_plain);
+group := blur.bind((photo_view, out));             // the same, whichever it is
+```
+
+- The two take the same buffers, textures and samplers in the same order;
+  the compiler refuses others. Their ids, workgroup sizes and code are
+  their own.
+- `kernel_start` takes a second kernel too, and `drawing` and
+  `drawing_start` a second fragment shader, after the options.
+- `device.can_run(kernel)` and `device.can_draw(shader)` say it as an
+  answer, for a program that would rather do something else.
+- Without a second one, a kernel that the device can't run is an error of
+  the GPU's, and a line says why: ``gpu: kernel 'sums' needs `.subgroups`,
+  which this device doesn't have``.
+- **Your GPU probably has more than your users' have.** `.plain = true` in
+  the device's options gives one with WebGPU's own limits and no features,
+  to try the program as it runs there.
+- What the program can't do without goes in the options too: `.features =
+  [gpu.Feature{ .texture_compression_bc }]&`, `.limits`. Where the GPU
+  lacks it there is no device (`.no_device`), and a line names what is
+  missing.
 
 ### Compute shaders in WGSL
 
@@ -686,10 +715,8 @@ adapter := try instance.adapter(s, .{ .feature_level = .compatibility });   // o
 if instance.has_wgsl("pointer_composite_access"&) { ... }                   // WGSL's `requires` names
 
 // immediates: a few bytes a shader reads as `var<immediate> push: Push;`,
-// set per dispatch or draw, without a buffer
-limits := gpu.Limits.default();
-limits.max_immediate_size = adapter.limits().max_immediate_size;
-device := try adapter.device(s, .{ .features = [gpu.Feature{ .immediates }]&, .limits = limits });
+// set per dispatch or draw, without a buffer (`device.has(.immediates)`,
+// `device.limits().max_immediate_size` bytes of them)
 layout := device.pipeline_layout("push"&, groups&, 8);                     // 8 bytes of immediates
 pass.set_immediates(0, std.mem.as_bytes(numbers&));
 
@@ -705,10 +732,9 @@ New features: `.core_features_and_limits`, `.texture_formats_tier1`,
 `.subgroup_size_control`, `.immediates`, and
 `.texture_compression_unaligned`, which allows compressed textures of any
 size, not only whole blocks: a 5x5 BC1 picture without padding it to 8x8.
-`device.texture_with` writes such a texture up to its blocks' edge. On the desktop (wgpu-native
-v29) immediates need the feature and a `max_immediate_size`; a page has
-them wherever WGSL has `immediate_address_space`, and the same shader
-works in both without `requires`. wgpu-native has no swizzles, no
+`device.texture_with` writes such a texture up to its blocks' edge. A page
+has immediates wherever WGSL has `immediate_address_space`, and the same
+shader works there and on the desktop without `requires`. wgpu-native has no swizzles, no
 subgroup size control, no unaligned compressed textures, and makes
 transient textures ordinary ones;
 `has_wgsl` there answers from the list naga takes.
@@ -771,7 +797,7 @@ device.queue.submit([encoder.finish()]&);
 - It is good until its encoder is submitted. Then the memory is for the
   next encoder: a frame settles on one buffer and one write, however many
   uploads it has. In debug and safe builds a late use is an error that
-  says so.
+  says so (Safari's says "Invalid CommandEncoder").
 - `(vertices:, room:) = encoder.upload_room(Vertex, 4 * count);` gives
   room to write the items in place, instead of making a list first.
 - `encoder.write(particles, 10, some)` changes a buffer that stays, in its
@@ -879,12 +905,11 @@ layout := device.bind_group_layout("materials"&, [
 group := device.bind_group("materials"&, layout, [gpu.BindGroupEntry.views(0, views&[..])]&);
 ```
 
-The device needs `.texture_binding_array` (or `.buffer_binding_array`;
-`.storage_resource_binding_array` too for storage ones),
+The GPU needs `.texture_binding_array` (or `.buffer_binding_array`;
+`.storage_resource_binding_array` too for storage ones) and
 `.sampled_texture_and_storage_buffer_array_non_uniform_indexing` to pick
-a slot per pixel or invocation, and room for the slots:
-`Limits.max_binding_array_elements_per_shader_stage` (0 unless asked for;
-`adapter.limits()` has the most). `.partially_bound_binding_array` lets a
+a slot per pixel or invocation. `device.limits()` has how many slots a
+shader can see (`max_binding_array_elements_per_shader_stage`). `.partially_bound_binding_array` lets a
 group leave slots no shader reads unset.
 
 `.shader_f64` and `.shader_int64` give WGSL `f64`, `i64` and `u64`
@@ -905,7 +930,7 @@ build script or CI can stop on them.
 ### GPU timers
 
 ```nox
-timer := gpu.Timer.new(device)? orelse ...;    // null without .timestamp_query
+timer := gpu.Timer.new(device)? orelse ...;    // null where the GPU can't
 // each frame:
 pass := encoder.compute_pass(.{ .timestamps = timer mut&.span("light"&) });
 ...
@@ -932,8 +957,8 @@ The times are in milliseconds on every card. A program that reads a query
 set by itself multiplies by `device.queue.timestamp_period()`, the
 nanoseconds of one step: 1 on a GeForce and in a page, 10 on a Radeon.
 
-The device must be asked for it: `adapter.device(s, .{ .features = [gpu.Feature{ .timestamp_query }]& })`
-(`adapter.has(.timestamp_query)` says whether it can).
+`gpu.Timer.new` gives null where the GPU can't time passes
+(`device.has(.timestamp_query)`).
 
 ## Building
 
@@ -1034,6 +1059,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/kernel_cases.nox` | what goes wrong easily between Nox and WGSL, each on the GPU and on the CPU (`tests/kernels/`): the order things are worked out in, std.math, memory of an invocation and of a workgroup, uniform buffers, pointers in structs, WGSL of the program's own |
 | `tests/kernel_textures.nox` | each kind of texture read, sampled and written by kernels in Nox (mipmaps, arrays, cubes, 3D, depth, multisampled, storage formats), reads outside them, and the checks reported |
 | `tests/subgroups.nox` | what a kernel's subgroups and a triangle's pixels share (sums, bits, votes, shuffles, quads), against the same worked out on the CPU |
+| `tests/features.nox` | a device with all of its GPU's features and limits, and a plain one, running one program: each kernel and fragment shader, or the other in its place; what is said when something is missing; no memory left behind |
 | `tests/shaders.nox` | vertex and fragment shaders in Nox: every kind of value from vertex buffers and on to the pixel, textures sampled without a level and in a vertex shader, two colors and a depth as results, discarded pixels, front and back, samples, a render bundle, and the checks of both reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
