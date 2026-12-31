@@ -50,6 +50,7 @@ round := proc(s: std.Stream, a: std.mem.Allocator, device: gpu.Device, mipmaps: 
     drawing_coming := device.drawing_start(place, shade, options);
     second := try drawing_coming.await(s);
     defer second.drop();
+    doubler.run((numbers,), SIZE);
     group := doubler.bind((numbers,));
     defer group.drop();
     groups := drawing.bind((light,), ());
@@ -140,6 +141,21 @@ round := proc(s: std.Stream, a: std.mem.Allocator, device: gpu.Device, mipmaps: 
     return .ok;
 };
 
+// What wgpu holds once nothing changes any more: a pipeline that was given up
+// on is still made, in the background, and dropped then.
+settled := proc(s: std.Stream, instance: gpu.Instance) -> gpu.Report {
+    last := instance.report()?;
+    same := 0;
+    for _ in 0..200 {
+        _ = s.sleep(10_000_000);
+        now := instance.report()?;
+        same = same + 1 if now == last else 0;
+        if same == 5 { break }
+        last = now;
+    }
+    return last;
+};
+
 main := proc() -> Result(gpu.Error) {
     if gpu.is_web {
         println("skipped: a page has no report");
@@ -163,10 +179,10 @@ main := proc() -> Result(gpu.Error) {
         try round(s, std.heap.allocator, device, mipmaps mut&);
         try device.queue.done(s);
         if i == WARM {
-            before = instance.report()?;
+            before = settled(s, instance);
         }
     }
-    after := instance.report()?;
+    after := settled(s, instance);
     if after != before {
         eprintln(f"objects were left behind:\nafter {WARM + 1} rounds: {before}\nafter {ROUNDS}: {after}");
         std.os.exit(1);

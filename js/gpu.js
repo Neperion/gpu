@@ -177,9 +177,13 @@ export class Gpu {
     }
 
     // A module's messages: WebGPU's, or the error's own text where the
-    // engine lacks getCompilationInfo.
+    // engine lacks getCompilationInfo. None when the GPU goes away before
+    // they come (Chrome: "Instance dropped", as a page closes).
     async messages_of(module, source) {
-        if (typeof module.getCompilationInfo === "function") return [...(await module.getCompilationInfo()).messages];
+        if (typeof module.getCompilationInfo === "function") {
+            const info = await module.getCompilationInfo().catch(() => null);
+            return [...(info?.messages ?? [])];
+        }
         const error = await source?.error;
         return error ? [naga_message(source.code, error.message ?? String(error))] : [];
     }

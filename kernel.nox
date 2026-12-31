@@ -17,6 +17,8 @@ export {
     FaultStage,
     fault,
     forget,
+    Look,
+    look,
     // for drawing.nox
     holds,
     Bindings,
@@ -201,9 +203,14 @@ with K: type {
 
     // How many workgroups `n` items take, one item an invocation (along x).
     Kernel(K).groups := proc(self: Self, n: usize) -> u32 {
-        return u32.from((n + self.size[0] - 1) / self.size[0]);
+        return groups_for(n, self.size[0]);
     };
 }
+
+// How many workgroups of `size` hold `n` items.
+groups_for := proc(n: usize, size: u32) -> u32 {
+    return u32.from((n + size - 1) / size);
+};
 
 with K: type, X: type {
     require(fits(K, X), "`bind` takes a tuple with an item for each parameter of the kernel or shader that is a pointer, in order: a `gpu.Buffer(T)` or a range of one for a `*[]T` or `*T`, a `gpu.TextureView` for a texture, a `gpu.Sampler` for a sampler, a `gpu.ExternalTexture` for a video's frame (`bind((view, sampler, buffer))`), or `[a, b]&` when they are buffers of one type");
@@ -236,6 +243,27 @@ with K: type, X: type {
             }
         }
         return self.group(entries mut&);
+    };
+}
+
+with K: type, X: type, N: type {
+    require(N.kind == .int, "`run` counts in items: integers, all of one type (`run((photo, out), width, height)`)");
+
+    // Runs it on `items` (as `bind` takes them) by itself, once for each of
+    // `x` items, or of `x` by `y` by `z` for a kernel over pictures and
+    // volumes: `doubler.run((numbers,), 1000)`. It doesn't wait: `Device.read`
+    // and `Device.read_texture`, which bring the result back, do. Kernels
+    // that follow each other all the time cost less in one pass
+    // (`ComputePass.run`, which counts in workgroups).
+    Kernel(K).run := proc(self: Self, items: X, x: N, y: N = 1, z: N = 1) {
+        device := self.bindings.device;
+        group := self.bind(items);
+        defer group.drop();              // (the commands keep it)
+        encoder := device.encoder();
+        pass := encoder.compute_pass();
+        pass.run(self, group, groups_for(usize.from(x), self.size[0]), groups_for(usize.from(y), self.size[1]), groups_for(usize.from(z), self.size[2]));
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
     };
 }
 
@@ -530,7 +558,8 @@ static kernels: ?*mut Known = null;
 static kernel_count: u32 = 0;
 
 // Each device's fault record, made for its first kernel or shader with checks.
-Record := struct { device: gpu.Device, buffer: gpu.Buffer(u32) };
+// `told`: `Look.tell` has printed what it says.
+Record := struct { device: gpu.Device, buffer: gpu.Buffer(u32), told: bool = false };
 static records: [32]?Record = [null].repeat(32);
 static tables: std.atomic.SpinLock = .{ };
 
@@ -640,16 +669,67 @@ write_fault := proc(this: *KernelFault, out: *mut Formatter) {
 // The first check that failed since the last call (`Device.kernel_fault`).
 fault := proc(device: gpu.Device, s: std.Stream) -> Result(gpu.Error, ?KernelFault) {
     buffer := record_of(device)? orelse return null;
-    out := device.buffer(u32, .{ .label = "kernel faults, read"&, .len = RECORD_LEN, .usage = .{ .map_read = true, .copy_dst = true } });
-    defer out.drop();
     encoder := device.encoder("kernel faults"&);
-    encoder.copy_buffer_to_buffer(buffer, 0, out, 0, RECORD_LEN);
+    copy := copy_of(buffer, device, encoder);
+    defer copy.drop();
     encoder.clear_buffer(buffer);
     device.queue.submit([encoder.finish()]&);
-    try out.map(s, .read);
+    try copy.map(s, .read);
+    set_told(device, false);
+    return said(copy);
+};
+
+// A copy of a record, once `encoder`'s commands ran.
+copy_of := proc(buffer: gpu.Buffer(u32), device: gpu.Device, encoder: gpu.CommandEncoder) -> gpu.Buffer(u32) {
+    copy := device.buffer(u32, .{ .label = "kernel faults, read"&, .len = RECORD_LEN, .usage = .{ .map_read = true, .copy_dst = true } });
+    encoder.copy_buffer_to_buffer(buffer, 0, copy, 0, RECORD_LEN);
+    return copy;
+};
+
+set_told := proc(device: gpu.Device, told: bool) {
+    lock();
+    defer unlock();
+    for r: in records mut& {
+        if r*? => found: and found.device.raw == device.raw {
+            r* = Record{ .device = device, .buffer = found.buffer, .told = told };
+        }
+    }
+};
+
+// A look at a device's fault record that nobody asked for: whoever waits for
+// the GPU anyway takes one along, so that a failed check doesn't pass in
+// silence.
+Look := struct { device: gpu.Device, copy: gpu.Buffer(u32) };
+
+// The record as it is when `encoder`'s commands run. Null when there is
+// nothing to look for: a build without checks, no kernel or shader yet, or a
+// fault told of already.
+look := proc(device: gpu.Device, encoder: gpu.CommandEncoder) -> ?Look {
+    buffer: ?gpu.Buffer(u32) = null;
+    lock();
+    for r: in records& {
+        if r*? => found: and found.device.raw == device.raw and !found.told {
+            buffer = found.buffer;
+        }
+    }
+    unlock();
+    return Look{ .device = device, .copy = copy_of(buffer? orelse return null, device, encoder) };
+};
+
+// Prints what the record says, once `copy` is mapped. It stays there for
+// `Device.kernel_fault`, and is told once until then.
+Look.tell := proc(self: Self) {
+    if said(self.copy)? => found: {
+        eprintln(f"gpu: {found&.fmt()}");
+        set_told(self.device, true);
+    }
+};
+
+// What a mapped copy of a record says.
+said := proc(copy: gpu.Buffer(u32)) -> ?KernelFault {
     words: [RECORD_LEN]u32 = undefined;
-    out.read(0, words mut&);
-    out.unmap();
+    copy.read(0, words mut&);
+    copy.unmap();
     if words[0] == 0 {
         return null;
     }

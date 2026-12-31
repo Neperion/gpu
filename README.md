@@ -40,20 +40,11 @@ double := proc.kernel(64)(numbers: *mut []u32, id: gpu.Ids) {
 
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
-    adapter := try gpu.Instance.new().adapter(s, .{ });
-    device := try adapter.device(s, .{ });
-
+    device := try gpu.Device.open(s);
     numbers := device.buffer_with("numbers"&, .{ .storage = true, .copy_src = true }, START&);
-    doubler := device.kernel(double);
-    group := doubler.bind((numbers,));                  // what its parameters are, in order
+    device.kernel(double).run((numbers,), START.len);
 
-    encoder := device.encoder();
-    pass := encoder.compute_pass();
-    pass.run(doubler, group, doubler.groups(4));        // workgroups enough for 4 numbers
-    pass.end();
-    device.queue.submit([encoder.finish()]&);
-
-    out: [4]u32 = undefined;
+    out: [START.len]u32 = undefined;
     try device.read(s, numbers, 0, out mut&);
     println(f"{out}");
     return .ok;
@@ -64,10 +55,27 @@ main := proc() -> Result(gpu.Error) {
 [wgpu-native](https://github.com/gfx-rs/wgpu-native) too, once, and links
 it (see Building).
 
-`examples/window.nox` draws in a window, which
-[media](https://github.com/Neperion/media) opens: `nox run
-examples/window.nox` in a clone of this repository. On Linux, media needs
-`libwayland-dev libxcb1-dev libasound2-dev`.
+[Everyday tasks](https://github.com/Neperion/gpu/blob/main/docs/everyday.md)
+has a whole program for each common job: a formula for a million numbers,
+their sum, a simulation, a photo changed or shown, a picture drawn into a
+file, thousands of things that move, and what to do without a graphics card.
+
+### Examples
+
+In a clone of this repository, `nox run examples/window.nox` and so on:
+
+| Example | What |
+|---|---|
+| `examples/window.nox` | the smallest program that draws in a window: a turning triangle (`examples/web/` has it in a page) |
+| `examples/scene.nox` | a lit scene: 145 boxes drawn with one call, a camera, depth, smooth edges |
+| `examples/particles.nox` | 100,000 particles that a kernel moves toward the mouse, drawn from the buffer it writes |
+| `examples/photo.nox` | a filter over a photo, from file to file, without a window: `-- photo.jpg drawing.png` |
+
+[media](https://github.com/Neperion/media) opens their windows (on Linux
+it needs `libwayland-dev libxcb1-dev libasound2-dev`), and
+[codec](https://github.com/Neperion/codec) reads and writes the photo.
+
+![A frame of examples/scene.nox: rows of boxes in many colors and heights on a grey floor, lit from one side](examples/scene.png)
 
 ## Use
 
@@ -119,7 +127,17 @@ move := proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids) {
 ```nox
 mover := device.kernel(move);
 defer mover.drop();
-group := mover.bind((particles, time));            // its buffers, in the order of its parameters
+mover.run((particles, time), COUNT);               // its buffers, in the order of its parameters
+```
+
+`run` counts in items (`run((photo, out), width, height)` for a kernel over
+a picture), sends the work off and doesn't wait: `device.read` and
+`device.read_texture`, which bring results back, do. What a frame runs
+again and again keeps its group, and shares one pass with the other
+kernels:
+
+```nox
+group := mover.bind((particles, time));
 defer group.drop();
 
 encoder := device.encoder();
@@ -208,16 +226,21 @@ Microsoft's `dxcompiler.dll`.
 
 In debug and safe builds a kernel keeps Nox's checks. An invocation whose
 index is out of bounds, or whose integers overflow, writes nothing more,
-and the program can ask:
+and the program says so, as soon as it reads something back
+(`device.read`, `device.read_texture`) or shows a few frames more
+(`gpu.Screen`):
+
+```
+gpu: src/sim.nox:12:9: index out of bounds in kernel 'move' (invocation 1000, 0, 0; 23 more failed)
+```
+
+It says the first one, once. `device.kernel_fault(s)` gives it to the
+program, for a test or a message of its own, and starts afresh:
 
 ```nox
 if (try device.kernel_fault(s))? => fault: {
     println(f"{fault&.fmt()}");
 }
-```
-
-```
-src/sim.nox:12:9: index out of bounds in kernel 'move' (invocation 1000, 0, 0; 23 more failed)
 ```
 
 Asking waits for the GPU, so do it now and then, not after every pass.
@@ -486,9 +509,43 @@ numbers in another, `corners`. With FXC all of them are right.
 
 ### Windows
 
-`instance.surface(window)` takes a `std.WindowHandle` (xcb, Xlib, Wayland,
-Win32, a Metal layer, or a page's canvas): what media's `win&.handle()`
-gives, so neither library imports the other.
+`gpu.Screen` is a window to draw in, with the device that does it. It takes
+a `std.WindowHandle` (xcb, Xlib, Wayland, Win32, a Metal layer, or a page's
+canvas): what media's `win&.handle()` gives, so neither library imports the
+other.
+
+```nox
+screen := try gpu.Screen.open(s, win&.handle(), win&.size(), .{ .depth = .depth24plus, .samples = 4 });
+boxes := screen&.drawing(place, shade);                  // a drawing that fits the window's format, depth and samples
+buffer := screen.device.buffer(Box, .{ .len = 100 });    // the device, for all else
+...
+// each frame
+if (try screen mut&.frame(win&.size()))? => frame: {
+    pass := frame.render_pass(.{ .r = 0.5, .g = 0.65, .b = 0.8 });    // the window, filled with a color
+    pass.use(boxes, groups, (corners, list));
+    pass.draw(36, 100);
+    pass.end();
+    frame.show();
+}
+```
+
+- Give `frame` the window's size each time: when it changed, the surface,
+  the depth texture and the samples are made again at that size.
+- It gives null when there is nothing to draw in now: the window is
+  minimized or hidden (it waits a hundredth of a second then, since nothing
+  else does), or the card is still busy with earlier frames. Handle the
+  window's events and ask again.
+- `.lost` says that the device is gone: open another screen and make
+  everything again, or draw another way.
+- `frame.encoder` takes copies and compute passes, `frame.view` is the
+  window's picture for passes of your own, and `frame.render_pass(null)`
+  goes on with what earlier passes of the frame drew.
+- `.instance`, `.adapter` and `.device` among the options are what
+  `Instance.new`, `instance.adapter` and `adapter.device` take: `.device =
+  .{ .features = ... }`.
+
+What it does can be written out too, for several windows on one device or
+a frame unlike this one:
 
 ```nox
 surface := try instance.surface(win&.handle());
@@ -516,13 +573,8 @@ yet: skip the frame, handle the window's events, and ask again. It comes
 after a second at most.
 
 On Linux, `gpu.Instance.new(.{ .window = win&.handle() })` lets the program
-draw in its windows with OpenGL too, on computers without a Vulkan card
+draw in its windows with OpenGL too (`Screen` does it), on computers without a Vulkan card
 (see [Backends](#backends)): OpenGL has to know the display from the start.
-
-`examples/window.nox` is a whole program (media's window, a turning
-triangle), and `examples/web/` the same program in a page.
-
-![A frame of examples/window.nox: an X11 window with a triangle, red, green and blue at its corners](examples/window.png)
 
 ### Errors
 
@@ -679,7 +731,18 @@ mipmaps mut&.make(picture);             // or .record(encoder, picture)
 
 `texture_with` writes every layer of level 0 and adds `copy_dst`;
 `TextureFormat.block()` gives the bytes per texel (per block when
-compressed). gpu has no staging ring of its own: `queue.write` and
+compressed).
+
+`read_texture` is the way back, for screenshots, tests and results: it
+waits for the GPU, and packs the rows, which copies want at multiples of
+256 bytes:
+
+```nox
+texels := try a.alloc(u8, usize.from(width * height) * 4);
+try device.read_texture(s, picture, texels);       // `picture` made with `.copy_src = true`
+```
+
+gpu has no staging ring of its own: `queue.write` and
 `queue.write_texture` already copy through wgpu's and the browser's.
 
 ### Render bundles, multi-draw, pipeline statistics
@@ -796,7 +859,8 @@ ms := timer&.mean("light"&);                   // milliseconds, over the frames 
 
 `collect` never waits: a frame whose times aren't back yet is taken at a
 later call (meanwhile the frames that would reuse its buffer go untimed).
-`timer.flush(s)` waits for all of them, for a tool or a test that stops.
+`timer.flush(s)` waits for all of them, the last frame's too, for a tool or
+a test that stops.
 
 There is room for three frames under way and 32 passes in each, where a
 frame is what one `resolve` and `collect` take. A program that sends its
@@ -868,6 +932,34 @@ page's first canvas, unless `new Gpu({ canvas })` says otherwise. An
 export can give the page a GPU object as it is: `extern device := proc()
 -> std.js.Object { return app.device.raw; }` gives the `GPUDevice`.
 
+## Speed
+
+A kernel in Nox takes as long as the same one written in WGSL by hand, and
+gives the same results (`tools/kernel_time.nox`, `-O fast`): between 0.99
+and 1.07 times as long on an RTX 4070 SUPER, with Vulkan and Direct3D 12.
+Without a graphics card (lavapipe, on four cores at 2.1 GHz):
+
+| Kernel | WGSL by hand | Nox |
+|---|---|---|
+| `attract`: 16,384 bodies, each pulled by all | 175 ms | 175 ms |
+| `blur`: 7 x 7 averages of 1,024 x 1,024 numbers | 7.4 ms | 7.4 ms |
+| `soften`: the same of a texture | 54 ms | 54 ms |
+| `scan`: running sums in workgroup memory | 45 ms | 29 ms |
+
+(Lavapipe makes less of the loop of `scan` in WGSL; a real card does not
+care.) A debug or safe build's checks cost most where a kernel does little
+but index: 1.3 to 4 times as long.
+
+On the desktop, gpu's calls cost what the C calls of wgpu-native cost that
+they stand for (`tools/call_time.nox`, `-O fast`):
+
+| Call | From C | gpu |
+|---|---|---|
+| a draw, with its bind groups | 81 ns | 79 ns |
+| 16 bytes written to a buffer | 796 ns | 790 ns |
+| a bind group made and dropped | 3.9 µs | 4.0 µs |
+| a buffer of 256 bytes made and dropped | 605 ns | 610 ns |
+
 ## Tests
 
 | Test | What |
@@ -875,6 +967,9 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/compute.nox` | a compute shader, a buffer read back |
 | `tests/buffers.nox` | typed buffers: places and counts in items, ranges in a kernel, one buffer seen as another type, copies between two, items smaller than 4 bytes |
 | `tests/readme.nox` | the program of Getting started, taken from this page, built and run as a program of yours (it runs `nox`) |
+| `tests/open.nox` | a device in one call, and kernels run by themselves over a list, a box and a picture |
+| `tests/told.nox` | checks that fail in a kernel and a vertex shader, told of without being asked about (desktop) |
+| `tests/everyday.nox` | the programs of `docs/everyday.md`, built and run as a program of yours (it runs `nox`; without a screen those with a window are only built) |
 | `tests/leaks.nox` | everything made and dropped over and over: wgpu holds as many objects after as before (desktop) |
 | `tests/refused.nox` | programs that must not compile, one for each way to mix up what buffers hold (`tests/refused/`), and what the compiler says of them (it runs `nox`) |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
@@ -884,13 +979,14 @@ export can give the page a GPU object as it is: `extern device := proc()
 | `tests/shaders.nox` | vertex and fragment shaders in Nox: every kind of value from vertex buffers and on to the pixel, textures sampled without a level and in a vertex shader, two colors and a depth as results, discarded pixels, front and back, samples, a render bundle, and the checks of both reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
+| `tests/screen.nox` | `gpu.Screen` in a hidden window or a page's canvas: depth, samples, two passes, other sizes, a minimized window, a lost device and another screen after it (skipped where no window can be made) |
 | `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, sixty pipelines and kernels for a few threads, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
 | `tests/slow_frame.nox` | a frame that keeps the GPU busy for 1.5 s, drawn in a hidden window: the frames after it come too, at worst as `.timeout`; `-- --backend NAME` (skipped where no window can be made) |
 | `tests/reload.nox` | a watched shader file changed, broken and fixed while the program runs |
 | `tests/newer.nox` | a compatibility-mode adapter, WGSL extensions, immediates set per dispatch, a swizzled view, a 5x5 BC1 texture, a transient depth attachment (each where the engine has it) |
-| `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, texel blocks |
+| `tests/upload.nox` | a buffer made with 6 bytes, a two-layer texture made with its texels, its mipmaps drawn and the smallest level checked, a texture of another width read back as it was, texel blocks |
 | `tests/bundles.nox` | a bundle played in a pass, two indirect draws in one call, a count read by the GPU, pipeline statistics of a dispatch (each where the engine has it) |
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
 | `tests/external.nox` | a page's canvas (as it is and flipped) and a VideoFrame of it copied into a texture, and the frame read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (a browser only: it needs the page's pictures from `tests/page/browser.mjs`) |
@@ -921,12 +1017,15 @@ node tests/page/example.mjs NOX/lib/js/nox.js MEDIA        # examples/web, after
 - `kernel.nox`: kernels written in Nox: their pipelines and bind groups, and what their checks report.
 - `drawing.nox`: vertex and fragment shaders written in Nox: a pipeline of the two, their groups and vertex buffers.
 - `build.nox`: wgpu-native, a release for each desktop system.
-- `examples/`: a triangle in a window or a page; its `build.nox` names gpu and media as yours would.
+- `screen.nox`: a window with its device, depth and samples, frame by frame.
+- `examples/`: see [Examples](#examples); their `build.nox` names gpu, media and codec as yours would.
+- `docs/everyday.md`: a whole program for each common job.
 - `docs/design.md`: what was chosen and why, and the tests that show it.
-- `layout.nox`, `upload.nox`: struct layout checks; buffers and textures made with their data, mipmaps.
+- `layout.nox`, `upload.nox`, `readback.nox`: struct layout checks; buffers and textures made with their data, mipmaps; textures read back.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
 - `tools/kernel_time.nox`: four kernels in Nox timed beside the same in WGSL by hand.
+- `tools/call_time.nox`: gpu's calls timed beside the C calls of wgpu-native that they stand for.
 
 ## Limits
 

@@ -61,3 +61,29 @@ doesn't wait (`map_start`, `compute_pipeline_start`), polled by the frame.
 - **The mistake elsewhere**: `glReadPixels` or a first use of a pipeline
   stops the frame for milliseconds, and nothing in the code says so.
 - **Shown by**: `tests/slow_frame.nox` and `tests/pipelines.nox`.
+
+## A window's frame is written once
+
+`gpu.Screen` holds what a program with a window needs around its drawing:
+surface, device, depth texture, samples, and what to do when there is no
+picture this frame.
+
+- **The mistake elsewhere**: WebGPU, wgpu and Vulkan leave it to each
+  program, so each copies the same 100 lines from a tutorial, most often
+  without the parts that only show on another computer: a depth texture
+  that keeps the old size after a resize, a loop that spins while the
+  window is minimized, a frame passed over on macOS because the window is
+  covered, a lost device that nothing notices. The other way, a framework
+  that owns the window and the main loop (sokol_app, macroquad), ties the
+  drawing to its windows.
+- **Here**: `Screen` takes any library's `std.WindowHandle` and the size
+  the window has now, and the program keeps its own loop. A frame is null
+  when there is nothing to draw in, and an error only when the device is
+  gone. Nothing is hidden: `render_pass` and `show` are calls the program
+  makes, and every part (`device`, `surface`, `encoder`, `view`) is there
+  for a program that needs more.
+- `screen&.drawing` fills in the window's format, samples and depth, since
+  a pipeline that differs from its pass in one of them is WebGPU's most
+  common error.
+- **Shown by**: `tests/screen.nox`, which reads the pictures back, and the
+  examples.

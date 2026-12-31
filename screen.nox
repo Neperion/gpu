@@ -1,0 +1,292 @@
+// A window to draw in, with what every program with a window needs around
+// its drawing: the device, the window's surface at the window's size, a
+// depth and a multisampled texture that grow with it, and frames that are
+// passed over while the window is hidden. gpu.nox shows it as `gpu.Screen`.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("gpu.nox");
+kernels := import("kernel.nox");
+
+export {
+    Screen,
+    ScreenOptions,
+    Frame,
+}
+
+// What a screen is opened with. The defaults draw flat pictures: ask for
+// `depth` when things stand before one another, for 4 `samples` when edges
+// should be smooth.
+ScreenOptions := struct {
+    depth: ?gpu.TextureFormat = null,    // a depth texture for each frame, of this format: `.depth24plus`
+    samples: u32 = 1,                    // 4: four samples a pixel (every card has 1 and 4)
+    present: gpu.PresentMode = .fifo,    // `SurfaceConfiguration.present`
+    alpha: gpu.AlphaMode = .opaque,      // `SurfaceConfiguration.alpha`
+    usage: gpu.TextureUsage = .{ .render_attachment = true },    // with `.copy_src` too, a frame's picture can be copied
+    instance: gpu.InstanceOptions = .{ },   // (`window` is filled in)
+    adapter: gpu.AdapterOptions = .{ },     // (`surface` is filled in)
+    device: gpu.DeviceOptions = .{ },       // features and limits
+};
+
+// A window and the device that draws in it:
+//
+//   screen := try gpu.Screen.open(s, win&.handle(), win&.size(), .{ .depth = .depth24plus });
+//   cubes := screen&.drawing(place, shade);
+//   ...
+//   // each frame
+//   if (try screen mut&.frame(win&.size()))? => frame: {
+//       pass := frame.render_pass(.{ .b = 0.2 });
+//       pass.use(cubes, groups, (corners,));
+//       pass.draw(36);
+//       pass.end();
+//       frame.show();
+//   }
+//
+// Its parts are there for all else: `device` makes buffers, textures and
+// kernels, `format` is what a pipeline of your own must draw.
+Screen := struct {
+    device: gpu.Device,
+    adapter: gpu.Adapter,
+    instance: gpu.Instance,
+    surface: gpu.Surface,
+    format: gpu.TextureFormat,           // the window's
+    size: [2]u32 = [0, 0],               // of the last frame, in pixels
+    options: ScreenOptions,
+    depth: ?Layer = null,
+    samples: ?Layer = null,
+    faults: ?kernels.Look = null,        // a look at failed checks under way (`Screen.watch`)
+    coming: ?gpu.Pending = null,         // its answer
+};
+
+// A texture as large as the window.
+Layer := struct { texture: gpu.Texture, view: gpu.TextureView };
+
+Layer.drop := proc(self: Self) {
+    self.view.drop();
+    self.texture.drop();
+};
+
+// One frame's picture, from `Screen.frame` to `Frame.show`.
+Frame := struct {
+    encoder: gpu.CommandEncoder,         // what the frame does: passes, copies
+    view: gpu.TextureView,               // the window's picture
+    texture: gpu.Texture,
+    size: [2]u32,                        // in pixels
+    depth: ?gpu.TextureView = null,      // with `ScreenOptions.depth`
+    samples: ?gpu.TextureView = null,    // with more than one of `ScreenOptions.samples`: drawn in instead of `view`
+    queue: gpu.Queue,
+    surface: gpu.Surface,
+};
+
+// The GPU for a window of `size` pixels (what a window library's `handle()`
+// and `size()` give), or why there is none.
+Screen.open := proc(s: std.Stream, window: std.WindowHandle, size: [2]u32, options: ScreenOptions = .{ }) -> Result(gpu.Error, Self) {
+    wanted := options;
+    wanted.instance.window = window;
+    opened := false;
+    instance := gpu.Instance.new(wanted.instance);
+    defer {
+        if !opened { instance.drop() }
+    }
+    surface := try instance.surface(window);
+    defer {
+        if !opened { surface.drop() }
+    }
+    wanted.adapter.surface = surface;
+    adapter := try instance.adapter(s, wanted.adapter);
+    defer {
+        if !opened { adapter.drop() }
+    }
+    device := try adapter.device(s, wanted.device);
+    opened = true;
+    screen := Self{
+        .device = device,
+        .adapter = adapter,
+        .instance = instance,
+        .surface = surface,
+        .format = surface.preferred_format(adapter),
+        .options = wanted,
+    };
+    screen mut&.resize(size);
+    return screen;
+};
+
+Screen.drop := proc(this: *mut Self) {
+    if this*.coming? => pending: { pending.abandon() }
+    if this*.faults? => look: { look.copy.drop() }
+    this.drop_layers();
+    this*.device.drop();
+    this*.surface.drop();
+    this*.adapter.drop();
+    this*.instance.drop();
+};
+
+// A drawing for this window: `Device.drawing` with the window's format,
+// samples and depth filled in where `options` leaves them out. What is
+// nearer hides what is farther; ask for another `depth_stencil` to change
+// that.
+Screen.drawing := proc(this: *Self, vertex: compl, fragment: compl, options: gpu.DrawingOptions = .{ }) -> gpu.Drawing(vertex.type, fragment.type) {
+    filled := options;
+    plain := [gpu.ColorTarget{ .format = this*.format }];
+    if options.targets.len == 0 {
+        filled.targets = plain&;
+    }
+    if options.multisample.count == 1 {
+        filled.multisample.count = this*.options.samples;
+    }
+    if options.depth_stencil == null and this*.options.depth? => format: {
+        filled.depth_stencil = .{ .format = format, .depth_write = true, .depth_compare = .less };
+    }
+    return this*.device.drawing(vertex, fragment, filled);
+};
+
+// The next frame's picture, for a window that is now `size` pixels large.
+// Null when there is nothing to draw in: the window is minimized or hidden
+// (this then waits a hundredth of a second, since nothing else does), or
+// the card is busy. Handle the window's events and ask again. `.lost` once
+// the device is lost: open another screen, and make everything again.
+Screen.frame := proc(this: *mut Self, size: [2]u32) -> Result(gpu.Error, ?Frame) {
+    if size[0] == 0 or size[1] == 0 {
+        pause();
+        return null;
+    }
+    if size != this*.size {
+        this.resize(size);
+    }
+    texture: gpu.Texture = undefined;
+    tries := 0;
+    while true {
+        switch this*.surface.current_texture() {
+            .ok => t: do {
+                texture = t;
+                break;
+            }
+            .err => e: do {
+                why: [16]u8 = undefined;
+                if this*.device.lost(why mut&) != null {
+                    return .lost;
+                }
+                tries += 1;
+                if (e == .outdated or e == .lost) and tries == 1 {
+                    this.resize(size);
+                    continue;
+                }
+                if e != .timeout { // (that one has waited)
+                    pause();
+                }
+                return null;
+            }
+        }
+    }
+    frame := Frame{
+        .encoder = this*.device.encoder("frame"&),
+        .view = texture.view(),
+        .texture = texture,
+        .size = size,
+        .queue = this*.device.queue,
+        .surface = this*.surface,
+    };
+    this.watch(frame.encoder);
+    if this*.depth? => layer: { frame.depth = layer.view }
+    if this*.samples? => layer: { frame.samples = layer.view }
+    return frame;
+};
+
+// Tells of a failed check in the frames before, without waiting: one frame
+// copies the fault record, the next asks for the copy, a later one has it.
+// (Nothing to do in a build without checks.) Internal.
+Screen.watch := proc(this: *mut Self, encoder: gpu.CommandEncoder) {
+    if this*.faults? => look: {
+        if this*.coming? => pending: {
+            if pending.poll()? => answer: {
+                if answer == .ok { look.tell() }
+                look.copy.drop();
+                this*.faults = null;
+                this*.coming = null;
+            }
+        } else {
+            this*.coming = look.copy.map_start(.read);
+        }
+    } else {
+        this*.faults = kernels.look(this*.device, encoder);
+    }
+};
+
+// A pass that draws in the window, after filling it with `clear`. Null
+// keeps what earlier passes of this frame drew, colors and depth.
+Frame.render_pass := proc(self: Self, clear: ?gpu.Color = gpu.Color{ }) -> gpu.RenderPass {
+    load: gpu.LoadOp = .clear if clear != null else .load;
+    color := gpu.ColorAttachment{
+        .view = self.samples? orelse self.view,
+        .resolve = self.view if self.samples != null else null,
+        .load = load,
+        .clear = clear? orelse .{ },
+    };
+    depth: ?gpu.DepthStencilAttachment = null;
+    if self.depth? => view: {
+        depth = .{ .view = view, .depth_load = load };
+    }
+    return self.encoder.render_pass(.{ .label = "screen"&, .colors = [color]&, .depth_stencil = depth });
+};
+
+// Sends the frame's work to the GPU and shows its picture. The frame is
+// gone then.
+Frame.show := proc(self: Self) {
+    self.queue.submit([self.encoder.finish()]&);
+    self.surface.present();
+    self.view.drop();
+    self.texture.drop();
+};
+
+// Makes the surface and its layers `size` pixels large. `frame` calls it.
+Screen.resize := proc(this: *mut Self, size: [2]u32) {
+    if size[0] == 0 or size[1] == 0 {
+        return;                          // (minimized)
+    }
+    this*.size = size;
+    options := this*.options&;
+    this*.surface.configure(this*.device, .{
+        .format = this*.format,
+        .usage = options*.usage,
+        .width = size[0],
+        .height = size[1],
+        .present = options*.present,
+        .alpha = options*.alpha,
+    });
+    this.drop_layers();
+    if options*.depth? => format: {
+        this*.depth = this.layer("depth"&, format);
+    }
+    if options*.samples > 1 {
+        this*.samples = this.layer("samples"&, this*.format);
+    }
+};
+
+// A texture for one of the window's pictures, as large as it. Internal.
+Screen.layer := proc(this: *Self, label: *str, format: gpu.TextureFormat) -> Layer {
+    texture := this*.device.texture(.{
+        .label = label,
+        .size = .{ .width = this*.size[0], .height = this*.size[1] },
+        .format = format,
+        .samples = this*.options.samples,
+        .usage = .{ .render_attachment = true },
+    });
+    return .{ .texture = texture, .view = texture.view() };
+};
+
+// Lets go of the depth texture and the samples. Internal.
+Screen.drop_layers := proc(this: *mut Self) {
+    for layer: in [this*.depth mut&, this*.samples mut&] {
+        if layer*? => l: {
+            l.drop();
+            layer* = null;
+        }
+    }
+};
+
+// (not in a page: it calls for each frame itself, and only while it shows)
+pause := proc() {
+    if builtin.target.os != .freestanding {
+        _ = std.Stream.blocking().sleep(10_000_000);
+    }
+};

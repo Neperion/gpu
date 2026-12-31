@@ -1,0 +1,217 @@
+// A lit scene in a window: a hundred and more boxes that turn on a floor,
+// drawn with one call, a camera that goes round, smooth edges. The shaders
+// are written in Nox, and `gpu.Screen` holds the window's depth and samples.
+//
+//     nox run examples/scene.nox               (Escape or the close button quits)
+//     nox run examples/scene.nox -- 100        (stops after 100 frames)
+std := import("std.nox");
+using std.prelude;
+media := import("media");
+gpu := import("gpu");
+math := std.math;
+vec := std.math.vec;
+
+ACROSS := 12;                             // boxes, each way
+SUN: Vec(3, f32) = [0.5, 0.8, 0.3];       // the way to it
+
+// ------------------------------------------------------------ on the GPU
+
+// What both shaders are told about the frame.
+View := struct {
+    camera: vec.Mat4(f32),               // from the world to the screen
+    sun: Vec(3, f32),                    // the way to it
+    time: f32,
+};
+
+// A corner of a box, and what it is like there.
+Corner := struct { at: Vec(3, f32), away: Vec(3, f32) };
+// One box: where it stands, how large it is, its color.
+Box := struct { at: Vec(3, f32), size: Vec(3, f32), turn: f32, color: Vec(3, f32) };
+
+Lit := struct { place: gpu.Position, away: Vec(3, f32), color: Vec(3, f32) };
+
+place := proc.vertex(view: *View, corner: Corner, box: Box) -> Lit {
+    angle := box.turn * view*.time;
+    at := turned(corner.at * box.size, angle) + box.at;
+    p := view*.camera&.transform([at.x, at.y, at.z, 1]);
+    return .{
+        .place = .{ .x = p.x, .y = p.y, .z = p.z, .w = p.w },
+        .away = turned(corner.away, angle),
+        .color = box.color,
+    };
+};
+
+// `v` turned about the axis that points up.
+turned := proc(v: Vec(3, f32), angle: f32) -> Vec(3, f32) {
+    c := math.cos(angle);
+    s := math.sin(angle);
+    return [v.x * c + v.z * s, v.y, v.z * c - v.x * s];
+};
+
+shade := proc.fragment(view: *View, lit: Lit) -> Vec(4, f32) {
+    sun := math.max(vec.dot(vec.normalize(lit.away), view*.sun), 0);
+    sky := lit.away.y * 0.5 + 0.5;       // a little light from above, for the sides in the shade
+    c := lit.color * (sun * 0.8 + sky * 0.25);
+    return [c.x, c.y, c.z, 1];
+};
+
+// ------------------------------------------------------------ on the CPU
+
+App := struct {
+    win: media.Window,
+    screen: gpu.Screen,
+    boxes: gpu.Drawing(place.type, shade.type),
+    groups: gpu.DrawingGroups,
+    view: gpu.Buffer(View),
+    corners: gpu.Buffer(Corner),
+    list: gpu.Buffer(Box),
+    start: f64,
+    frame: usize = 0,
+    stop_after: usize,
+};
+
+App.new := proc(win: media.Window, stop_after: usize) -> Result(gpu.Error, Self) {
+    s := std.Stream.blocking();
+    screen := try gpu.Screen.open(s, win&.handle(), win&.size(), .{ .depth = .depth24plus, .samples = 4 });
+    boxes := screen&.drawing(place, shade, .{
+        .primitive = .{ .cull = .back },                                 // the sides that face away
+        .steps = [gpu.VertexStepMode{ .vertex }, .instance]&,           // a Corner a vertex, a Box a box
+    });
+    corners := box_corners();
+    list := some_boxes();
+    view := screen.device.buffer(View, .{ .len = 1 });
+    return Self{
+        .win = win,
+        .screen = screen,
+        .boxes = boxes,
+        .groups = boxes.bind((view,), (view,)),
+        .view = view,
+        .corners = screen.device.buffer_with("corners"&, .{ .vertex = true }, corners&),
+        .list = screen.device.buffer_with("boxes"&, .{ .vertex = true }, list&),
+        .start = media.seconds(),
+        .stop_after = stop_after,
+    };
+};
+
+// The two triangles of each side of a box one wide, counterclockwise seen
+// from outside.
+box_corners := proc() -> [36]Corner {
+    out: [36]Corner = undefined;
+    n := 0;
+    for axis: usize in 0..3 {
+        for side: f32 in [-1, 1] {
+            away := Vec(3, f32).splat(0);
+            across := Vec(3, f32).splat(0);
+            away[axis] = side;
+            across[(axis + 1) % 3] = side;
+            up := vec.cross(away, across);
+            for way: Vec(2, f32) in [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]] {
+                at := (away + across * Vec(3, f32).splat(way.x) + up * Vec(3, f32).splat(way.y)) * Vec(3, f32).splat(0.5);
+                out[n] = .{ .at = at, .away = away };
+                n += 1;
+            }
+        }
+    }
+    return out;
+};
+
+// The floor and what stands on it.
+some_boxes := proc() -> [1 + ACROSS * ACROSS]Box {
+    out: [1 + ACROSS * ACROSS]Box = undefined;
+    out[0] = .{ .at = [0, -0.5, 0], .size = [26, 1, 26], .turn = 0, .color = [0.5, 0.5, 0.55] };
+    numbers := std.random.Xoshiro256.new(1);
+    random := numbers mut&.random();
+    for box: in out mut&[1..], k: u32 in 0.. {
+        high := 0.4 + random.float(f32) * 2;
+        box* = .{
+            .at = [(f32.from(k % ACROSS) - 5.5) * 2, high / 2, (f32.from(k / ACROSS) - 5.5) * 2],
+            .size = [1, high, 1],
+            .turn = random.float(f32) * 2 - 1,
+            .color = [0.3 + random.float(f32) * 0.7, 0.3 + random.float(f32) * 0.5, 0.35],
+        };
+    }
+    return out;
+};
+
+// One frame: false to stop.
+App.step := proc(this: *mut Self) -> bool {
+    events: [16]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        switch e* {
+            .quit do { return this.finish() }
+            .key => k: do {
+                if k.down and k.key == .escape { return this.finish() }
+            }
+            else { }
+        }
+    }
+    switch this*.screen mut&.frame(this*.win&.size()) {
+        .ok => frame: do {
+            if frame? => f: {
+                this.draw(f);
+                this*.frame += 1;
+            }
+        }
+        .err => why: do {
+            println(f"{why.describe()}");
+            return this.finish();
+        }
+    }
+    if this*.frame > 0 and this*.frame == this*.stop_after {
+        return this.finish();
+    }
+    return true;
+};
+
+App.draw := proc(this: *mut Self, frame: gpu.Frame) {
+    time := f32.from(media.seconds() - this*.start);
+    Mat := vec.Mat4(f32);
+    look := Mat.look_at([math.sin(time * 0.2) * 16, 9, math.cos(time * 0.2) * 16], [0, 0, 0], [0, 1, 0]);
+    lens := Mat.perspective(0.9, f32.from(frame.size[0]) / f32.from(frame.size[1]), 0.1, 100);
+    view := View{ .camera = lens&.mul(look&), .sun = vec.normalize(SUN), .time = time };
+    this*.screen.device.queue.write(this*.view, 0, [view]&);
+
+    pass := frame.render_pass(.{ .r = 0.5, .g = 0.65, .b = 0.8 });
+    pass.use(this*.boxes, this*.groups, (this*.corners, this*.list));
+    pass.draw(36, 1 + ACROSS * ACROSS);
+    pass.end();
+    frame.show();
+};
+
+App.finish := proc(this: *mut Self) -> bool {
+    println(f"{this*.frame} frames, GPU errors: {this*.screen.device.errors()}");
+    this*.groups.drop();
+    this*.boxes.drop();
+    this*.view.drop();
+    this*.corners.drop();
+    this*.list.drop();
+    this*.screen mut&.drop();
+    this*.win mut&.close();
+    return false;
+};
+
+// (it lives as long as the program: in a page, `main` returns before the
+// first frame)
+static app: App = undefined;
+
+main := proc() -> i32 {
+    args := std.process.args();
+    stop_after := usize.parse(args[1]*).ok orelse 0 if args.len > 1 else 0;
+    win: media.Window = undefined;
+    switch media.Window.open(.{ .title = "a scene"&, .size = [960, 640] }) {
+        .ok => w: do { win = w }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    switch App.new(win, stop_after) {
+        .ok => a: do { app = a }
+        .err => why: do {
+            println(f"no GPU: {why.describe()}");
+            return 1;
+        }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};
