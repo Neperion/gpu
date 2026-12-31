@@ -65,6 +65,16 @@ use_late := proc(device: gpu.Device, into: gpu.Buffer(u32)) {
     device.queue.submit([late.finish()]&);
 };
 
+// The same with a buffer of the program's own.
+use_gone := proc(device: gpu.Device, into: gpu.Buffer(u32)) {
+    gone := device.buffer(u32, .{ .label = "a buffer that is gone"&, .len = 4 });
+    defer gone.drop();
+    gone.destroy();
+    late := device.encoder();
+    late.copy_buffer_to_buffer(gone, 0, into, 0, 4);
+    device.queue.submit([late.finish()]&);
+};
+
 main := proc() -> Result(gpu.Error, i32) {
     s := std.Stream.blocking();
     instance := gpu.Instance.new();
@@ -291,11 +301,20 @@ main := proc() -> Result(gpu.Error, i32) {
     // ---- a range kept for later is told of, in debug and safe builds
     if builtin.mode == .debug or builtin.mode == .safe {
         if PAGE {
+            // (Safari's errors don't name the buffer)
             text: [512]u8 = undefined;
             device.push_error_scope(.validation);
-            use_late(device, early);
+            use_gone(device, early);
             told := try device.pop_error_scope(s, text mut&[..]);
-            check(told != null and told?.message.contains("good until"&), "an upload used after its encoder was submitted is an error"&);
+            names := told != null and told?.message.contains("a buffer that is gone"&);
+            device.push_error_scope(.validation);
+            use_late(device, early);
+            told = try device.pop_error_scope(s, text mut&[..]);
+            check(told != null, "an upload used after its encoder was submitted is an error"&);
+            if told? => e: {
+                println(f"     {e.message}");
+                check(!names or e.message.contains("good until"&), "that says so where errors name buffers"&);
+            }
         } else {
             // (which stops the program: another one does it)
             here: [std.os.path_max + 1]u8 = undefined;
