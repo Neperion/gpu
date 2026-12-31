@@ -6,6 +6,7 @@ std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 gpu := import("gpu.nox");
+kernels := import("kernel.nox");
 
 export {
     Screen,
@@ -53,6 +54,8 @@ Screen := struct {
     options: ScreenOptions,
     depth: ?Layer = null,
     samples: ?Layer = null,
+    faults: ?kernels.Look = null,        // a look at failed checks under way (`Screen.watch`)
+    coming: ?gpu.Pending = null,         // its answer
 };
 
 // A texture as large as the window.
@@ -109,6 +112,8 @@ Screen.open := proc(s: std.Stream, window: std.WindowHandle, size: [2]u32, optio
 };
 
 Screen.drop := proc(this: *mut Self) {
+    if this*.coming? => pending: { pending.abandon() }
+    if this*.faults? => look: { look.copy.drop() }
     this.drop_layers();
     this*.device.drop();
     this*.surface.drop();
@@ -181,9 +186,30 @@ Screen.frame := proc(this: *mut Self, size: [2]u32) -> Result(gpu.Error, ?Frame)
         .queue = this*.device.queue,
         .surface = this*.surface,
     };
+    this.watch(frame.encoder);
     if this*.depth? => layer: { frame.depth = layer.view }
     if this*.samples? => layer: { frame.samples = layer.view }
     return frame;
+};
+
+// Tells of a failed check in the frames before, without waiting: one frame
+// copies the fault record, the next asks for the copy, a later one has it.
+// (Nothing to do in a build without checks.) Internal.
+Screen.watch := proc(this: *mut Self, encoder: gpu.CommandEncoder) {
+    if this*.faults? => look: {
+        if this*.coming? => pending: {
+            if pending.poll()? => answer: {
+                if answer == .ok { look.tell() }
+                look.copy.drop();
+                this*.faults = null;
+                this*.coming = null;
+            }
+        } else {
+            this*.coming = look.copy.map_start(.read);
+        }
+    } else {
+        this*.faults = kernels.look(this*.device, encoder);
+    }
 };
 
 // A pass that draws in the window, after filling it with `clear`. Null

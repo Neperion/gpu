@@ -85,6 +85,17 @@ main := proc() -> Result(gpu.Error) {
     println(f"8 frames of 2 spans: {narrow.given} given, {narrow.missed} missed");
     wide := try six_of_three(device, .{ .frames = 8, .spans = 64 });
     println(f"8 frames of 64 spans: {wide.given} given, {wide.missed} missed");
+
+    // A tool's way: `flush` alone, after each submission.
+    alone := Timer_of(device);
+    defer alone mut&.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass(.{ .timestamps = alone mut&.span("alone"&) });
+    pass.end();
+    alone mut&.resolve(encoder);
+    device.queue.submit([encoder.finish()]&);
+    try alone mut&.flush(s);
+    println(f"flushed without collect: {alone&.mean("alone"&) != null}");
     println(f"errors {device.errors()}");
     return .ok;
 };

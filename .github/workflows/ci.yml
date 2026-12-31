@@ -60,6 +60,7 @@ jobs:
         run: |
           nox run tests/compute.nox
           nox run tests/buffers.nox
+          nox run tests/open.nox
           nox run tests/readme.nox
           nox run tests/leaks.nox
           nox run tests/refused.nox
@@ -90,6 +91,8 @@ jobs:
           screen() { xvfb-run -a -s "-noreset -screen 0 1280x1024x24" "$@"; }
           screen nox run tests/slow_frame.nox
           screen nox run tests/screen.nox
+          screen nox run tests/told.nox
+          screen nox run tests/everyday.nox
           for e in window scene particles; do screen nox run examples/$e.nox -- 30 | tee /tmp/$e.txt && grep -q "30 frames, GPU errors: 0" /tmp/$e.txt; done
           nox run examples/photo.nox -- examples/scene.png /tmp/drawing.png
           nox build tools/shader_time.nox -o /tmp/shader_time
@@ -113,7 +116,7 @@ jobs:
           nox build examples/window.nox --target wasm32-freestanding -o /tmp/window.wasm --js /tmp/window.js
           mkdir /tmp/pages
           cp ../nox/lib/js/nox.js /tmp/pages
-          for t in compute buffers kernels kernel_cases kernel_textures shaders subgroups render timer surface screen pipelines errors layout newer upload bundles arrays external; do
+          for t in compute buffers open kernels kernel_cases kernel_textures shaders subgroups render timer surface screen pipelines errors layout newer upload bundles arrays external; do
             nox build --target wasm32-freestanding tests/$t.nox -o /tmp/pages/$t.wasm --js /tmp/pages/$t.js
           done
       - name: Tests in a page (Chrome and Firefox)
@@ -179,7 +182,7 @@ jobs:
         working-directory: gpu
         run: |
           failed=
-          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
+          for t in compute buffers open told readme everyday leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
             echo "== $t"
             nox run tests/$t.nox || failed="$failed $t"
           done
@@ -238,7 +241,7 @@ jobs:
         shell: bash
         run: |
           failed=
-          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays screen; do
+          for t in compute buffers open told readme everyday leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays screen; do
             echo "== $t"
             timeout 300 nox run tests/$t.nox || failed="$failed $t"
           done

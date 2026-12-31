@@ -179,6 +179,7 @@ export {
     Backend,
     AdapterOptions,
     DeviceOptions,
+    OpenOptions,
     Limits,
     BufferDescriptor,
     BufferUsage,
@@ -988,6 +989,25 @@ Device := struct {
     queue: Queue,
 };
 
+// What `Device.open` goes by: what each of its steps takes.
+OpenOptions := struct {
+    instance: InstanceOptions = .{ },
+    adapter: AdapterOptions = .{ },
+    device: DeviceOptions = .{ },
+};
+
+// The computer's GPU, ready to work: an instance, its best adapter and a
+// device of it in one call. A program that asks the adapter something
+// first (`Adapter.has`, `Adapter.info`) takes the three steps itself, one
+// that draws in a window takes `Screen.open`.
+Device.open := proc(s: std.Stream, options: OpenOptions = .{ }) -> Result(Error, Self) {
+    instance := Instance.new(options.instance);
+    defer instance.drop();               // (a device needs neither of the two)
+    adapter := try instance.adapter(s, options.adapter);
+    defer adapter.drop();
+    return adapter.device(s, options.device);
+};
+
 Device.drop := proc(self: Self) {
     kernels.forget(self);
     impl.queue_drop(self.queue.raw);
@@ -1190,10 +1210,18 @@ with T: type {
         defer copy.drop();
         encoder := self.encoder("gpu read"&);
         encoder.copy_buffer_to_buffer(buffer.as(u8), at - skip, copy, 0, usize.from(copy.size()));
+        faults := kernels.look(self, encoder);
+        defer {
+            if faults? => f: { f.copy.drop() }
+        }
         self.queue.submit([encoder.finish()]&);
         try copy.map(s, .read);
         copy.read(skip, bytes);
         copy.unmap();
+        if faults? => f: {
+            try f.copy.map(s, .read);
+            f.tell();
+        }
         return .ok;
     };
 
@@ -3200,9 +3228,14 @@ Timer.collect := proc(this: *mut Self) {
     this*.frame = (this*.frame + 1) % this*.frames.len;
 };
 
-// Waits for every read-back under way and adds their times (for a tool
-// or a test that stops; a frame calls `collect`).
+// Waits for the times of everything submitted by now, and adds them: for a
+// tool or a test that stops. (It collects the last frame too, if `collect`
+// didn't; a frame calls `collect`, which never waits.)
 Timer.flush := proc(this: *mut Self, s: std.Stream) -> Result(Error) {
+    last := this*.frames[this*.frame];
+    if last*.count > 0 and last*.mapping == null {
+        this.collect();
+    }
     for i: in 0..this*.frames.len {
         if this*.frames[i]*.mapping? => pending: {
             answer := pending.await(s);

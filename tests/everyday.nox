@@ -1,0 +1,103 @@
+// The programs of docs/everyday.md, built and run as a reader would: in a
+// folder of their own, with a build.nox that names gpu, media and codec, and
+// the photo they read. One made of `test_...` procedures runs as a test. The
+// others must end by themselves without an error, or keep their window open
+// until they are stopped, and must not print an error of the GPU; without a
+// screen, those with a window are only built. Runs `nox`, or the compiler
+// named as the first argument, in gpu's folder.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+fs := std.fs;
+process := std.process;
+
+SECONDS := 3;                            // how long a window stays open
+FENCE := "```nox\n"&;
+
+main := proc() -> Result(std.Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    nox: *[]u8 = "nox"&;
+    args := process.args();
+    if args.len > 1 {
+        nox = args[1]*;
+    }
+    tmp := try fs.TempDir.create(s, a, "gpu-everyday-"&);
+    defer tmp mut&.drop(s, a);
+    try files(s, a, tmp&);
+
+    page := try fs.read_file(s, a, "docs/everyday.md"&);
+    screen := builtin.target.os != .linux or std.os.getenv("DISPLAY"&) != null or std.os.getenv("WAYLAND_DISPLAY"&) != null;
+    at: usize = 0;
+    n := 0;
+    failed := 0;
+    while page[at..].index_of(FENCE)? => next: {
+        from := at + next + FENCE.len;
+        program := page[from..][0..page[from..].index_of("\n```"&)? orelse page.len - from];
+        at = from + program.len;
+        n += 1;
+        line := page[0..from].count("\n"&) + 1;
+        why := try run_one(s, a, nox, tmp&, program, screen);
+        println(f"{"ok"& if why == null else "FAILED"&}: docs/everyday.md:{line}");
+        if why? => said: {
+            println(f"{said#s}");
+            failed += 1;
+        }
+    }
+    println(f"{n} programs, {failed} failed");
+    if failed > 0 or n == 0 {
+        process.exit(1);
+    }
+    return .ok;
+};
+
+// Null when it did as it should, else what went wrong.
+run_one := proc(s: std.Stream, a: Allocator, nox: *[]u8, tmp: *fs.TempDir, program: *[]u8, screen: bool) -> Result(std.Error, ?*[]u8) {
+    file := try tmp.join(a, "task.nox"&);
+    try fs.write_file(s, file, program);
+    if program.index_of("\nmain := "&) == null {
+        r := try process.run(s, a, [nox, "test"&, file]&, .{ .cwd = tmp*.path });
+        if r.term == .{ .exited = 0 } and !wrong(r.stderr) {
+            return .{ .ok = null };
+        }
+        return .{ .ok = try f"{r.stdout#s}{r.stderr#s}".allocate(a) };
+    }
+    out := try tmp.join(a, "task.exe"&);
+    built := try process.run(s, a, [nox, "build"&, file, "-o"&, out]&, .{ .cwd = tmp*.path });
+    if built.term != .{ .exited = 0 } or built.stderr.index_of("warning: "&) != null {
+        return .{ .ok = built.stderr };
+    }
+    window := program.index_of("media.Window.open("&) != null;
+    if window and !screen {
+        return .{ .ok = null };
+    }
+    r := try process.run(s, a, [out]&, .{ .cwd = tmp*.path, .timeout = SECONDS * std.time.ns_per_s });
+    ended := r.term == .{ .exited = 0 } and !r.timed_out;
+    if (r.timed_out if window else ended) and !wrong(r.stderr) {
+        return .{ .ok = null };
+    }
+    return .{ .ok = try f"{"stopped"& if r.timed_out else "ended"&}: {r.stdout#s}{r.stderr#s}".allocate(a) };
+};
+
+// Where a program's messages speak of an error of the GPU (drivers say other
+// things there too).
+wrong := proc(messages: *[]u8) -> bool {
+    return messages.index_of("gpu: "&) != null or messages.index_of("gpu error"&) != null;
+};
+
+// The packages the programs import, those of examples/build.nox, and the photo.
+files := proc(s: std.Stream, a: Allocator, tmp: *fs.TempDir) -> Result(std.Error) {
+    buffer: [std.os.path_max + 1]u8 = undefined;
+    here := try f"{(try std.os.current_dir(buffer mut&))#s}".allocate(a);
+    for c: in here.bytes_unchecked() {
+        c* = '/' if c* == '\\' else c*;  // (Windows)
+    }
+    packages := try fs.read_file(s, a, "examples/build.nox"&);
+    ABOVE := ".path = \"..\"";
+    at := packages.index_of(ABOVE&)? orelse std.panic("examples/build.nox doesn't name gpu by its path");
+    build := try f"{packages[0..at]#s}.path = \"{here}\"{packages[at + ABOVE.len..]#s}".allocate(a);
+    try fs.write_file(s, try tmp.join(a, "build.nox"&), build);
+    // (`image.decode` goes by what is in a file, not by its name)
+    try fs.write_file(s, try tmp.join(a, "photo.jpg"&), try fs.read_file(s, a, "examples/scene.png"&));
+    return .ok;
+};

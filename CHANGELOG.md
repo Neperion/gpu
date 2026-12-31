@@ -10,6 +10,17 @@ which may break code. What does is marked **breaking** here.
   samples, which follows the window's size, passes over hidden windows and
   says when the device is lost. It takes the place of about 100 lines in
   every program with a window.
+- **`gpu.Device.open(s)` and `kernel.run((buffers,), count)`**: a device in
+  one call, and a kernel over `count` items in another (`width, height` for
+  a picture). The first program of the README is half as long.
+- **Mistakes in kernels and shaders are told of by themselves**: a check that
+  fails in a debug or safe build is printed with its line at the next
+  `device.read`, `read_texture` or frame of a `gpu.Screen`. Before, only a
+  program that asked `device.kernel_fault` heard of it.
+- [Everyday tasks](docs/everyday.md): twelve programs to copy, built and run
+  by the tests.
+- `timer.flush` alone is enough: without a `collect` before it, it gave no
+  times.
 - `device.read_texture(s, texture, out)` reads a texture back in one call.
 - Three more examples: a lit scene, particles moved by a kernel, a filter
   over a photo. `examples/window.nox` has its shaders in Nox now.

@@ -1,0 +1,98 @@
+// `Device.open` and `Kernel.run`: a device in one call, which needs neither
+// the instance nor the adapter that made it, and kernels run by themselves,
+// their sizes counted in items.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+COUNT := 1000;
+WIDTH := 13;
+HEIGHT := 9;
+DEPTH := 5;
+
+double := proc.kernel(64)(numbers: *mut []u32, id: gpu.Ids) {
+    n := numbers[id.global.x] orelse return;
+    n* *= 2;
+};
+
+// Counts how often each item of a box has its turn.
+visit := proc.kernel(4, 2, 3)(seen: *mut []u32, id: gpu.Ids) {
+    if id.global.x >= WIDTH or id.global.y >= HEIGHT or id.global.z >= DEPTH {
+        return;
+    }
+    seen[id.global.x + WIDTH * (id.global.y + HEIGHT * id.global.z)]* += 1;
+};
+
+paint := proc.kernel(8, 8)(out: *mut gpu.StorageTexture2d(.rgba8unorm), id: gpu.Ids) {
+    if id.global.x >= WIDTH or id.global.y >= HEIGHT {
+        return;
+    }
+    out.store([id.global.x, id.global.y], [1, 0, f32.from(id.global.x % 2), 1]);
+};
+
+wrong := proc(what: *str) -> gpu.Error {
+    println(f"wrong: {what}");
+    return .map_failed;
+};
+
+// One device, opened, used and dropped.
+round := proc(s: std.Stream) -> Result(gpu.Error) {
+    device := try gpu.Device.open(s, .{ .device = .{ .label = "open"& } });
+    defer device.drop();
+
+    start: [COUNT]u32 = undefined;
+    for n: in start mut&, i: u32 in 0.. { n* = i }
+    numbers := device.buffer_with("numbers"&, .{ .storage = true, .copy_src = true }, start&);
+    defer numbers.drop();
+    doubler := device.kernel(double);
+    defer doubler.drop();
+    doubler.run((numbers,), COUNT);
+    doubler.run((numbers.range(512, 100),), 100);      // a part of it, after the first run
+    got: [COUNT]u32 = undefined;
+    try device.read(s, numbers, 0, got mut&);
+    for n: in got, i: u32 in 0.. {
+        if n != i * (4 if i >= 512 and i < 612 else 2) { return wrong("double"&) }
+    }
+
+    seen := device.buffer(u32, .{ .len = WIDTH * HEIGHT * DEPTH });
+    defer seen.drop();
+    visitor := device.kernel(visit);
+    defer visitor.drop();
+    visitor.run((seen,), WIDTH, HEIGHT, DEPTH);
+    turns: [WIDTH * HEIGHT * DEPTH]u32 = undefined;
+    try device.read(s, seen, 0, turns mut&);
+    for n: in turns {
+        if n != 1 { return wrong("visit"&) }
+    }
+
+    picture := device.texture(.{
+        .size = .{ .width = WIDTH, .height = HEIGHT },
+        .format = .rgba8unorm,
+        .usage = .{ .storage_binding = true, .copy_src = true },
+    });
+    defer picture.drop();
+    view := picture.view();
+    defer view.drop();
+    painter := device.kernel(paint);
+    defer painter.drop();
+    painter.run((view,), WIDTH, HEIGHT);
+    texels: [WIDTH * HEIGHT]Vec(4, u8) = undefined;
+    try device.read_texture(s, picture, std.mem.mut_bytes_of(texels mut&));
+    for t: in texels, i: usize in 0.. {
+        if !(t == [255, 0, 255 if i % WIDTH % 2 == 1 else 0, 255]).all() { return wrong("paint"&) }
+    }
+
+    if (try device.kernel_fault(s))? => fault: {
+        println(f"{fault&.fmt()}");
+        return wrong("a check failed"&);
+    }
+    if device.errors() != 0 { return wrong("errors"&) }
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    for i: usize in 0..3 { try round(s) }
+    println("3 devices opened, 3 kernels run on each");
+    return .ok;
+};

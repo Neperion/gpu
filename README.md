@@ -40,20 +40,11 @@ double := proc.kernel(64)(numbers: *mut []u32, id: gpu.Ids) {
 
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
-    adapter := try gpu.Instance.new().adapter(s, .{ });
-    device := try adapter.device(s, .{ });
-
+    device := try gpu.Device.open(s);
     numbers := device.buffer_with("numbers"&, .{ .storage = true, .copy_src = true }, START&);
-    doubler := device.kernel(double);
-    group := doubler.bind((numbers,));                  // what its parameters are, in order
+    device.kernel(double).run((numbers,), START.len);
 
-    encoder := device.encoder();
-    pass := encoder.compute_pass();
-    pass.run(doubler, group, doubler.groups(4));        // workgroups enough for 4 numbers
-    pass.end();
-    device.queue.submit([encoder.finish()]&);
-
-    out: [4]u32 = undefined;
+    out: [START.len]u32 = undefined;
     try device.read(s, numbers, 0, out mut&);
     println(f"{out}");
     return .ok;
@@ -63,6 +54,11 @@ main := proc() -> Result(gpu.Error) {
 `nox run double.nox` prints `[2, 4, 6, 8]`. The first build downloads
 [wgpu-native](https://github.com/gfx-rs/wgpu-native) too, once, and links
 it (see Building).
+
+[Everyday tasks](https://github.com/Neperion/gpu/blob/main/docs/everyday.md)
+has a whole program for each common job: a formula for a million numbers,
+their sum, a simulation, a photo changed or shown, a picture drawn into a
+file, thousands of things that move, and what to do without a graphics card.
 
 ### Examples
 
@@ -131,7 +127,17 @@ move := proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids) {
 ```nox
 mover := device.kernel(move);
 defer mover.drop();
-group := mover.bind((particles, time));            // its buffers, in the order of its parameters
+mover.run((particles, time), COUNT);               // its buffers, in the order of its parameters
+```
+
+`run` counts in items (`run((photo, out), width, height)` for a kernel over
+a picture), sends the work off and doesn't wait: `device.read` and
+`device.read_texture`, which bring results back, do. What a frame runs
+again and again keeps its group, and shares one pass with the other
+kernels:
+
+```nox
+group := mover.bind((particles, time));
 defer group.drop();
 
 encoder := device.encoder();
@@ -220,16 +226,21 @@ Microsoft's `dxcompiler.dll`.
 
 In debug and safe builds a kernel keeps Nox's checks. An invocation whose
 index is out of bounds, or whose integers overflow, writes nothing more,
-and the program can ask:
+and the program says so, as soon as it reads something back
+(`device.read`, `device.read_texture`) or shows a few frames more
+(`gpu.Screen`):
+
+```
+gpu: src/sim.nox:12:9: index out of bounds in kernel 'move' (invocation 1000, 0, 0; 23 more failed)
+```
+
+It says the first one, once. `device.kernel_fault(s)` gives it to the
+program, for a test or a message of its own, and starts afresh:
 
 ```nox
 if (try device.kernel_fault(s))? => fault: {
     println(f"{fault&.fmt()}");
 }
-```
-
-```
-src/sim.nox:12:9: index out of bounds in kernel 'move' (invocation 1000, 0, 0; 23 more failed)
 ```
 
 Asking waits for the GPU, so do it now and then, not after every pass.
@@ -848,7 +859,8 @@ ms := timer&.mean("light"&);                   // milliseconds, over the frames 
 
 `collect` never waits: a frame whose times aren't back yet is taken at a
 later call (meanwhile the frames that would reuse its buffer go untimed).
-`timer.flush(s)` waits for all of them, for a tool or a test that stops.
+`timer.flush(s)` waits for all of them, the last frame's too, for a tool or
+a test that stops.
 
 There is room for three frames under way and 32 passes in each, where a
 frame is what one `resolve` and `collect` take. A program that sends its
@@ -955,6 +967,9 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/compute.nox` | a compute shader, a buffer read back |
 | `tests/buffers.nox` | typed buffers: places and counts in items, ranges in a kernel, one buffer seen as another type, copies between two, items smaller than 4 bytes |
 | `tests/readme.nox` | the program of Getting started, taken from this page, built and run as a program of yours (it runs `nox`) |
+| `tests/open.nox` | a device in one call, and kernels run by themselves over a list, a box and a picture |
+| `tests/told.nox` | checks that fail in a kernel and a vertex shader, told of without being asked about (desktop) |
+| `tests/everyday.nox` | the programs of `docs/everyday.md`, built and run as a program of yours (it runs `nox`; without a screen those with a window are only built) |
 | `tests/leaks.nox` | everything made and dropped over and over: wgpu holds as many objects after as before (desktop) |
 | `tests/refused.nox` | programs that must not compile, one for each way to mix up what buffers hold (`tests/refused/`), and what the compiler says of them (it runs `nox`) |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
@@ -1004,6 +1019,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js MEDIA        # examples/web, after
 - `build.nox`: wgpu-native, a release for each desktop system.
 - `screen.nox`: a window with its device, depth and samples, frame by frame.
 - `examples/`: see [Examples](#examples); their `build.nox` names gpu, media and codec as yours would.
+- `docs/everyday.md`: a whole program for each common job.
 - `docs/design.md`: what was chosen and why, and the tests that show it.
 - `layout.nox`, `upload.nox`, `readback.nox`: struct layout checks; buffers and textures made with their data, mipmaps; textures read back.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.

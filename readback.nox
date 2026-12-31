@@ -3,6 +3,7 @@ std := import("std.nox");
 using std.prelude;
 gpu := import("gpu.nox");
 upload := import("upload.nox");
+kernels := import("kernel.nox");
 
 export { read_texture }
 
@@ -33,11 +34,19 @@ read_texture := proc(device: gpu.Device, s: std.Stream, texture: gpu.Texture, ou
         .{ .buffer = copy.any(), .bytes_per_row = u32.from(apart), .rows_per_image = down },
         .{ .width = across * block.width, .height = down * block.height, .depth = size.depth },
     );
+    faults := kernels.look(device, encoder);
+    defer {
+        if faults? => f: { f.copy.drop() }
+    }
     device.queue.submit([encoder.finish()]&);
     try copy.map(s, .read);
     for n: usize in 0..rows {
         copy.read(n * apart, out[n * row..][..row]);
     }
     copy.unmap();
+    if faults? => f: {
+        try f.copy.map(s, .read);
+        f.tell();
+    }
     return .ok;
 };

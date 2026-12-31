@@ -1,0 +1,106 @@
+// A check that fails in a kernel or shader is told of without being asked
+// about: by `Device.read` and `read_texture`, which wait for the GPU anyway,
+// and by the frames of a `gpu.Screen`, which don't. Once, until
+// `Device.kernel_fault` takes it. The program runs itself and reads what it
+// prints as it goes wrong on purpose (the desktop only).
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+hidden := import("hidden_window.nox");
+
+COUNT := 100;
+
+// Goes past the end: 100 items, 128 invocations.
+fill := proc.kernel(64)(numbers: *mut []u32, id: gpu.Ids) {
+    numbers[id.global.x]* = 1;
+};
+
+// The first corner overflows.
+place := proc.vertex(ids: gpu.VertexIds) -> gpu.Position {
+    before := ids.vertex - 1;
+    return .{ .x = f32.from(before), .y = f32.from(ids.vertex % 2) };
+};
+
+shade := proc.fragment() -> Vec(4, f32) {
+    return [1, 1, 1, 1];
+};
+
+read := proc(s: std.Stream) -> Result(gpu.Error) {
+    device := try gpu.Device.open(s);
+    defer device.drop();
+    numbers := device.buffer(u32, .{ .len = COUNT });
+    defer numbers.drop();
+    filler := device.kernel(fill);
+    defer filler.drop();
+    out: [COUNT]u32 = undefined;
+    eprintln("nothing yet");
+    try device.read(s, numbers, 0, out mut&);
+    filler.run((numbers,), COUNT);
+    try device.read(s, numbers, 0, out mut&);            // told here
+    try device.read(s, numbers, 0, out mut&);            // and not again
+    eprintln(f"asked: {(try device.kernel_fault(s)) != null}, again: {(try device.kernel_fault(s)) != null}");
+    filler.run((numbers,), COUNT);
+    picture := device.texture(.{ .size = .{ .width = 1 }, .format = .rgba8unorm, .usage = .{ .copy_src = true } });
+    defer picture.drop();
+    texel: [4]u8 = undefined;
+    try device.read_texture(s, picture, texel mut&);     // a new one: told here
+    return .ok;
+};
+
+draw := proc(s: std.Stream) -> Result(gpu.Error) {
+    window := hidden.window(64, 64)? orelse return .no_surface;
+    screen := try gpu.Screen.open(s, window, [64, 64]);
+    defer screen mut&.drop();
+    drawing := screen&.drawing(place, shade);
+    defer drawing.drop();
+    groups := drawing.bind((), ());
+    defer groups.drop();
+    for _ in 0..30 {
+        if (try screen mut&.frame([64, 64]))? => frame: {
+            pass := frame.render_pass();
+            pass.use(drawing, groups, ());
+            pass.draw(3);
+            pass.end();
+            frame.show();
+            try screen.device.queue.done(s);
+        }
+    }
+    return .ok;
+};
+
+KERNEL := "index out of bounds in kernel 'fill'";
+
+main := proc() -> Result(std.Error, i32) {
+    s := std.Stream.blocking();
+    args := std.process.args();
+    if args.len > 1 {
+        done := read(s) if args[1]*.eq("read"&) else draw(s);
+        if done.err => why: {
+            eprintln(why.describe());
+        }
+        return 0;
+    }
+    if builtin.mode == .fast or builtin.mode == .small {
+        println("no checks in this build: skipped");
+        return 0;
+    }
+    a := std.heap.allocator;
+    wrong: i32 = 0;
+    said := (try std.process.run(s, a, [args[0]*, "read"&]&, .{ })).stderr;
+    first := said.index_of("nothing yet"&)? orelse said.len;
+    asked := said.index_of("asked: true, again: false"&)? orelse 0;
+    if said.count(KERNEL&) != 2 or first > asked or said[first..asked].count(KERNEL&) != 1 {
+        println(f"wrong, of a kernel:\n{said#s}");
+        wrong += 1;
+    }
+    said = (try std.process.run(s, a, [args[0]*, "draw"&]&, .{ })).stderr;
+    if said.count((gpu.Error{ .no_surface }).describe()) > 0 {
+        println("no window here: only the kernel");
+    } else if said.count("integer overflow in vertex shader 'place' (vertex 0"&) != 1 {
+        println(f"wrong, of a screen:\n{said#s}");
+        wrong += 1;
+    }
+    println(f"failed checks told of: {wrong} wrong");
+    return wrong;
+};
