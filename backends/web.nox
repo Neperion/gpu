@@ -175,6 +175,10 @@ export {
     queue_timestamp_period,
     surface_drop,
     surface_format,
+    surface_output,
+    surface_can_show,
+    surface_present_mode,
+    surface_alpha_mode,
     surface_configure,
     surface_texture,
     surface_present,
@@ -533,6 +537,8 @@ extern "gpu" work_done: proc(queue: Object, word: usize);
 extern "gpu" canvas_context: proc(canvas: u32) -> ?Object;
 extern "gpu" preferred_format: proc(name: js.Bytes) -> u32;
 extern "gpu" configure: proc(surface: Object, config: GPUCanvasConfiguration, width: u32, height: u32);
+extern "gpu" has_size: proc(surface: Object) -> bool;
+extern "gpu" shows_hdr: proc(device: Object) -> bool;
 extern "gpu" current_texture: proc(surface: Object) -> ?Object;
 
 // ------------------------------------------------------------ lists and names
@@ -1695,6 +1701,28 @@ surface_format := proc(s: Surface, a: Adapter) -> gpu.TextureFormat {
     return format_named(name&[0..std.math.min(usize.from(n), name.len)]);
 };
 
+// (a canvas of 16-bit floats takes sRGB's numbers, going on above 1, where
+// a desktop's window takes amounts of light)
+surface_output := proc(s: Surface, d: Device, options: gpu.OutputOptions) -> gpu.Output {
+    if options.hdr and shows_hdr(d) {
+        return .{ .format = .rgba16float, .hdr = true, .display = .{ .headroom = options.headroom } };
+    }
+    return .{ .format = surface_format(s, d), .hdr = false, .display = .{ } };
+};
+
+// WebGPU's "supported context formats"
+surface_can_show := proc(s: Surface, d: Device, format: gpu.TextureFormat) -> bool {
+    return format == .bgra8unorm or format == .rgba8unorm or format == .rgba16float;
+};
+
+surface_present_mode := proc(s: Surface, d: Device, wanted: gpu.PresentMode) -> gpu.PresentMode {
+    return .fifo;
+};
+
+surface_alpha_mode := proc(s: Surface, d: Device, wanted: gpu.AlphaMode) -> gpu.AlphaMode {
+    return wanted;
+};
+
 surface_configure := proc(s: Surface, d: Device, config: *gpu.SurfaceConfiguration) {
     views := formats(config*.view_formats);
     defer heap().free(views);
@@ -1708,6 +1736,9 @@ surface_configure := proc(s: Surface, d: Device, config: *gpu.SurfaceConfigurati
 };
 
 surface_texture := proc(s: Surface) -> Result(gpu.SurfaceError, Texture) {
+    if !has_size(s) {
+        return .occluded;
+    }
     t := current_texture(s)? orelse return .failed;
     return t;
 };

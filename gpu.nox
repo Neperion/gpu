@@ -235,6 +235,9 @@ export {
     ExternalImageDest,
     TexelLayout,
     SurfaceConfiguration,
+    OutputOptions,
+    Output,
+    Display,
     PresentMode,
     // WebGPU's enums
     PowerPreference,
@@ -710,8 +713,15 @@ Feature := union {
 // `.core_features_and_limits`. wgpu-native gives the same adapters
 // either way.
 FeatureLevel := union { core:, compatibility: };
-// How a window shows its pictures (the desktop's; a page has its own).
-PresentMode := union { fifo:, fifo_relaxed:, immediate:, mailbox: };
+// How a window shows its pictures. The names are Vulkan's and WebGPU's.
+// A window that hasn't got the one asked for takes the nearest it has
+// (`Surface.present_mode` says which).
+PresentMode := union {
+    fifo:,          // each picture whole and in its turn, one every time the screen draws (vsync). Every window has it, and a page has no other
+    fifo_relaxed:,  // the same, but one that comes too late is shown at once, torn. Else `.fifo`
+    immediate:,     // each picture at once, torn: the least delay. Else `.mailbox`, else `.fifo`
+    mailbox:,       // the newest whole picture every time the screen draws: nothing waits, nothing is torn. Else `.fifo`
+};
 
 // ------------------------------------------------------------ flags
 
@@ -3272,15 +3282,59 @@ Queue.done_start := proc(self: Self) -> Pending {
 // ------------------------------------------------------------ surfaces
 
 // How a window's pictures are made. `width` and `height` are the window's, in
-// pixels: configure again when they change.
+// pixels: configure again when they change. `present` and `alpha` are wishes:
+// a window that can't do them does the nearest thing it can.
 SurfaceConfiguration := struct {
     format: TextureFormat,
     usage: TextureUsage = .{ .render_attachment = true },
     width: u32,
     height: u32,
     present: PresentMode = .fifo,        // (the desktop's; a page shows each frame as it ends)
-    alpha: AlphaMode = .opaque,
+    alpha: AlphaMode = .opaque,          // (`.premultiplied`: what is behind the window shows through)
     view_formats: *[]TextureFormat = std.mem.empty(TextureFormat),
+};
+
+// What `Surface.output` looks for.
+OutputOptions := struct {
+    hdr: bool = false,                   // colours brighter than white, where the window and its screen have them
+    headroom: f32 = 4.0,                 // how many times brighter than white an HDR screen is taken to go where the system doesn't say: on Linux and in a page
+};
+
+// What a window's pictures should be made of (`Surface.output`).
+Output := struct {
+    format: TextureFormat,               // for `configure`, and for the pipelines that draw in the window
+    hdr: bool,                           // whether it shows colours brighter than white
+    display: Display,                    // what a shader needs to know of it
+};
+
+// How a window takes its colours, for the shader that draws the last of them:
+// a `*gpu.Display`, or a field in a struct of your own. Each system has its own
+// idea of them. The same shader does for all, and for an HDR window as for any
+// other.
+Display := struct {
+    white: f32 = 1.0,                    // the number that is as bright as white is in other windows
+    headroom: f32 = 1.0,                 // how many times brighter than white the screen can go: 1 without HDR
+    encoded: u32 = 1,                    // 1: the window takes sRGB's numbers, as in a picture or `#808080`. 0: it takes amounts of light
+    rest: u32 = 0,                       // (to 16 bytes, which a uniform buffer wants of a struct inside another)
+};
+
+// The colour that shows `light`, for a window (an amount of light in each
+// channel, 1 being white). What is brighter than `headroom` is up to the
+// screen, which mostly cuts it off: bring it under that first.
+Display.color := proc(self: Self, light: Vec(3, f32)) -> Vec(4, f32) {
+    v := std.math.vec.max(light, Vec(3, f32).splat(0.0)) * self.white;
+    if self.encoded != 0 {
+        v = [srgb(v.x), srgb(v.y), srgb(v.z)];
+    }
+    return [v.x, v.y, v.z, 1.0];
+};
+
+// An amount of light as sRGB writes it, going on in the same way above 1.
+srgb := proc(light: f32) -> f32 {
+    if light <= 0.0031308 {
+        return light * 12.92;
+    }
+    return 1.055 * std.math.pow(light, 1.0 / 2.4) - 0.055;
 };
 
 // Why there is no picture to draw in this frame.
@@ -3288,8 +3342,8 @@ SurfaceError := union {
     timeout:,                            // no picture was free in time: skip the frame
     outdated:,                           // the window changed: configure again
     lost:,                               // configure again (or make a new surface)
-    occluded:,                           // the window can't be seen (macOS says so): skip the frame, and wait a little before the next
-    failed:,
+    occluded:,                           // the window can't be seen (macOS says so, and one of no size can't): skip the frame, and wait a little before the next
+    failed:,                             // the device is lost, or `configure` asked for something that can't be done (and printed what)
 };
 
 // What the error means, in a few words: `e.describe()`.
@@ -3311,13 +3365,47 @@ Surface.drop := proc(self: Self) {
     impl.surface_drop(self.raw);
 };
 
-// The format the window shows best (a plain 8-bit one where it can).
+// The format for ordinary colours, 8 bits a channel: `bgra8unorm` in most
+// windows, and WebGPU's `getPreferredCanvasFormat` in a page. `output` gives it
+// too, and more; this one needs no device yet.
 Surface.preferred_format := proc(self: Self, adapter: Adapter) -> TextureFormat {
     return impl.surface_format(self.raw, adapter.raw);
 };
 
+// The format for the window's pictures, and how to write colours in them.
+// With `.hdr` that is a format for colours brighter than white where the
+// window can show them, its screen is an HDR one and it is switched to that;
+// else the ordinary one, so ask for it freely. It may change: with the screen
+// that the window is on, with the system's settings, and `display.headroom`
+// with the screen's brightness. It takes up to a few milliseconds to
+// find out: ask again when the window has moved, not each frame. On macOS,
+// from the main thread.
+Surface.output := proc(self: Self, device: Device, options: OutputOptions = .{ }) -> Output {
+    return impl.surface_output(self.raw, device.raw, options);
+};
+
+// Whether the window can show pictures of `format`: `.rgb10a2unorm`, for one,
+// whose shades are four times finer (most desktops have it, no page does).
+Surface.can_show := proc(self: Self, device: Device, format: TextureFormat) -> bool {
+    return impl.surface_can_show(self.raw, device.raw, format);
+};
+
+// What the window does when it is asked for `wanted`: that, or the nearest
+// it has. For a program that shows a choice of them, or that says which it is.
+Surface.present_mode := proc(self: Self, device: Device, wanted: PresentMode) -> PresentMode {
+    return impl.surface_present_mode(self.raw, device.raw, wanted);
+};
+
+// The same for `.premultiplied`, which few windows have.
+Surface.alpha_mode := proc(self: Self, device: Device, wanted: AlphaMode) -> AlphaMode {
+    return impl.surface_alpha_mode(self.raw, device.raw, wanted);
+};
+
 // Makes the window's pictures as `config` says. Call it before the first
-// frame, when the size changes, and after `.outdated` or `.lost`.
+// frame, when the size changes, and after `.outdated` or `.lost`. A window of
+// no size (a minimized one) has no pictures until the next call: `.occluded`.
+// What can't be done is the device's error, and `current_texture` gives
+// `.failed` then.
 Surface.configure := proc(self: Self, device: Device, config: SurfaceConfiguration) {
     impl.surface_configure(self.raw, device.raw, config&);
 };

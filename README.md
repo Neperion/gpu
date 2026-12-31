@@ -582,7 +582,7 @@ a frame unlike this one:
 surface := try instance.surface(win&.handle());
 adapter := try instance.adapter(s, .{ .surface = surface });
 ...
-format := surface.preferred_format(adapter);
+format := surface.output(device).format;
 surface.configure(device, .{ .format = format, .width = size[0], .height = size[1] });
 // each frame:
 texture := surface.current_texture().ok orelse ...;    // .outdated: configure again
@@ -602,6 +602,57 @@ waits for the screen then.
 say, after a first frame with much to upload) and that no picture is free
 yet: skip the frame, handle the window's events, and ask again. It comes
 after a second at most.
+
+**When a frame is shown** is the configuration's `present`: `.fifo`, one frame
+every time the screen draws, or `.immediate` for the least delay, `.mailbox`
+for the newest whole frame without waiting, `.fifo_relaxed`. Every system has
+a different few of them, so it is a wish: the window does the nearest it can.
+`surface.present_mode(device, .immediate)` says what that is, for a line in
+the settings. `.alpha = .premultiplied`, a window one can see through, works
+the same way (`surface.alpha_mode`).
+
+```nox
+surface.configure(device, .{ .format = format, .width = size[0], .height = size[1], .present = .immediate });
+```
+
+**Colours brighter than white**, on an HDR screen: ask for them, and let the
+shader write its colours through the output's `display`. The same program
+draws in an ordinary window too:
+
+```nox
+out := surface.output(device, .{ .hdr = true });       // 16-bit floats where the screen is HDR, else the ordinary format
+display := device.buffer_with("display"&, .{ .storage = true }, [out.display]&);
+surface.configure(device, .{ .format = out.format, .width = size[0], .height = size[1] });
+
+shade := proc.fragment(display: *gpu.Display, glow: *Vec(3, f32)) -> Vec(4, f32) {
+    // amounts of light, 1 as bright as white; `headroom` is how far above that the screen goes
+    light := vec.min(glow*, Vec(3, f32).splat(display*.headroom));
+    return display*.color(light);
+};
+```
+
+- Each system takes such colours in its own way: a desktop window of 16-bit
+  floats wants amounts of light, a page's canvas sRGB's numbers going on
+  above 1, and on Windows white is not 1 but what the user has set
+  ("SDR content brightness"). `Display.color` knows them all; without HDR it
+  is the usual sRGB. In WGSL, `white`, `headroom` and `encoded` are three
+  numbers to do it with.
+- `out.hdr` is true where the window can and its screen is switched to HDR:
+  on Windows (Direct3D 12 and Vulkan), macOS and in Chrome. On Linux it is
+  true wherever the desktop takes HDR windows (Vulkan on Wayland), as nobody
+  says how the screen is set, and the desktop then cuts off what the screen
+  hasn't got. Firefox and Safari don't show HDR canvases yet.
+- `headroom` changes with the screen's brightness, and the format when a
+  window moves to another screen: ask `output` again then (it takes a few
+  milliseconds at most). Linux and pages don't say how bright the screen
+  goes: `.headroom` in the options is what is taken there (4).
+- Without HDR, `.rgb10a2unorm` has finer shades than 8 bits at the same cost:
+  `surface.can_show(device, .rgb10a2unorm)`.
+
+What a window can't do at all (another format, a size beyond the device's) is
+an error like others: printed, counted in `device.errors()`, and
+`current_texture` gives `.failed`. A window of no size, such as a minimized
+one on Windows, gives `.occluded` until it is configured with one.
 
 On Linux, `gpu.Instance.new(.{ .window = win&.handle() })` lets the program
 draw in its windows with OpenGL too (`Screen` does it), on computers without a Vulkan card
@@ -1064,7 +1115,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
 | `tests/screen.nox` | `gpu.Screen` in a hidden window or a page's canvas: depth, samples, two passes, other sizes, a minimized window, a lost device and another screen after it (skipped where no window can be made) |
-| `tests/surface.nox` | three frames in a page's canvas (skipped elsewhere) |
+| `tests/window.nox` | a hidden window or a page's canvas: frames in every present mode, alpha mode and format that it has, and in the nearest where it hasn't; HDR; what it can't do is an error; the colours of `Display` on the GPU against the processor's; `-- vulkan`, `-- gl` or another (skipped where no window can be made) |
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, sixty pipelines and kernels for a few threads, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
 | `tests/slow_frame.nox` | a frame that keeps the GPU busy for 1.5 s, drawn in a hidden window: the frames after it come too, at worst as `.timeout`; `-- --backend NAME` (skipped where no window can be made) |
@@ -1098,6 +1149,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js MEDIA        # examples/web, after
 - `backends/web.nox`: a page; descriptors go to `js/gpu.js` as WebGPU's own
   dictionaries (structs with its names, which the glue makes objects),
   commands one function each.
+- `backends/screens.nox`: how bright a window's screen goes, as Windows and macOS say it.
 - `js/gpu.js`: the page's half (the functions of the module `"gpu"`).
 - `kernel.nox`: kernels written in Nox: their pipelines and bind groups, and what their checks report.
 - `drawing.nox`: vertex and fragment shaders written in Nox: a pipeline of the two, their groups and vertex buffers.
@@ -1136,6 +1188,9 @@ use a buffer or texture after its `destroy()`.
 
 ## Not yet
 
+- How bright an HDR screen goes on Linux, and whether it is switched to HDR.
+  Wayland's colour management protocol says both, and gpu doesn't ask it:
+  `OutputOptions.headroom` is what is taken.
 - A cache of compiled pipelines kept between runs. wgpu-native's C API
   has none, and wgpu's own is Vulkan only (empty on Direct3D 12). The
   driver's cache keeps them on Vulkan (a warm start of Roamstead's 21

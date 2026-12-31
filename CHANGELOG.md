@@ -44,6 +44,18 @@ which may break code. What does is marked **breaking** here.
   `kernel_start`, and a second fragment shader for `drawing` and
   `drawing_start`. `device.can_run` and `device.can_draw` say which. The
   README's "What only some GPUs have" tells more.
+- **A window takes the nearest it can**: `configure` asked for a present mode
+  or a transparency that the window hasn't got ended the program, as did a
+  size of 0. Now the first two are wishes (`surface.present_mode` and
+  `surface.alpha_mode` say what comes of them), a window of no size gives
+  `.occluded`, and a format it can't show is an error like others.
+  `surface.can_show` says which formats it can.
+- **HDR windows**: `surface.output(device, .{ .hdr = true })` gives the format
+  for colours brighter than white where the screen has them, and
+  `gpu.Display`, with which one shader writes the right colours in every
+  window. The README's "Windows" has them.
+- On a Mac, a window's colours are sRGB's. They were the screen's own, too
+  strong on nearly every one.
 - `DeviceOptions.allocator` is where gpu takes the memory that it keeps for
   a device: uploads, shaders' names and errors, a `Timer`'s times.
 - `set_vertex_buffer`, `set_index_buffer`, `draw_indirect` and

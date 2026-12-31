@@ -13,6 +13,7 @@ using std.prelude;
 builtin := import("builtin");
 c := import("c");
 gpu := import("../gpu.nox");
+screens := import("screens.nox");
 w := import("webgpu/wgpu.h");
 Stream := std.Stream;
 Word := std.atomic.Value(u32);
@@ -176,6 +177,10 @@ export {
     queue_timestamp_period,
     surface_drop,
     surface_format,
+    surface_output,
+    surface_can_show,
+    surface_present_mode,
+    surface_alpha_mode,
     surface_configure,
     surface_texture,
     surface_present,
@@ -305,6 +310,7 @@ static instance_on_xlib: [8]bool = [false].repeat(8);      // made for a window 
 static devices: [32]Device = [null].repeat(32);
 static device_backends: [32]gpu.Backend = undefined;
 static device_makers: [32]u32 = undefined;       // each card's maker, by PCI id
+static device_adapters: [32]Adapter = [null].repeat(32);     // each one's adapter (a reference of its own), which a window is asked about
 static device_allocators: [32]std.mem.Allocator = undefined;     // `DeviceOptions.allocator`, for what error scopes catch
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
 static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
@@ -564,9 +570,17 @@ knows_xlib := proc(inst: Instance) -> bool {
 };
 
 instance_surface := proc(inst: Instance, h: std.WindowHandle) -> ?Surface {
+    s := made_surface(inst, h)? orelse return null;
+    if shown_of(s, true)? => a: {
+        a*.window = h;
+    }
+    return s;
+};
+
+made_surface := proc(inst: Instance, h: std.WindowHandle) -> ?Surface {
     if h.xcb => x: and knows_xlib(inst) and xlib_display()? => display: {
         // (every surface has to be on the display that the instance knows)
-        return instance_surface(inst, .{ .xlib = .{ .display = display, .window = x.window } });
+        return made_surface(inst, .{ .xlib = .{ .display = display, .window = x.window } });
     }
     desc := std.mem.zeroes(w.WGPUSurfaceDescriptor);
     switch h {
@@ -825,6 +839,8 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
             devices[index] = device;
             device_backends[index] = adapter_backend(a);
             device_makers[index] = adapter_maker(a);
+            w.wgpuAdapterAddRef(a);
+            device_adapters[index] = a;
             tables mut&.unlock();
             return device;
         }
@@ -842,15 +858,21 @@ device_queue := proc(d: Device) -> Queue {
 };
 
 device_drop := proc(d: Device) {
+    adapter: Adapter = null;
     tables mut&.lock();
     for slot: in devices mut&[..], i: usize in 0.. {
         if slot* == d {
             slot* = null;
+            adapter = device_adapters[i];
+            device_adapters[i] = null;
             device_taken[i] = false;
         }
     }
     tables mut&.unlock();
     w.wgpuDeviceRelease(d);
+    if adapter != null {
+        w.wgpuAdapterRelease(adapter);
+    }
 };
 
 device_index := proc(d: Device) -> ?usize {
@@ -2323,12 +2345,19 @@ queue_done_start := proc(q: Queue) -> u32 {
 // takes too long.
 Shown := struct {
     surface: Surface = null,
+    window: ?std.WindowHandle = null,
     device: Device = null,
+    state: Shows = .nothing_yet,
     first: First = .nothing,
     // the marks in the queue of the last two frames shown, the older first
     // (each `queue_done_start`'s)
     frames: [2]?u32 = [null, null],
 };
+
+// Whether a window has pictures to draw in: not before it is configured, nor
+// at no size, nor after a `configure` that asked for what can't be done
+// (wgpu-native would end the program there, so it isn't told).
+Shows := union { nothing_yet:, pictures:, no_size:, refused: };
 
 // What is waited for before a picture: on Vulkan the frame before the last
 // one, whose picture may come round again. That costs no time, the card
@@ -2424,30 +2453,162 @@ surface_drop := proc(s: Surface) {
     w.wgpuSurfaceRelease(s);
 };
 
-surface_format := proc(s: Surface, a: Adapter) -> gpu.TextureFormat {
-    caps := std.mem.zeroes(w.WGPUSurfaceCapabilities);
-    _ = w.wgpuSurfaceGetCapabilities(s, a, caps mut&);
-    defer w.wgpuSurfaceCapabilitiesFreeMembers(caps);
-    if caps.formatCount == 0 {
-        return .bgra8unorm;
+// What a window can do for a device: nothing at all, when the two don't go
+// together (a window of another display's card).
+Abilities := struct {
+    formats: [32]w.WGPUTextureFormat = undefined,
+    format_count: usize = 0,
+    present: [4]bool = [false].repeat(4),        // by `gpu.PresentMode`'s order
+    alpha: [2]bool = [false].repeat(2),          // by `gpu.AlphaMode`'s
+    usages: u64 = 0,
+};
+
+abilities := proc(s: Surface, a: Adapter) -> Abilities {
+    out := Abilities{ };
+    if a == null {
+        return out;
     }
-    format := caps.formats?[0]*;
-    for k: in 0..caps.formatCount {
-        f := caps.formats?[k]*;
-        if f == w.WGPUTextureFormat_BGRA8Unorm or f == w.WGPUTextureFormat_RGBA8Unorm {
-            format = f;
-            break;
+    caps := std.mem.zeroes(w.WGPUSurfaceCapabilities);
+    if w.wgpuSurfaceGetCapabilities(s, a, caps mut&) != w.WGPUStatus_Success {
+        return out;
+    }
+    defer w.wgpuSurfaceCapabilitiesFreeMembers(caps);
+    out.format_count = std.math.min(usize.from(caps.formatCount), out.formats.len);
+    for k: in 0..out.format_count {
+        out.formats[k] = caps.formats?[k]*;
+    }
+    for k: in 0..usize.from(caps.presentModeCount) {
+        for mode: in PRESENT_MODE&, has: in out.present mut& {
+            has* = has* or caps.presentModes?[k]* == mode*;
         }
     }
-    return format_from(format);
+    for k: in 0..usize.from(caps.alphaModeCount) {
+        for mode: in ALPHA_MODE&, has: in out.alpha mut& {
+            has* = has* or caps.alphaModes?[k]* == mode*;
+        }
+    }
+    out.usages = caps.usages;
+    return out;
+};
+
+Abilities.has_format := proc(self: *Self, format: gpu.TextureFormat) -> bool {
+    wanted := TEXTURE_FORMAT[gpu.TextureFormat.tag_of(format)];
+    for f: in self*.formats&[0..self*.format_count] {
+        if f* == wanted {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The 8-bit format that the window names first.
+Abilities.plain_format := proc(self: *Self) -> gpu.TextureFormat {
+    for f: in self*.formats&[0..self*.format_count] {
+        if f* == w.WGPUTextureFormat_BGRA8Unorm or f* == w.WGPUTextureFormat_RGBA8Unorm {
+            return format_from(f*);
+        }
+    }
+    return format_from(self*.formats[0]) if self*.format_count > 0 else .bgra8unorm;
+};
+
+Abilities.present_mode := proc(self: *Self, wanted: gpu.PresentMode) -> gpu.PresentMode {
+    mode := wanted;
+    while !self*.present[gpu.PresentMode.tag_of(mode)] {
+        switch mode {
+            .immediate do { mode = .mailbox }
+            else { return .fifo }                // (every window has it)
+        }
+    }
+    return mode;
+};
+
+adapter_of := proc(d: Device) -> Adapter {
+    return device_adapters[device_index(d)? orelse return null];
+};
+
+surface_format := proc(s: Surface, a: Adapter) -> gpu.TextureFormat {
+    can := abilities(s, a);
+    return can&.plain_format();
+};
+
+// The 16-bit floats of a window are amounts of light, which may go above 1, on
+// Vulkan, Metal and Direct3D 12 (scRGB). On OpenGL they are cut off there.
+surface_output := proc(s: Surface, d: Device, options: gpu.OutputOptions) -> gpu.Output {
+    can := abilities(s, adapter_of(d));
+    i := device_index(d)? orelse return plain_output(can&);
+    if options.hdr and device_backends[i] != .gl and can&.has_format(.rgba16float) {
+        if shown_of(s, false)? => a: {
+            screen := screens.of(a*.window? orelse return plain_output(can&));
+            if screen.hdr {
+                headroom := screen.headroom? orelse options.headroom;
+                return .{ .format = .rgba16float, .hdr = true, .display = .{ .white = screen.white, .headroom = headroom, .encoded = 0 } };
+            }
+        }
+    }
+    return plain_output(can&);
+};
+
+plain_output := proc(can: *Abilities) -> gpu.Output {
+    return .{ .format = can.plain_format(), .hdr = false, .display = .{ } };
+};
+
+surface_can_show := proc(s: Surface, d: Device, format: gpu.TextureFormat) -> bool {
+    can := abilities(s, adapter_of(d));
+    return can&.has_format(format);
+};
+
+surface_present_mode := proc(s: Surface, d: Device, wanted: gpu.PresentMode) -> gpu.PresentMode {
+    can := abilities(s, adapter_of(d));
+    return can&.present_mode(wanted);
+};
+
+surface_alpha_mode := proc(s: Surface, d: Device, wanted: gpu.AlphaMode) -> gpu.AlphaMode {
+    can := abilities(s, adapter_of(d));
+    return wanted if can.alpha[gpu.AlphaMode.tag_of(wanted)] else .opaque;
 };
 
 surface_configure := proc(s: Surface, d: Device, config: *gpu.SurfaceConfiguration) {
+    i := device_index(d)? orelse return;
+    kept := shown_of(s, true);
+    if kept? => a: {
+        a.forget();
+        a*.device = d;
+        a*.first = first_of(d);
+        a*.state = .no_size if config*.width == 0 or config*.height == 0 else .refused;
+    }
+    if is_lost(d) or config*.width == 0 or config*.height == 0 {
+        return;
+    }
+    // what wgpu-native would end the program for
+    can := abilities(s, device_adapters[i]);
+    text: [256]u8 = undefined;
+    if can.format_count == 0 {
+        refuse(i, "Surface.configure: this window can't show pictures of this device's GPU"&);
+        return;
+    }
+    if !can&.has_format(config*.format) {
+        refuse(i, f"Surface.configure: the window can't show pictures of `.{config*.format.tag_name()}` (`Surface.output` gives a format it can)".write_to(text mut&).ok orelse ""&);
+        return;
+    }
+    if config*.usage.bits() & ~can.usages != 0 {
+        refuse(i, "Surface.configure: the window's pictures can't have one of these usages"&);
+        return;
+    }
+    most := device_limits(d).max_texture_dimension_2d;
+    if config*.width > most or config*.height > most {
+        refuse(i, f"Surface.configure: pictures of {config*.width}x{config*.height}, and this device's go to {most}x{most}".write_to(text mut&).ok orelse ""&);
+        return;
+    }
     formats: [8]w.WGPUTextureFormat = undefined;
     assert(config*.view_formats.len <= formats.len);
     for f: in config*.view_formats, out: in formats mut&[0..config*.view_formats.len] {
+        if !same_texels(f*, config*.format) or device_backends[i] == .gl {
+            refuse(i, f"Surface.configure: pictures of `.{config*.format.tag_name()}` can't be seen as `.{f*.tag_name()}`".write_to(text mut&).ok orelse ""&);
+            return;
+        }
         out* = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(f*)];
     }
+    see_through := config*.alpha == .premultiplied and can.alpha[gpu.AlphaMode.tag_of(.premultiplied)];
     c := std.mem.zeroes(w.WGPUSurfaceConfiguration);
     c.device = d;
     c.format = TEXTURE_FORMAT[gpu.TextureFormat.tag_of(config*.format)];
@@ -2456,18 +2617,43 @@ surface_configure := proc(s: Surface, d: Device, config: *gpu.SurfaceConfigurati
     c.height = config*.height;
     c.viewFormatCount = config*.view_formats.len;
     c.viewFormats = formats[&];
-    c.alphaMode = ALPHA_MODE[gpu.AlphaMode.tag_of(config*.alpha)];
-    c.presentMode = PRESENT_MODE[gpu.PresentMode.tag_of(config*.present)];
+    // (without `.opaque`, what the window has in its place)
+    c.alphaMode = w.WGPUCompositeAlphaMode_Premultiplied if see_through else w.WGPUCompositeAlphaMode_Auto;
+    c.presentMode = PRESENT_MODE[gpu.PresentMode.tag_of(can&.present_mode(config*.present))];
     w.wgpuSurfaceConfigure(s, c&);
-    if shown_of(s, true)? => a: {
-        a.forget();
-        a*.device = d;
-        a*.first = first_of(d);
+    if kept? => a: {
+        a*.state = .pictures;
+        if a*.window? => window: {
+            screens.use_colors(window, config*.format == .rgba16float);
+        }
     }
+};
+
+// Whether two formats of a window differ at most in what sRGB does.
+same_texels := proc(a: gpu.TextureFormat, b: gpu.TextureFormat) -> bool {
+    plain := proc(f: gpu.TextureFormat) -> gpu.TextureFormat {
+        return .bgra8unorm if f == .bgra8unorm_srgb else .rgba8unorm if f == .rgba8unorm_srgb else f;
+    };
+    return plain(a) == plain(b);
+};
+
+// An error of gpu's own about a device, told and counted as wgpu's are.
+refuse := proc(device: usize, message: *str) {
+    if scope_catch(device, .validation, message) {
+        return;
+    }
+    eprintln(f"gpu error: {message}");
+    _ = device_error_counts[device] mut&.fetch_add(1, .relaxed);
 };
 
 surface_texture := proc(s: Surface) -> Result(gpu.SurfaceError, Texture) {
     if shown_of(s, false)? => a: {
+        switch a*.state {
+            .nothing_yet do { return .outdated }
+            .no_size do { return .occluded }
+            .refused do { return .failed }
+            .pictures do { }
+        }
         if !a.ready() {
             return .timeout;
         }
