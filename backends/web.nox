@@ -52,6 +52,7 @@ export {
     render_pipeline_of,
     instance_drop,
     instance_adapter,
+    instance_has_adapters,
     instance_surface,
     adapter_drop,
     adapter_name,
@@ -696,6 +697,11 @@ instance_adapter := proc(i: Instance, s: Stream, options: *gpu.AdapterOptions) -
         .ok => found: do { return Object{ .id = found } }
         .err => e: do { return .canceled if e == .canceled else .no_adapter }
     }
+};
+
+// (what a page has can only be asked for: `instance_adapter`)
+instance_has_adapters := proc(_: Instance) -> bool {
+    return true;
 };
 
 instance_surface := proc(i: Instance, h: std.WindowHandle) -> ?Surface {

@@ -872,8 +872,11 @@ Instance.adapter := proc(self: Self, s: std.Stream, options: AdapterOptions) -> 
 // A window's surface, from its `std.WindowHandle` (what a window
 // library's `handle()` gives): `.no_surface` for a kind of window this
 // backend can't draw in (a page's canvas on the desktop, an X11 window in
-// a page).
+// a page), `.no_adapter` on a computer without a GPU or a driver for one.
 Instance.surface := proc(self: Self, window: std.WindowHandle) -> Result(Error, Surface) {
+    if !impl.instance_has_adapters(self.raw) {
+        return .no_adapter;
+    }
     raw := impl.instance_surface(self.raw, window)? orelse return .no_surface;
     return Surface{ .raw = raw };
 };

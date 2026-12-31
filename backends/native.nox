@@ -87,6 +87,7 @@ export {
     render_pipeline_of,
     instance_drop,
     instance_adapter,
+    instance_has_adapters,
     instance_surface,
     adapter_drop,
     adapter_name,
@@ -309,6 +310,7 @@ answer := proc(user: ?[*mut]u8, ok: bool, value: usize) {
 // instructions at a time, never across a call into wgpu).
 static instances: [8]Instance = [null].repeat(8);
 static instance_on_xlib: [8]bool = [false].repeat(8);      // made for a window of xcb's, with `xlib_display`
+static instance_sure: [8]bool = [false].repeat(8);         // it has a GPU, whatever computer this is
 static devices: [32]Device = [null].repeat(32);
 static device_backends: [32]gpu.Backend = undefined;
 static device_makers: [32]u32 = undefined;       // each card's maker, by PCI id
@@ -512,10 +514,12 @@ instance_new := proc(options: *gpu.InstanceOptions) -> Instance {
     desc.nextInChain = extras.chain mut&;
     inst := w.wgpuCreateInstance(desc&);
     tables mut&.lock();
-    for i: in instances mut&[..], on: in instance_on_xlib mut&[..] {
+    for i: in instances mut&[..], on: in instance_on_xlib mut&[..], sure: in instance_sure mut&[..] {
         if i* == null {
             i* = inst;
             on* = on_xlib;
+            // (Windows always has Direct3D 12, macOS Metal)
+            sure* = builtin.target.os != .linux and options*.backend == null;
             break;
         }
     }
@@ -569,6 +573,18 @@ knows_xlib := proc(inst: Instance) -> bool {
         }
     }
     return false;
+};
+
+// Whether `inst` has any GPU at all. (Without one, wgpu ends the program
+// when it is asked for a surface.)
+instance_has_adapters := proc(inst: Instance) -> bool {
+    tables mut&.lock();
+    known := false;
+    for i: in instances&[..], sure: in instance_sure&[..] {
+        if i* == inst { known = sure* }
+    }
+    tables mut&.unlock();
+    return known or w.wgpuInstanceEnumerateAdapters(inst, null, null) > 0;
 };
 
 instance_surface := proc(inst: Instance, h: std.WindowHandle) -> ?Surface {

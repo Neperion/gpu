@@ -451,8 +451,10 @@ export class Gpu {
                 },
                 canvas_context(id) {
                     const canvas = self.canvas(id);
-                    const context = canvas?.getContext?.("webgpu");
-                    return context ? { canvas, context } : null;
+                    if (!canvas?.getContext || !globalThis.GPUCanvasContext) return null;
+                    // (its context when it is configured: a canvas has one of
+                    // a kind, and a page without a GPU draws in it otherwise)
+                    return { canvas, context: null };
                 },
                 preferred_format: (name) => give(gpu.getPreferredCanvasFormat(), name),
                 configure(surface, config, width, height) {
@@ -467,6 +469,7 @@ export class Gpu {
                     config.toneMapping = { mode: config.format === "rgba16float" ? "extended" : "standard" };
                     surface.refused = false;
                     try {
+                        surface.context ??= surface.canvas.getContext("webgpu");
                         surface.context.configure(config);
                     } catch (e) {
                         surface.refused = true;     // (the context goes on as it was before)

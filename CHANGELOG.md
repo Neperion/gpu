@@ -19,6 +19,10 @@ which may break code. What does is marked **breaking** here.
   program that asked `device.kernel_fault` heard of it.
 - [Everyday tasks](docs/everyday.md): thirteen programs to copy, built and run
   by the tests.
+- **A computer without a graphics card, or without a driver for it, is an
+  error**: on Linux, asking for a window's surface there ended the program.
+  In a page without WebGPU, the canvas stays free, so that the program can
+  draw in it another way.
 - `timer.flush` alone is enough: without a `collect` before it, it gave no
   times.
 - `device.read_texture(s, texture, out)` reads a texture back in one call.
