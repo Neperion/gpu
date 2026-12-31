@@ -178,6 +178,8 @@ export {
     surface_drop,
     surface_format,
     surface_output,
+    surface_display,
+    surface_screen,
     surface_can_show,
     surface_present_mode,
     surface_alpha_mode,
@@ -2540,12 +2542,31 @@ surface_output := proc(s: Surface, d: Device, options: gpu.OutputOptions) -> gpu
         if shown_of(s, false)? => a: {
             screen := screens.of(a*.window? orelse return plain_output(can&));
             if screen.hdr {
-                headroom := screen.headroom? orelse options.headroom;
-                return .{ .format = .rgba16float, .hdr = true, .display = .{ .white = screen.white, .headroom = headroom, .encoded = 0 } };
+                return .{ .format = .rgba16float, .hdr = true, .display = light_display(screen, options) };
             }
         }
     }
     return plain_output(can&);
+};
+
+// For a window of 16-bit floats on `screen`.
+light_display := proc(screen: screens.Screen, options: gpu.OutputOptions) -> gpu.Display {
+    headroom: f32 = screen.headroom? orelse options.headroom if screen.hdr else 1.0;
+    return .{ .white = screen.white, .headroom = headroom, .encoded = 0 };
+};
+
+surface_display := proc(s: Surface, d: Device, format: gpu.TextureFormat, options: gpu.OutputOptions) -> gpu.Display {
+    i := device_index(d)? orelse return .{ };
+    if format != .rgba16float or device_backends[i] == .gl {
+        return .{ };
+    }
+    a := shown_of(s, false)? orelse return .{ };
+    return light_display(screens.of(a*.window? orelse return .{ }), options);
+};
+
+surface_screen := proc(s: Surface) -> u64 {
+    a := shown_of(s, false)? orelse return 0;
+    return screens.mark(a*.window? orelse return 0);
 };
 
 plain_output := proc(can: *Abilities) -> gpu.Output {

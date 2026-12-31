@@ -72,7 +72,7 @@ App.new := proc(win: media.Window, stop_after: usize) -> Result(gpu.Error, Self)
     scatter(device, particles, win&.size());
     mover := device.kernel(move);
     dots := screen&.drawing(place, shade, .{
-        .targets = [gpu.ColorTarget{ .format = screen.format, .blend = gpu.BlendState.alpha_blending() }]&,
+        .targets = [gpu.ColorTarget{ .format = screen.output.format, .blend = gpu.BlendState.alpha_blending() }]&,
         .primitive = .{ .topology = .triangle_strip },
         .steps = [gpu.VertexStepMode{ .instance }]&,
     });

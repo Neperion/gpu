@@ -184,6 +184,16 @@ picture this frame.
   gone. Nothing is hidden: `render_pass` and `show` are calls the program
   makes, and every part (`device`, `surface`, `encoder`, `view`) is there
   for a program that needs more.
+- **The format stays** what it was when the window opened, though a window
+  can be dragged from an HDR screen to an ordinary one: a format that changes
+  makes every pipeline of the program unusable, and a program finds that out
+  on somebody's desk with two screens. 16-bit floats show the right colours
+  on both, so only the numbers in `screen.display` follow the window, and
+  the program has nothing to do. The price: a window that opened on the
+  ordinary screen has no colours brighter than white on the other one until
+  its `Screen` is opened again.
+- `render_pass` takes its colour in sRGB's numbers whatever the window
+  takes, as every colour picker gives them.
 - `screen&.drawing` fills in the window's format, samples and depth, since
   a pipeline that differs from its pass in one of them is WebGPU's most
   common error.

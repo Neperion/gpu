@@ -20,6 +20,8 @@ export {
 ScreenOptions := struct {
     depth: ?gpu.TextureFormat = null,    // a depth texture for each frame, of this format: `.depth24plus`
     samples: u32 = 1,                    // 4: four samples a pixel (every card has 1 and 4)
+    output: gpu.OutputOptions = .{ },    // `.{ .hdr = true }`: colours brighter than white, where the window and its screen have them
+    format: ?gpu.TextureFormat = null,   // rather this one, if the window has it: `.rgb10a2unorm` has finer shades (`Screen.output.format` says which it is)
     present: gpu.PresentMode = .fifo,    // `SurfaceConfiguration.present`
     alpha: gpu.AlphaMode = .opaque,      // `SurfaceConfiguration.alpha`
     usage: gpu.TextureUsage = .{ .render_attachment = true },    // with `.copy_src` too, a frame's picture can be copied
@@ -43,13 +45,16 @@ ScreenOptions := struct {
 //   }
 //
 // Its parts are there for all else: `device` makes buffers, textures and
-// kernels, `format` is what a pipeline of your own must draw.
+// kernels, `output.format` is what a pipeline of your own must draw, `display`
+// what a shader's `gpu.Display` is bound to.
 Screen := struct {
     device: gpu.Device,
     adapter: gpu.Adapter,
     instance: gpu.Instance,
     surface: gpu.Surface,
-    format: gpu.TextureFormat,           // the window's
+    output: gpu.Output,                  // what the window's pictures are made of: the format stays, `output.display` follows the screen the window is on
+    display: gpu.Buffer(gpu.Display),    // `output.display` for shaders, always as it is now: they give `display*.color(light)`
+    on: u64 = 0,                         // `surface.screen` when `display` was written
     size: [2]u32 = [0, 0],               // of the last frame, in pixels
     options: ScreenOptions,
     depth: ?Layer = null,
@@ -76,6 +81,7 @@ Frame := struct {
     samples: ?gpu.TextureView = null,    // with more than one of `ScreenOptions.samples`: drawn in instead of `view`
     queue: gpu.Queue,
     surface: gpu.Surface,
+    display: gpu.Display = .{ },         // the window's
 };
 
 // The GPU for a window of `size` pixels (what a window library's `handle()`
@@ -99,12 +105,19 @@ Screen.open := proc(s: std.Stream, window: std.WindowHandle, size: [2]u32, optio
     }
     device := try adapter.device(s, wanted.device);
     opened = true;
+    output := surface.output(device, wanted.output);
+    if wanted.format? => format: and format != output.format and surface.can_show(device, format) {
+        display := surface.display(device, format, wanted.output);
+        output = .{ .format = format, .hdr = display.headroom > 1, .display = display };
+    }
     screen := Self{
         .device = device,
         .adapter = adapter,
         .instance = instance,
         .surface = surface,
-        .format = surface.preferred_format(adapter),
+        .output = output,
+        .display = device.buffer_with("display"&, .{ .storage = true, .uniform = true, .copy_src = true, .copy_dst = true }, [output.display]&),
+        .on = surface.screen(),
         .options = wanted,
     };
     screen mut&.resize(size);
@@ -115,6 +128,7 @@ Screen.drop := proc(this: *mut Self) {
     if this*.coming? => pending: { pending.abandon() }
     if this*.faults? => look: { look.copy.drop() }
     this.drop_layers();
+    this*.display.drop();
     this*.device.drop();
     this*.surface.drop();
     this*.adapter.drop();
@@ -127,7 +141,7 @@ Screen.drop := proc(this: *mut Self) {
 // that.
 Screen.drawing := proc(this: *Self, vertex: compl, fragment: compl, options: gpu.DrawingOptions = .{ }) -> gpu.Drawing(vertex.type, fragment.type) {
     filled := options;
-    plain := [gpu.ColorTarget{ .format = this*.format }];
+    plain := [gpu.ColorTarget{ .format = this*.output.format }];
     if options.targets.len == 0 {
         filled.targets = plain&;
     }
@@ -178,6 +192,7 @@ Screen.frame := proc(this: *mut Self, size: [2]u32) -> Result(gpu.Error, ?Frame)
             }
         }
     }
+    this.follow_screen();
     frame := Frame{
         .encoder = this*.device.encoder("frame"&),
         .view = texture.view(),
@@ -185,11 +200,30 @@ Screen.frame := proc(this: *mut Self, size: [2]u32) -> Result(gpu.Error, ?Frame)
         .size = size,
         .queue = this*.device.queue,
         .surface = this*.surface,
+        .display = this*.output.display,
     };
     this.watch(frame.encoder);
     if this*.depth? => layer: { frame.depth = layer.view }
     if this*.samples? => layer: { frame.samples = layer.view }
     return frame;
+};
+
+// Keeps `display` right when the window was moved to another screen, or a
+// Mac's goes brighter or darker. (Nothing to do but for 16-bit floats: all
+// others take the same numbers everywhere.) Internal.
+Screen.follow_screen := proc(this: *mut Self) {
+    if this*.output.format != .rgba16float {
+        return;
+    }
+    on := this*.surface.screen();
+    if on == this*.on {
+        return;
+    }
+    this*.on = on;
+    display := this*.surface.display(this*.device, this*.output.format, this*.options.output);
+    this*.output.display = display;
+    this*.output.hdr = display.headroom > 1;
+    this*.device.queue.write(this*.display, 0, [display]&);
 };
 
 // Tells of a failed check in the frames before, without waiting: one frame
@@ -212,7 +246,8 @@ Screen.watch := proc(this: *mut Self, encoder: gpu.CommandEncoder) {
     }
 };
 
-// A pass that draws in the window, after filling it with `clear`. Null
+// A pass that draws in the window, after filling it with `clear`: a color in
+// sRGB's numbers, as in a picture, which looks the same in every window. Null
 // keeps what earlier passes of this frame drew, colors and depth.
 Frame.render_pass := proc(self: Self, clear: ?gpu.Color = gpu.Color{ }) -> gpu.RenderPass {
     load: gpu.LoadOp = .clear if clear != null else .load;
@@ -220,13 +255,31 @@ Frame.render_pass := proc(self: Self, clear: ?gpu.Color = gpu.Color{ }) -> gpu.R
         .view = self.samples? orelse self.view,
         .resolve = self.view if self.samples != null else null,
         .load = load,
-        .clear = clear? orelse .{ },
+        .clear = cleared(clear? orelse .{ }, self.display),
     };
     depth: ?gpu.DepthStencilAttachment = null;
     if self.depth? => view: {
         depth = .{ .view = view, .depth_load = load };
     }
     return self.encoder.render_pass(.{ .label = "screen"&, .colors = [color]&, .depth_stencil = depth });
+};
+
+// `color` in the numbers a window takes: amounts of light, for one of 16-bit
+// floats on a desktop.
+cleared := proc(color: gpu.Color, display: gpu.Display) -> gpu.Color {
+    if display.encoded != 0 {
+        return color;
+    }
+    white: f64 = display.white;
+    return .{ .r = light(color.r) * white, .g = light(color.g) * white, .b = light(color.b) * white, .a = color.a };
+};
+
+// The amount of light that a number of sRGB stands for, going on above 1.
+light := proc(number: f64) -> f64 {
+    if number <= 0.04045 {
+        return number / 12.92;
+    }
+    return std.math.pow((number + 0.055) / 1.055, 2.4);
 };
 
 // Sends the frame's work to the GPU and shows its picture. The frame is
@@ -246,7 +299,7 @@ Screen.resize := proc(this: *mut Self, size: [2]u32) {
     this*.size = size;
     options := this*.options&;
     this*.surface.configure(this*.device, .{
-        .format = this*.format,
+        .format = this*.output.format,
         .usage = options*.usage,
         .width = size[0],
         .height = size[1],
@@ -258,7 +311,7 @@ Screen.resize := proc(this: *mut Self, size: [2]u32) {
         this*.depth = this.layer("depth"&, format);
     }
     if options*.samples > 1 {
-        this*.samples = this.layer("samples"&, this*.format);
+        this*.samples = this.layer("samples"&, this*.output.format);
     }
 };
 

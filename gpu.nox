@@ -1538,14 +1538,17 @@ Device.texture_with := proc(self: Self, d: TextureDescriptor, texels: *[]u8) -> 
     return upload.texture_with(self, d, texels);
 };
 
-// What `texture` holds, into `out`: its rows packed, one layer after the
-// other, as `texture_with` takes them. It waits for the GPU, so it is right
-// for screenshots, tests and results, not for each frame. The texture needs
-// `.copy_src` among its usages; `mip` picks a smaller level. Any format but
-// depth and stencil.
-Device.read_texture := proc(self: Self, s: std.Stream, texture: Texture, out: *mut []u8, mip: u32 = 0) -> Result(Error) {
-    return readback.read_texture(self, s, texture, out, mip);
-};
+with T: type {
+    // What `texture` holds, into `out`: its rows packed, one layer after the
+    // other, as `texture_with` takes them: a picture's pixels, `[4]f16` for
+    // `.rgba16float`, or bytes. It waits for the GPU, so it is right for
+    // screenshots, tests and results, not for each frame. The texture needs
+    // `.copy_src` among its usages; `mip` picks a smaller level. Any format
+    // but depth and stencil.
+    Device.read_texture := proc(self: Self, s: std.Stream, texture: Texture, out: *mut []T, mip: u32 = 0) -> Result(Error) {
+        return readback.read_texture(self, s, texture, std.mem.mut_bytes_of(out), mip);
+    };
+}
 
 // Bytes, rows and size of a format's texel blocks (1 x 1 texels except
 // compressed formats; `bytes` 0 for depth and stencil).
@@ -3382,6 +3385,21 @@ Surface.preferred_format := proc(self: Self, adapter: Adapter) -> TextureFormat 
 // from the main thread.
 Surface.output := proc(self: Self, device: Device, options: OutputOptions = .{ }) -> Output {
     return impl.surface_output(self.raw, device.raw, options);
+};
+
+// `output`'s numbers for a window whose pictures stay of `format`, wherever it
+// is moved and however its screen is set: one of 16-bit floats shows the right
+// colours on an ordinary screen too, with a `headroom` of 1.
+Surface.display := proc(self: Self, device: Device, format: TextureFormat, options: OutputOptions = .{ }) -> Display {
+    return impl.surface_display(self.raw, device.raw, format, options);
+};
+
+// A number that changes when `output` and `display` may give something else:
+// one for each screen the window can be on, and on a Mac for how bright that
+// goes now. It is there to be asked for each frame, which `display` is too slow
+// for. (Always 0 on Linux and in a page, which don't say.)
+Surface.screen := proc(self: Self) -> u64 {
+    return impl.surface_screen(self.raw);
 };
 
 // Whether the window can show pictures of `format`: `.rgb10a2unorm`, for one,

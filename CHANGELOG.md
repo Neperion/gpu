@@ -17,7 +17,7 @@ which may break code. What does is marked **breaking** here.
   fails in a debug or safe build is printed with its line at the next
   `device.read`, `read_texture` or frame of a `gpu.Screen`. Before, only a
   program that asked `device.kernel_fault` heard of it.
-- [Everyday tasks](docs/everyday.md): twelve programs to copy, built and run
+- [Everyday tasks](docs/everyday.md): thirteen programs to copy, built and run
   by the tests.
 - `timer.flush` alone is enough: without a `collect` before it, it gave no
   times.
@@ -53,7 +53,9 @@ which may break code. What does is marked **breaking** here.
 - **HDR windows**: `surface.output(device, .{ .hdr = true })` gives the format
   for colours brighter than white where the screen has them, and
   `gpu.Display`, with which one shader writes the right colours in every
-  window. The README's "Windows" has them.
+  window. In a `gpu.Screen` it is the option `.output = .{ .hdr = true }`,
+  and `screen.display` is the buffer to bind, which follows the window to
+  other screens. The README's "Windows" has them.
 - On a Mac, a window's colours are sRGB's. They were the screen's own, too
   strong on nearly every one.
 - `DeviceOptions.allocator` is where gpu takes the memory that it keeps for

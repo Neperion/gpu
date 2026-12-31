@@ -10,6 +10,7 @@ c := import("c");
 export {
     Screen,
     of,
+    mark,
     use_colors,
     // for tests/window.nox
     windows_light,
@@ -38,6 +39,21 @@ of := proc(window: std.WindowHandle) -> Screen {
         return .{ .hdr = true };
     }
     return .{ .hdr = false };
+};
+
+// A number that changes with what `of` says, but for the settings of a screen
+// on Windows: finding those out takes too long for each frame.
+mark := proc(window: std.WindowHandle) -> u64 {
+    if builtin.target.os == .windows {
+        if window.win32 => x: {
+            return u64.from(MonitorFromWindow(x.hwnd, NEAREST));
+        }
+    } else if builtin.target.os == .macos {
+        if window.metal_layer => layer: {
+            return mac_mark(layer);
+        }
+    }
+    return 0;
 };
 
 // Tells macOS what the numbers in a window's pictures mean, after each
@@ -111,6 +127,7 @@ Path := struct.ordered { // DISPLAYCONFIG_PATH_INFO
 AskHeader := struct.ordered { kind: u32, size: u32, adapter: [2]u32, id: u32 };       // DISPLAYCONFIG_DEVICE_INFO_HEADER
 AskName := struct.ordered { header: AskHeader, name: [32]u16 = [0].repeat(32) };
 AskWhite := struct.ordered { header: AskHeader, level: u32 = 0 };                     // (in thousandths of 80 cd/m2)
+NEAREST: u32 = 2;                    // MONITOR_DEFAULTTONEAREST
 SOURCE_NAME: u32 = 1;
 SDR_WHITE_LEVEL: u32 = 11;
 ACTIVE_PATHS: u32 = 2;
@@ -153,7 +170,7 @@ describe := proc(output: Object) -> ?ScreenDesc {
 };
 
 windows_screen := proc(window: Object) -> Screen {
-    monitor := MonitorFromWindow(window, 2);        // (the nearest one)
+    monitor := MonitorFromWindow(window, NEAREST);
     made: ?Object = null;
     if CreateDXGIFactory1(FACTORY&, made mut&) < 0 {
         return .{ .hdr = false };
@@ -281,6 +298,20 @@ mac_screen := proc(layer: [*mut]u8) -> Screen {
     defer pop*(pool);
     screen := screen_of(layer);
     return mac_light(number(screen, "maximumExtendedDynamicRangeColorComponentValue"), number(screen, "maximumPotentialExtendedDynamicRangeColorComponentValue"));
+};
+
+// Which screen the layer is on, and how far that goes now.
+mac_mark := proc(layer: [*mut]u8) -> u64 {
+    if found("objc_msgSend") == 0 {
+        return 0;
+    }
+    push := (*proc.callconv(.C)() -> Obj).from(found("objc_autoreleasePoolPush"));
+    pop := (*proc.callconv(.C)(pool: Obj)).from(found("objc_autoreleasePoolPop"));
+    pool := push*();
+    defer pop*(pool);
+    screen := screen_of(layer);
+    now := number(screen, "maximumExtendedDynamicRangeColorComponentValue");
+    return std.hash.mix(u64.from(usize.from(screen)) ^ u64.bitcast(now));
 };
 
 // From what a screen says: how far it goes now, which is 1 until something

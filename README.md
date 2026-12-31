@@ -575,6 +575,45 @@ if (try screen mut&.frame(win&.size()))? => frame: {
   `Instance.new`, `instance.adapter` and `adapter.device` take: `.device =
   .{ .features = ... }`.
 
+**Colours brighter than white**, on an HDR screen: open the window with
+`.output = .{ .hdr = true }`, and let the shader write its colours through
+`screen.display`. The same program draws in an ordinary window too:
+
+```nox
+screen := try gpu.Screen.open(s, win&.handle(), win&.size(), .{ .output = .{ .hdr = true } });
+sun := screen&.drawing(place, shade);
+groups := sun.bind((), (screen.display, glow));
+
+shade := proc.fragment(display: *gpu.Display, glow: *Vec(3, f32)) -> Vec(4, f32) {
+    // amounts of light, 1 as bright as white; `headroom` is how far above that the screen goes
+    light := vec.min(glow*, Vec(3, f32).splat(display*.headroom));
+    return display*.color(light);
+};
+```
+
+- Each system takes such colours in its own way: a desktop window of 16-bit
+  floats wants amounts of light, a page's canvas sRGB's numbers going on
+  above 1, and on Windows white is not 1 but what the user has set
+  ("SDR content brightness"). `Display.color` knows them all; without HDR it
+  is the usual sRGB. In WGSL, `white`, `headroom` and `encoded` are three
+  numbers to do it with.
+- `screen.output.hdr` is true where the window can and its screen is
+  switched to HDR: on Windows (Direct3D 12 and Vulkan), macOS and in Chrome.
+  On Linux it is true wherever the desktop takes HDR windows (Vulkan on
+  Wayland), as nobody says how the screen is set, and the desktop then cuts
+  off what the screen hasn't got. Firefox and Safari don't show HDR canvases
+  yet.
+- The window's format is chosen once, so that pipelines go on fitting it.
+  `screen.display` follows the window to other screens: colours stay right on
+  an ordinary one, with a `headroom` of 1. A window that opened on an ordinary
+  screen stays an ordinary one until its `Screen` is opened again.
+- Linux and pages don't say how bright the screen goes: `.headroom` in
+  `.output` is what is taken there (4).
+- `render_pass`'s colour is in sRGB's numbers in every window.
+- Without HDR, `.format = .rgb10a2unorm` has finer shades than 8 bits at the
+  same cost. It is a wish, as `.present` is: `screen.output.format` says what
+  the window has.
+
 What it does can be written out too, for several windows on one device or
 a frame unlike this one:
 
@@ -615,39 +654,20 @@ the same way (`surface.alpha_mode`).
 surface.configure(device, .{ .format = format, .width = size[0], .height = size[1], .present = .immediate });
 ```
 
-**Colours brighter than white**, on an HDR screen: ask for them, and let the
-shader write its colours through the output's `display`. The same program
-draws in an ordinary window too:
+Without a `Screen`, `surface.output(device, .{ .hdr = true })` gives the
+format for colours brighter than white, and the `gpu.Display` for the
+shaders:
 
 ```nox
 out := surface.output(device, .{ .hdr = true });       // 16-bit floats where the screen is HDR, else the ordinary format
-display := device.buffer_with("display"&, .{ .storage = true }, [out.display]&);
+display := device.buffer_with("display"&, .{ .storage = true, .copy_dst = true }, [out.display]&);
 surface.configure(device, .{ .format = out.format, .width = size[0], .height = size[1] });
-
-shade := proc.fragment(display: *gpu.Display, glow: *Vec(3, f32)) -> Vec(4, f32) {
-    // amounts of light, 1 as bright as white; `headroom` is how far above that the screen goes
-    light := vec.min(glow*, Vec(3, f32).splat(display*.headroom));
-    return display*.color(light);
-};
+// each frame:
+if surface.screen() != on { // another screen, or another brightness: `display` takes up to a few milliseconds
+    on = surface.screen();
+    device.queue.write(display, 0, [surface.display(device, out.format)]&);
+}
 ```
-
-- Each system takes such colours in its own way: a desktop window of 16-bit
-  floats wants amounts of light, a page's canvas sRGB's numbers going on
-  above 1, and on Windows white is not 1 but what the user has set
-  ("SDR content brightness"). `Display.color` knows them all; without HDR it
-  is the usual sRGB. In WGSL, `white`, `headroom` and `encoded` are three
-  numbers to do it with.
-- `out.hdr` is true where the window can and its screen is switched to HDR:
-  on Windows (Direct3D 12 and Vulkan), macOS and in Chrome. On Linux it is
-  true wherever the desktop takes HDR windows (Vulkan on Wayland), as nobody
-  says how the screen is set, and the desktop then cuts off what the screen
-  hasn't got. Firefox and Safari don't show HDR canvases yet.
-- `headroom` changes with the screen's brightness, and the format when a
-  window moves to another screen: ask `output` again then (it takes a few
-  milliseconds at most). Linux and pages don't say how bright the screen
-  goes: `.headroom` in the options is what is taken there (4).
-- Without HDR, `.rgb10a2unorm` has finer shades than 8 bits at the same cost:
-  `surface.can_show(device, .rgb10a2unorm)`.
 
 What a window can't do at all (another format, a size beyond the device's) is
 an error like others: printed, counted in `device.errors()`, and
@@ -1114,7 +1134,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/shaders.nox` | vertex and fragment shaders in Nox: every kind of value from vertex buffers and on to the pixel, textures sampled without a level and in a vertex shader, two colors and a depth as results, discarded pixels, front and back, samples, a render bundle, and the checks of both reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
-| `tests/screen.nox` | `gpu.Screen` in a hidden window or a page's canvas: depth, samples, two passes, other sizes, a minimized window, a lost device and another screen after it (skipped where no window can be made) |
+| `tests/screen.nox` | `gpu.Screen` in a hidden window or a page's canvas: depth, samples, two passes, 16-bit floats and HDR, other sizes, a minimized window, a lost device and another screen after it (skipped where no window can be made) |
 | `tests/window.nox` | a hidden window or a page's canvas: frames in every present mode, alpha mode and format that it has, and in the nearest where it hasn't; HDR; what it can't do is an error; the colours of `Display` on the GPU against the processor's; `-- vulkan`, `-- gl` or another (skipped where no window can be made) |
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, sixty pipelines and kernels for a few threads, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |

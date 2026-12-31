@@ -77,7 +77,7 @@ round := proc(s: std.Stream) -> Result(gpu.Error) {
     defer painter.drop();
     painter.run((view,), WIDTH, HEIGHT);
     texels: [WIDTH * HEIGHT]Vec(4, u8) = undefined;
-    try device.read_texture(s, picture, std.mem.mut_bytes_of(texels mut&));
+    try device.read_texture(s, picture, texels mut&);
     for t: in texels, i: usize in 0.. {
         if !(t == [255, 0, 255 if i % WIDTH % 2 == 1 else 0, 255]).all() { return wrong("paint"&) }
     }

@@ -3,6 +3,8 @@
 // one (tests/hidden_window.nox), or a page's first canvas; without either it
 // is skipped. A page only counts the errors: there, a picture can't be read
 // back once a canvas showed one (headless Chrome).
+//
+//   nox run tests/screen.nox [-- vulkan|dx12|metal|gl]
 std := import("std.nox");
 using std.prelude;
 gpu := import("../gpu.nox");
@@ -73,14 +75,28 @@ Test.look := proc(this: *mut Self, texture: gpu.Texture, size: [2]u32) -> Result
         return .ok;
     }
     a := std.heap.allocator;
-    texels := a.alloc(u8, usize.from(size[0] * size[1]) * 4).ok orelse return .map_failed;
+    format := this*.screen.output.format;
+    floats := format == .rgba16float;
+    count := usize.from(size[0] * size[1]);
+    texels := a.alloc(u8, count * 4).ok orelse return .map_failed;
     defer a.free(texels);
-    try this*.screen.device.read_texture(this*.s, texture, texels);
-    blue_first := this*.screen.format == .bgra8unorm;
+    if floats {
+        // (amounts of light on a desktop, where 0 and 1 are the same numbers)
+        lights := a.alloc([4]f16, count).ok orelse return .map_failed;
+        defer a.free(lights);
+        try this*.screen.device.read_texture(this*.s, texture, lights);
+        for light: in lights, i: usize in 0.. {
+            for number: in light, k: usize in 0.. {
+                texels[i * 4 + k]* = u8.from(std.math.clamp(f32.from(number*) * 255 + 0.5, 0, 255));
+            }
+        }
+    } else {
+        try this*.screen.device.read_texture(this*.s, texture, texels);
+    }
     at := proc.inline(x: u32, y: u32) -> [4]u8 {
         i := usize.from(y * size[0] + x) * 4;
         p := texels[i..][..4];
-        return [p[2]*, p[1]*, p[0]*, p[3]*] if blue_first else [p[0]*, p[1]*, p[2]*, p[3]*];
+        return [p[2]*, p[1]*, p[0]*, p[3]*] if format == .bgra8unorm else [p[0]*, p[1]*, p[2]*, p[3]*];
     };
     this.expect("nearest first"&, at(2, 2), [0, 255, 0, 255]);
     this.expect("the background"&, at(size[0] / 2, size[1] - 2), [0, 0, 255, 255]);
@@ -108,6 +124,33 @@ Test.expect := proc(this: *mut Self, what: *str, got: [4]u8, want: [4]u8) {
     }
 };
 
+// The numbers for shaders are right again after a window came to another
+// screen, and only then written.
+Test.follows := proc(this: *mut Self) -> Result(gpu.Error) {
+    screen := this*.screen mut&;
+    right := screen*.output.display;
+    now := [gpu.Display{ }];
+    if screen*.output.format == .rgba16float {
+        if right.encoded != 0 and !gpu.is_web {
+            this.fail(f"amounts of light on a desktop, not {right}");
+        }
+        screen*.output.display = .{ .white = 7 };
+        screen*.device.queue.write(screen*.display, 0, [gpu.Display{ .white = 7 }]&);
+        _ = try this.frame([W, H]);
+        try screen*.device.read(this*.s, screen*.display, 0, now mut&);
+        if now[0].white != 7 {
+            this.fail(f"written again on the same screen: {now[0]}");
+        }
+        screen*.on += 1;                 // (as if it had come from another one)
+        _ = try this.frame([W, H]);
+    }
+    try screen*.device.read(this*.s, screen*.display, 0, now mut&);
+    if now[0] != right or screen*.output.display != right {
+        this.fail(f"{now[0]} for shaders and {screen*.output.display}, not {right}");
+    }
+    return .ok;
+};
+
 with F: type {
     Test.fail := proc(this: *mut Self, why: F) {
         println(why);
@@ -118,6 +161,11 @@ with F: type {
 // All of it with one set of options; how many things were wrong.
 run := proc(s: std.Stream, window: std.WindowHandle, options: gpu.ScreenOptions) -> Result(gpu.Error, usize) {
     screen := try gpu.Screen.open(s, window, [W, H], options);
+    if options.format? => format: and screen.output.format != format {
+        println(f"no window of {format} here: skipped");
+        screen mut&.drop();
+        return .{ .ok = 0 };
+    }
     drawing := screen&.drawing(place, shade, .{ .steps = [gpu.VertexStepMode{ .instance }]& });
     items := [
         Item{ .left = -1, .right = 0, .far = 0.2, .color = GREEN },
@@ -146,6 +194,7 @@ run := proc(s: std.Stream, window: std.WindowHandle, options: gpu.ScreenOptions)
     if try test mut&.frame([0, 0]) {
         test mut&.fail(f"a minimized window has a frame");
     }
+    try test mut&.follows();
     if test.screen.device.errors() != 0 {
         test mut&.fail(f"{test.screen.device.errors()} GPU errors");
     }
@@ -173,9 +222,30 @@ main := proc() -> Result(gpu.Error, i32) {
     if !gpu.is_web {
         window = hidden.window(W, H)? orelse return skipped();
     }
-    wrong := try run(s, window, .{ .depth = .depth24plus, .samples = 4, .usage = .{ .render_attachment = true, .copy_src = true } });
+    plain := gpu.ScreenOptions{ .depth = .depth24plus, .usage = .{ .render_attachment = true, .copy_src = true } };
+    if !gpu.is_web {
+        for a: in std.process.args() {
+            for v: in gpu.Backend.variants {
+                if (*str).from(a*).eq(v.name&) {
+                    b: gpu.Backend;
+                    v.set(b mut&, ());
+                    plain.instance.backend = b;
+                }
+            }
+        }
+    }
+    smooth := plain;
+    smooth.samples = 4;
+    wrong := try run(s, window, smooth);
     // (another screen in the same window, after the first lost its device)
-    wrong += try run(s, window, .{ .depth = .depth32float, .usage = .{ .render_attachment = true, .copy_src = true } });
+    other := plain;
+    other.depth = .depth32float;
+    wrong += try run(s, window, other);
+    // with HDR asked for, and 16-bit floats on whatever screen this is
+    smooth.output.hdr = true;
+    wrong += try run(s, window, smooth);
+    plain.format = .rgba16float;
+    wrong += try run(s, window, plain);
     println(f"screen test: {wrong} wrong");
     return i32.from(wrong > 0);
 };

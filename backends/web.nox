@@ -176,6 +176,8 @@ export {
     surface_drop,
     surface_format,
     surface_output,
+    surface_display,
+    surface_screen,
     surface_can_show,
     surface_present_mode,
     surface_alpha_mode,
@@ -1709,6 +1711,14 @@ surface_output := proc(s: Surface, d: Device, options: gpu.OutputOptions) -> gpu
         return .{ .format = .rgba16float, .hdr = true, .display = .{ .headroom = options.headroom } };
     }
     return .{ .format = surface_format(s, d), .hdr = false, .display = .{ } };
+};
+
+surface_display := proc(s: Surface, d: Device, format: gpu.TextureFormat, options: gpu.OutputOptions) -> gpu.Display {
+    return .{ .headroom = options.headroom } if format == .rgba16float and shows_hdr(d) else .{ };
+};
+
+surface_screen := proc(s: Surface) -> u64 {
+    return 0;
 };
 
 // WebGPU's "supported context formats", of which a browser may lack the last
