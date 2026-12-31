@@ -1,0 +1,671 @@
+// What people look for in gpu under other names, from WebGPU's JavaScript,
+// wgpu, OpenGL, Vulkan, Direct3D, Metal and CUDA: what the compiler answers
+// when a name isn't there. Nox's docs/reference/libraries.md tells how it is
+// read.
+guesses := [
+    .{
+        .of = "gpu",
+        .words = "open init get_device create_device request_device device default_device context create_context create new",
+        .note = "the graphics card is opened with `device := try gpu.Device.open(s);`, and a window of it with `gpu.Screen.open(s, win&.handle(), win&.size())`",
+    },
+    .{
+        .of = "gpu",
+        .words = "request_adapter adapter get_adapters adapters list_devices devices device_count physical_device enumerate_adapters",
+        .note = "`gpu.Device.open(s, .{ .adapter = .{ .power = .high_performance } })` chooses the card; `gpu.Instance.new()` and its `.adapter(s, .{ })` do it in steps",
+    },
+    .{
+        .of = "gpu",
+        .words = "create_buffer alloc malloc array zeros vertex_buffer index_buffer uniform_buffer storage_buffer gen_buffers mem_alloc",
+        .note = "a device makes the buffers: `device.buffer(f32, .{ .len = 1000 })`, or `device.buffer_with(\"numbers\"&, .{ .storage = true }, numbers)` with what is in it",
+    },
+    .{
+        .of = "gpu",
+        .words = "create_texture load_texture image Image texture gen_textures render_target",
+        .note = "a device makes the textures: `device.texture_with(.{ .size = .{ .width = 64, .height = 64 }, .format = .rgba8unorm_srgb, .usage = .{ .texture_binding = true } }, texels)`; the library `codec` reads picture files",
+    },
+    .{
+        .of = "gpu",
+        .words = "compile create_shader create_shader_module load_shader Shader shader Program program create_program",
+        .note = "a shader is a procedure (`shade := proc.fragment(...) { ... }`), and `device.drawing(place, shade, .{ ... })` makes what a pass draws with; WGSL is taken by `device.shader(\"name\"&, wgsl)`",
+    },
+    .{
+        .of = "gpu",
+        .words = "parallel_for run dispatch launch compute compute_shader ComputeShader parallel map for_each invoke",
+        .note = "the card runs a procedure many times at once: `double := proc.kernel(64)(list: *mut []f32, id: gpu.Ids) { ... }`, then `device.kernel(double).run((buffer,), 1000)`",
+    },
+    .{
+        .of = "gpu",
+        .words = "sum reduce scan sort dot matmul fft Tensor tensor Matrix matrix",
+        .note = "gpu runs kernels, it has no numerics of its own: docs/everyday.md has the sum, the smallest and the largest of many numbers as a program to copy",
+    },
+    .{
+        .of = "gpu",
+        .words = "global_id global_invocation_id thread_id get_global_id dispatch_thread_id local_id workgroup_id",
+        .note = "a kernel is told which one it is by a parameter `id: gpu.Ids`: `id.global.x`, `id.local`, `id.group`",
+    },
+    .{
+        .of = "gpu",
+        .words = "vertex_index instance_index vertex_id instance_id",
+        .note = "a vertex shader is told which one it is by a parameter `ids: gpu.VertexIds`: `ids.vertex` and `ids.instance`",
+    },
+    .{
+        .of = "gpu",
+        .words = "frag_coord front_facing sample_index",
+        .note = "a fragment shader is told where it is by a parameter `ids: gpu.PixelIds`",
+    },
+    .{
+        .of = "gpu",
+        .words = "workgroup_barrier memory_barrier group_memory_barrier",
+        .note = "it is `gpu.barrier()` for the memory that a group shares, `gpu.storage_barrier()` for buffers",
+    },
+    .{
+        .of = "gpu",
+        .words = "ddx ddy d_fdx d_fdy derivative",
+        .note = "how much a value changes to the next pixel is `gpu.dpdx(x)`, `gpu.dpdy(x)` and `gpu.fwidth(x)`",
+    },
+    .{
+        .of = "gpu",
+        .words = "Renderer renderer Window window SwapChain swap_chain Swapchain swapchain create_window init_window",
+        .note = "a window is `media.Window.open(...)`, and `gpu.Screen.open(s, win&.handle(), win&.size())` the card that draws in it",
+    },
+    .{
+        .of = "gpu",
+        .words = "Fence fence Semaphore semaphore finish flush wait_idle synchronize wait",
+        .note = "the card does things in order, nothing has to be fenced: `device.read(s, buffer, 0, out)` waits for what it reads, `device.queue.done(s)` for all that was sent",
+    },
+    .{
+        .of = "gpu",
+        .words = "is_available available has_gpu supported cuda",
+        .note = "`gpu.Device.open(s)` gives an error where there is no card, for the program to go on without",
+    },
+    .{
+        .of = "gpu",
+        .words = "CommandList command_list create_command_encoder command_encoder encoder begin_render_pass render_pass",
+        .note = "a device gives an encoder: `encoder := device.encoder();`, and that its passes: `encoder.render_pass(...)`, `encoder.compute_pass()`; a frame of a Screen has `frame.render_pass()`",
+    },
+    .{
+        .of = "gpu",
+        .words = "Vertex Mesh Model Camera Material Light",
+        .note = "gpu draws lists of any struct: a buffer of your own `Vertex := struct { at: Vec(3, f32), color: Vec(3, f32) };` is taken as it is",
+    },
+    .{
+        .of = "gpu.Instance",
+        .words = "create init open",
+        .note = "it is `gpu.Instance.new()`; `gpu.Device.open(s)` does all the steps at once",
+    },
+    .{
+        .of = "gpu.Instance",
+        .words = "request_adapter enumerate_adapters adapters get_adapters pick_adapter",
+        .note = "it is `try instance.adapter(s, .{ })`; `.power = .high_performance` asks for the faster card",
+    },
+    .{
+        .of = "gpu.Instance",
+        .words = "create_surface get_surface create_surface_from_window",
+        .note = "it is `try instance.surface(win&.handle())`; `gpu.Screen.open(...)` does all that a window needs",
+    },
+    .{
+        .of = "gpu.Instance",
+        .words = "device request_device create_device",
+        .note = "a device is opened from an adapter: `try adapter.open(s, .{ })`, or at once by `try gpu.Device.open(s)`",
+    },
+    .{
+        .of = "gpu.Adapter",
+        .words = "request_device create_device get_device",
+        .note = "it is `try adapter.open(s, .{ })`",
+    },
+    .{
+        .of = "gpu.Adapter",
+        .words = "features get_features supports supports_feature",
+        .note = "`adapter.has(.shader_f16)` says whether it has a feature",
+    },
+    .{
+        .of = "gpu.Adapter",
+        .words = "get_info request_adapter_info properties description vendor",
+        .note = "`adapter.name(buffer mut&[..])` is its name, `adapter.info(buffer mut&[..])` all that is known of it",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "new create init request connect default get",
+        .note = "it is `try gpu.Device.open(s)`, with `s := std.Stream.blocking();`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_buffer new_buffer make_buffer alloc malloc allocate array gen_buffers",
+        .note = "it is `device.buffer(f32, .{ .len = 1000 })`, a list of numbers or of any struct",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_buffer_init create_buffer_with_data buffer_init buffer_from new_buffer_with_bytes buffer_data upload_buffer",
+        .note = "it is `device.buffer_with(\"numbers\"&, .{ .storage = true }, numbers)`, a buffer with these items in it",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "write write_buffer update_buffer upload copy_to_device set_data send",
+        .note = "`device.queue.write(buffer, 0, items)` puts items into a buffer",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "read_buffer download copy_to_host copy_from_device get_data map_async map readback read_back",
+        .note = "`try device.read(s, buffer, 0, out)` brings a buffer's items back, once the card is through with them",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_texture new_texture make_texture image create_image",
+        .note = "it is `device.texture(.{ .size = .{ .width = 64, .height = 64 }, .format = .rgba8unorm, .usage = .{ .texture_binding = true } })`, or `device.texture_with(..., texels)` with its texels",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "read_pixels download_texture screenshot get_image",
+        .note = "it is `try device.read_texture(s, texture, out)`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "write_texture upload_texture update_texture",
+        .note = "it is `device.queue.write_texture(...)`; `device.texture_with(..., texels)` makes a texture with its texels",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_sampler make_sampler",
+        .note = "it is `device.sampler(.{ .mag = .linear, .min = .linear })`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_shader_module create_shader shader_module load_shader compile_shader shader_from_file compile",
+        .note = "it is `device.shader(\"name\"&, wgsl)`; a kernel or shader written in Nox needs none: `device.kernel(double)`, `device.drawing(place, shade, .{ ... })`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_compute_pipeline create_compute_pipeline_async new_compute_pipeline_state compute",
+        .note = "a kernel written in Nox is `device.kernel(double)`; a pipeline of WGSL is `device.compute_pipeline(...)`, and `device.compute_pipeline_start(...)` doesn't wait",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_render_pipeline create_render_pipeline_async create_graphics_pipeline graphics_pipeline pipeline create_pipeline new_render_pipeline_state",
+        .note = "shaders written in Nox are `device.drawing(place, shade, .{ ... })`; a pipeline of WGSL is `device.render_pipeline(...)`, and `device.render_pipeline_start(...)` doesn't wait",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_bind_group create_descriptor_set descriptor_set",
+        .note = "`drawing.bind(...)` and `kernel.run(...)` take the buffers themselves; for WGSL it is `device.bind_group(\"name\"&, layout, entries)`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_bind_group_layout create_descriptor_set_layout create_pipeline_layout",
+        .note = "it is called the same without `create`: `device.bind_group_layout(...)`, `device.pipeline_layout(...)`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_query_set create_query_pool create_render_bundle_encoder render_bundle_encoder",
+        .note = "it is `device.query_set(...)` and `device.bundle_encoder(...)`; `gpu.Timer.new(device)` measures how long passes take",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_command_encoder command_encoder create_command_buffer command_buffer create_command_list new_command_buffer",
+        .note = "it is `encoder := device.encoder();`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "submit execute execute_command_lists commit",
+        .note = "the queue takes what an encoder recorded: `device.queue.submit([encoder.finish()]&)`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "get_queue command_queue new_command_queue",
+        .note = "it is `device.queue`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "run dispatch launch parallel_for execute_kernel enqueue",
+        .note = "a kernel is made once and run as often as needed: `doubler := device.kernel(double);`, then `doubler.run((buffer,), 1000)`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "features supports has_feature supports_feature",
+        .note = "it is `device.has(.shader_f16)`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "close free release dispose delete",
+        .note = "it is `device.drop()`, best right after it is opened: `defer device.drop();`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "wait wait_idle finish flush poll synchronize join",
+        .note = "`try device.queue.done(s)` waits until the card has done all; `device.read(...)` waits for what it reads",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "on_uncaptured_error on_error set_error_callback get_error last_error error",
+        .note = "mistakes are printed, `device.errors()` counts them, and those between `device.push_error_scope(.validation)` and `try device.pop_error_scope(s, message mut&[..])` come back to the program",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "info adapter_info name adapter",
+        .note = "the adapter knows: `adapter.info(buffer mut&[..])`, of `try instance.adapter(s, .{ })`",
+    },
+    .{
+        .of = "gpu.Device",
+        .words = "create_surface surface swap_chain create_swap_chain screen",
+        .note = "a window is drawn in by `try gpu.Screen.open(s, win&.handle(), win&.size())`, which has the device as `screen.device`",
+    },
+    .{
+        .of = "gpu.Queue",
+        .words = "write_buffer update_buffer copy_to upload send",
+        .note = "it is `device.queue.write(buffer, 0, items)`",
+    },
+    .{
+        .of = "gpu.Queue",
+        .words = "on_submitted_work_done wait wait_idle finish flush",
+        .note = "it is `try device.queue.done(s)`, or `device.queue.done_start()` to ask later",
+    },
+    .{
+        .of = "gpu.Queue",
+        .words = "copy_external_image_to_texture copy_image",
+        .note = "it is `device.queue.copy_external_image(...)`, for a page's pictures",
+    },
+    .{
+        .of = "gpu.Queue",
+        .words = "present",
+        .note = "a frame of a Screen is shown by `frame.show()`, a surface's by `surface.present()`",
+    },
+    .{
+        .of = "gpu.Queue",
+        .words = "read read_buffer",
+        .note = "the device reads: `try device.read(s, buffer, 0, out)`",
+    },
+    .{
+        .of = "gpu.Buffer(f32)",
+        .words = "map_async get_mapped_range get_mapped_range_async map_read contents data items as_slice to_slice slice download get_data numpy cpu",
+        .note = "`try device.read(s, buffer, 0, out)` brings the items back to the program",
+    },
+    .{
+        .of = "gpu.Buffer(f32)",
+        .words = "upload update set_data write_buffer copy_from sub_data",
+        .note = "it is `device.queue.write(buffer, 0, items)`",
+    },
+    .{
+        .of = "gpu.Buffer(f32)",
+        .words = "length count get_size byte_length",
+        .note = "`buffer.len()` counts items, `buffer.size()` bytes",
+    },
+    .{
+        .of = "gpu.Buffer(f32)",
+        .words = "release free delete close",
+        .note = "it is `buffer.drop()`, best right after it is made: `defer buffer.drop();`",
+    },
+    .{
+        .of = "gpu.Buffer(f32)",
+        .words = "view sub_buffer part offset",
+        .note = "a part of it is `buffer.range(from, len)`",
+    },
+    .{
+        .of = "gpu.BufferDescriptor",
+        .words = "size count length capacity bytes byte_length items elements",
+        .note = "how many items it holds is `.len`; their size is known from the type",
+    },
+    .{
+        .of = "gpu.BufferDescriptor",
+        .words = "contents data initial_data",
+        .note = "a buffer with items in it is `device.buffer_with(\"numbers\"&, .{ .storage = true }, items)`",
+    },
+    .{
+        .of = "gpu.BufferDescriptor",
+        .words = "mapped_at_creation",
+        .note = "it is called `.mapped`",
+    },
+    .{
+        .of = "gpu.BufferUsage",
+        .words = "read write map_read_write read_write",
+        .note = "it is `.storage = true` for what shaders read and write, `.copy_src = true` for what the program reads back with `device.read(...)`",
+    },
+    .{
+        .of = "gpu.BufferUsage",
+        .words = "constant cbuffer",
+        .note = "it is called `.uniform`",
+    },
+    .{
+        .of = "gpu.TextureUsage",
+        .words = "sampled render_target color_attachment depth_stencil_attachment storage binding texture shader_resource",
+        .note = "it is `.texture_binding` for what shaders read, `.render_attachment` for what is drawn into, `.storage_binding` for what kernels write",
+    },
+    .{
+        .of = "gpu.TextureDescriptor",
+        .words = "width height depth extent",
+        .note = "it is `.size = .{ .width = 64, .height = 64 }`",
+    },
+    .{
+        .of = "gpu.TextureDescriptor",
+        .words = "mip_level_count mipmaps mip_map_count levels mips",
+        .note = "it is called `.mip_levels`",
+    },
+    .{
+        .of = "gpu.TextureDescriptor",
+        .words = "sample_count msaa multisample",
+        .note = "it is called `.samples`",
+    },
+    .{
+        .of = "gpu.TextureDescriptor",
+        .words = "data pixels texels",
+        .note = "a texture with its texels is `device.texture_with(..., texels)`",
+    },
+    .{
+        .of = "gpu.Texture",
+        .words = "create_view get_view",
+        .note = "it is `texture.view()`",
+    },
+    .{
+        .of = "gpu.Texture",
+        .words = "size get_size extent dimensions",
+        .note = "it is `texture.width()` and `texture.height()`",
+    },
+    .{
+        .of = "gpu.Texture",
+        .words = "read write download upload pixels data read_pixels",
+        .note = "it is `try device.read_texture(s, texture, out)` and `device.queue.write_texture(...)`",
+    },
+    .{
+        .of = "gpu.Texture",
+        .words = "generate_mipmaps mipmaps make_mipmaps",
+        .note = "`mipmaps := gpu.Mipmaps.new(device);`, then `mipmaps mut&.make(texture)`",
+    },
+    .{
+        .of = "gpu.Texture",
+        .words = "release free delete close",
+        .note = "it is `texture.drop()`",
+    },
+    .{
+        .of = "gpu.SamplerDescriptor",
+        .words = "mag_filter min_filter filter mipmap_filter",
+        .note = "it is `.mag = .linear, .min = .linear, .mipmap = .linear`",
+    },
+    .{
+        .of = "gpu.SamplerDescriptor",
+        .words = "address_mode address_mode_u address_mode_v address_mode_w wrap wrap_s wrap_t repeat",
+        .note = "it is `.address_u = .repeat, .address_v = .repeat`",
+    },
+    .{
+        .of = "gpu.SamplerDescriptor",
+        .words = "max_anisotropy aniso",
+        .note = "it is called `.anisotropy`",
+    },
+    .{
+        .of = "gpu.SamplerDescriptor",
+        .words = "lod_min_clamp lod_max_clamp min_lod max_lod",
+        .note = "it is `.lod_min = 0.0, .lod_max = 4.0`",
+    },
+    .{
+        .of = "gpu.CommandEncoder",
+        .words = "begin_render_pass new_render_pass start_render_pass render_command_encoder",
+        .note = "it is `encoder.render_pass(.{ .colors = [.{ .view = view }]& })`",
+    },
+    .{
+        .of = "gpu.CommandEncoder",
+        .words = "begin_compute_pass new_compute_pass start_compute_pass",
+        .note = "it is `encoder.compute_pass()`; one kernel alone is `kernel.run((buffer,), 1000)`",
+    },
+    .{
+        .of = "gpu.CommandEncoder",
+        .words = "copy copy_buffer",
+        .note = "it is `encoder.copy_buffer_to_buffer(from, 0, to, 0, len)`",
+    },
+    .{
+        .of = "gpu.CommandEncoder",
+        .words = "write_buffer update_buffer",
+        .note = "it is `encoder.write(buffer, 0, items)`, seen by what is recorded after it",
+    },
+    .{
+        .of = "gpu.CommandEncoder",
+        .words = "submit commit end close",
+        .note = "it is `device.queue.submit([encoder.finish()]&)`",
+    },
+    .{
+        .of = "gpu.CommandEncoder",
+        .words = "write_timestamp begin_query",
+        .note = "a pass is timed by `gpu.Timer.new(device)`, whose `.span(\"name\"&)` is a pass's `.timestamps = timer mut&.span(\"name\"&)`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "set_vertex_buffers bind_vertex_buffer vertex_buffer",
+        .note = "it is `pass.set_vertex_buffer(0, corners)`; with a drawing the buffers go in `pass.use(drawing, groups, (corners,))`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "bind_index_buffer index_buffer",
+        .note = "it is `pass.set_index_buffer(indices)`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "draw_instanced draw_arrays draw_primitives draw_triangles",
+        .note = "it is `pass.draw(vertices, instances)`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "draw_elements draw_indexed_instanced draw_indexed_primitives",
+        .note = "it is `pass.draw_indexed(indices, instances)`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "set_scissor_rect scissor viewport",
+        .note = "it is `pass.set_scissor(x, y, width, height)` and `pass.set_viewport(x, y, width, height)`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "set_drawing draw_with bind use_program bind_pipeline bind_group",
+        .note = "it is `pass.use(drawing, groups, (corners,))`, or `pass.set_pipeline(pipeline)` and `pass.set_bind_group(0, group)`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "finish end_pass close drop",
+        .note = "it is `pass.end()`",
+    },
+    .{
+        .of = "gpu.RenderPass",
+        .words = "clear clear_color",
+        .note = "a pass clears as it starts: `frame.render_pass(.{ .b = 0.2 })`, or `.clear = .{ .b = 0.2 }` of a color that an encoder's pass draws into",
+    },
+    .{
+        .of = "gpu.ComputePass",
+        .words = "dispatch_workgroups dispatch_threads dispatch_threadgroups launch",
+        .note = "it is `pass.dispatch(groups)`, in groups; `kernel.run((buffer,), 1000)` counts invocations",
+    },
+    .{
+        .of = "gpu.ComputePass",
+        .words = "finish end_pass close drop",
+        .note = "it is `pass.end()`",
+    },
+    .{
+        .of = "gpu.ComputePass",
+        .words = "bind_group bind_pipeline use set_kernel",
+        .note = "it is `pass.run(kernel, group, groups)`, or `pass.set_pipeline(pipeline)` and `pass.set_bind_group(0, group)`",
+    },
+    .{
+        .of = "gpu.Screen",
+        .words = "new create init",
+        .note = "it is `try gpu.Screen.open(s, win&.handle(), win&.size())`",
+    },
+    .{
+        .of = "gpu.Screen",
+        .words = "present swap_buffers swap flip show end_frame",
+        .note = "a frame is shown by `frame.show()`",
+    },
+    .{
+        .of = "gpu.Screen",
+        .words = "begin_frame begin_drawing get_current_texture current_texture next_frame acquire start_frame render_pass",
+        .note = "it is `if (try screen mut&.frame(win&.size()))? => frame: { pass := frame.render_pass(); ... }`",
+    },
+    .{
+        .of = "gpu.Screen",
+        .words = "render_pipeline create_render_pipeline shader pipeline",
+        .note = "it is `screen&.drawing(place, shade)`; all else is made by `screen.device`",
+    },
+    .{
+        .of = "gpu.Screen",
+        .words = "queue kernel buffer buffer_with texture sampler encoder",
+        .note = "it is `screen.device`'s: `screen.device.buffer_with(...)`, `screen.device.kernel(double)`",
+    },
+    .{
+        .of = "gpu.Screen",
+        .words = "close destroy release free",
+        .note = "it is `screen mut&.drop()`, best right after it is opened: `defer screen mut&.drop();`",
+    },
+    .{
+        .of = "gpu.ScreenOptions",
+        .words = "vsync present_mode swap_interval",
+        .note = "it is `.present = .fifo` (waits for the screen), `.mailbox` or `.immediate`",
+    },
+    .{
+        .of = "gpu.ScreenOptions",
+        .words = "msaa sample_count multisample antialias antialiasing",
+        .note = "it is `.samples = 4`",
+    },
+    .{
+        .of = "gpu.ScreenOptions",
+        .words = "depth_format depth_buffer depth_test depth_stencil",
+        .note = "it is `.depth = .depth24plus`",
+    },
+    .{
+        .of = "gpu.ScreenOptions",
+        .words = "hdr srgb",
+        .note = "it is `.output = .{ .hdr = true }`",
+    },
+    .{
+        .of = "gpu.ScreenOptions",
+        .words = "features limits power_preference power backend",
+        .note = "it is `.device = .{ .features = ... }`, `.adapter = .{ .power = .high_performance }` and `.instance = .{ .backend = .vulkan }`",
+    },
+    .{
+        .of = "gpu.Frame",
+        .words = "present submit end finish swap",
+        .note = "it is `frame.show()`",
+    },
+    .{
+        .of = "gpu.Frame",
+        .words = "begin_render_pass pass clear begin",
+        .note = "it is `pass := frame.render_pass(.{ .b = 0.2 });`, cleared to that color",
+    },
+    .{
+        .of = "gpu.Surface",
+        .words = "get_current_texture acquire_next_image next_drawable current_frame",
+        .note = "it is `surface.current_texture()`; `gpu.Screen` does it all, with `screen mut&.frame(size)`",
+    },
+    .{
+        .of = "gpu.Surface",
+        .words = "get_preferred_format get_capabilities formats get_supported_formats",
+        .note = "it is `surface.preferred_format(adapter)`, and `surface.can_show(device, .rgba16float)` for any other",
+    },
+    .{
+        .of = "gpu.AdapterOptions",
+        .words = "power_preference high_performance",
+        .note = "it is `.power = .high_performance`",
+    },
+    .{
+        .of = "gpu.AdapterOptions",
+        .words = "force_fallback_adapter software cpu",
+        .note = "it is `.fallback = true`",
+    },
+    .{
+        .of = "gpu.AdapterOptions",
+        .words = "compatible_surface window",
+        .note = "it is `.surface = surface`",
+    },
+    .{
+        .of = "gpu.DeviceOptions",
+        .words = "required_features required_limits",
+        .note = "it is `.features = [.shader_f16]&` and `.limits = limits`",
+    },
+    .{
+        .of = "gpu.InstanceOptions",
+        .words = "backends api renderer",
+        .note = "it is `.backend = .vulkan`",
+    },
+    .{
+        .of = "gpu.InstanceOptions",
+        .words = "validation validation_layers debug_layer",
+        .note = "it is `.debug = true`",
+    },
+    .{
+        .of = "gpu.RenderPassDescriptor",
+        .words = "color_attachments color color_attachment targets",
+        .note = "it is `.colors = [.{ .view = view }]&`",
+    },
+    .{
+        .of = "gpu.RenderPassDescriptor",
+        .words = "depth_stencil_attachment depth depth_attachment",
+        .note = "it is `.depth_stencil = .{ .view = view }`",
+    },
+    .{
+        .of = "gpu.RenderPassDescriptor",
+        .words = "timestamp_writes occlusion_query_set",
+        .note = "it is `.timestamps = timer mut&.span(\"name\"&)` and `.occlusion = set`",
+    },
+    .{
+        .of = "gpu.ColorAttachment",
+        .words = "load_op store_op clear_value clear_color resolve_target",
+        .note = "it is `.load = .clear`, `.store = .store`, `.clear = .{ .b = 0.2 }` and `.resolve = view`",
+    },
+    .{
+        .of = "gpu.PrimitiveState",
+        .words = "front_face winding",
+        .note = "it is `.front = .ccw`",
+    },
+    .{
+        .of = "gpu.PrimitiveState",
+        .words = "cull_mode culling cull_face",
+        .note = "it is `.cull = .back`",
+    },
+    .{
+        .of = "gpu.PrimitiveState",
+        .words = "strip_index_format",
+        .note = "it is called `.strip_index`",
+    },
+    .{
+        .of = "gpu.DepthStencilState",
+        .words = "depth_write_enabled write",
+        .note = "it is `.depth_write = true`",
+    },
+    .{
+        .of = "gpu.DepthStencilState",
+        .words = "compare depth_test",
+        .note = "it is `.depth_compare = .less`",
+    },
+    .{
+        .of = "gpu.DrawingOptions",
+        .words = "blend blending alpha color_targets formats format",
+        .note = "it is `.targets = [.{ .format = format, .blend = gpu.BlendState.alpha_blending() }]&`",
+    },
+    .{
+        .of = "gpu.DrawingOptions",
+        .words = "depth depth_test",
+        .note = "it is `.depth_stencil = .{ .format = .depth24plus, .depth_write = true, .depth_compare = .less }`",
+    },
+    .{
+        .of = "gpu.DrawingOptions",
+        .words = "cull cull_mode topology front",
+        .note = "it is `.primitive = .{ .cull = .back }`",
+    },
+    .{
+        .of = "gpu.DrawingOptions",
+        .words = "samples msaa sample_count",
+        .note = "it is `.multisample = .{ .count = 4 }`",
+    },
+    .{
+        .of = "gpu.SurfaceConfiguration",
+        .words = "present_mode vsync",
+        .note = "it is `.present = .fifo`, which waits for the screen",
+    },
+    .{
+        .of = "gpu.SurfaceConfiguration",
+        .words = "alpha_mode",
+        .note = "it is called `.alpha`",
+    },
+    .{
+        .of = "gpu.SurfaceConfiguration",
+        .words = "size",
+        .note = "it is `.width` and `.height`",
+    },
+    .{
+        .of = "gpu.Limits",
+        .words = "max_texture_size max_workgroup_size max_storage_buffer_size max_push_constants_size",
+        .note = "`device.limits()` has them all by WebGPU's names",
+    },
+];

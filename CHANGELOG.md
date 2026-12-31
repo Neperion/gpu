@@ -81,3 +81,6 @@ which may break code. What does is marked **breaking** here.
   checks that nothing gpu makes is left behind.
 - The README starts with a whole program, which the tests build and run,
   and lists gpu's limits.
+- A name that people know from WebGPU, wgpu, OpenGL, Vulkan, Metal or CUDA is
+  answered with how gpu does it: the error for `device.createBuffer(...)` says
+  "it is `device.buffer(f32, .{ .len = 1000 })`" (`guesses.nox`, 450 words).
