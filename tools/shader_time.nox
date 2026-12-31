@@ -155,7 +155,7 @@ main := proc() -> Result(gpu.Error) {
     defer adapter.drop();
     name: [256]u8 = undefined;
     println(f"{adapter.name(name mut&[..])} ({adapter.backend().tag_name()}), {"at once"& if parallel else "one after another"&}");
-    device := try adapter.device(s, .{ .label = "shader_time"&, .limits = adapter.limits() });
+    device := try adapter.device(s, .{ .label = "shader_time"& });
     defer device.drop();
     stamp: [32]u8 = undefined;
     suffix: *str = ""&;

@@ -4,7 +4,7 @@
 std := import("std.nox");
 using std.prelude;
 
-FILES := ["kernel_order"&, "vertex_type"&, "index_type"&, "write_type"&, "copy_type"&, "draw_args"&];
+FILES := ["kernel_order"&, "vertex_type"&, "index_type"&, "write_type"&, "copy_type"&, "draw_args"&, "other_kernel"&];
 
 main := proc() -> Result(std.Error, i32) {
     a := std.heap.allocator;

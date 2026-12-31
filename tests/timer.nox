@@ -17,7 +17,7 @@ main := proc() -> Result(gpu.Error) {
         println("skipped: the adapter can't time passes");
         return .ok;
     }
-    device := try adapter.device(s, .{ .features = [gpu.Feature{ .timestamp_query }]& });
+    device := try adapter.device(s, .{ });
     defer device.drop();
     timer := Timer_of(device);
     defer timer mut&.drop();

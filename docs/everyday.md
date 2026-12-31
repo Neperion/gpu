@@ -348,7 +348,7 @@ main := proc() -> Result(gpu.Error) {
         return .ok;
     }
 
-    device := try adapter.device(s, .{ .features = [gpu.Feature{ .timestamp_query }]& });
+    device := try adapter.device(s, .{ });     // with all that the card can do
     defer device.drop();
     timer := gpu.Timer.new(device)? orelse return .no_device;
     defer timer mut&.drop();

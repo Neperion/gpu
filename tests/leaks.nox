@@ -166,8 +166,7 @@ main := proc() -> Result(gpu.Error) {
     defer instance.drop();
     adapter := try instance.adapter(s, .{ });
     defer adapter.drop();
-    timed := [gpu.Feature{ .timestamp_query }];
-    device := try adapter.device(s, .{ .features = timed& if adapter.has(.timestamp_query) else []& });
+    device := try adapter.device(s, .{ });
     defer device.drop();
     mipmaps := gpu.Mipmaps.new(device);
     defer mipmaps mut&.drop();

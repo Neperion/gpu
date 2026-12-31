@@ -35,6 +35,17 @@ which may break code. What does is marked **breaking** here.
   commands items to read, without a buffer to make or drop, and
   `encoder.write` and `encoder.write_texture` change a buffer or a texture
   in their turn among them. The README's "Data for one frame" has them.
+- **A device has all of its GPU's features and limits**, without being
+  asked. `DeviceOptions.features` and `.limits` say only what the program
+  can't do without, and a line says what is missing when there is no
+  device; `.plain = true` gives one with nothing extra.
+- **A second kernel for the GPUs that can't run the first**:
+  `device.kernel(sums_by_subgroups, sums_plain)`, the same for
+  `kernel_start`, and a second fragment shader for `drawing` and
+  `drawing_start`. `device.can_run` and `device.can_draw` say which. The
+  README's "What only some GPUs have" tells more.
+- `DeviceOptions.allocator` is where gpu takes the memory that it keeps for
+  a device: uploads, shaders' names and errors, a `Timer`'s times.
 - `set_vertex_buffer`, `set_index_buffer`, `draw_indirect` and
   `BindGroupEntry.buffer` take a range of a buffer too.
 - `backends/` holds the desktop's and the page's halves (`native.nox` and

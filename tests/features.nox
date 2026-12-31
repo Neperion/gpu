@@ -1,0 +1,276 @@
+// What a device has beyond plain WebGPU: all of its GPU's without being
+// asked, and none of it when it is made plain. A program that can't do
+// without something is told what is missing, and a kernel or shader that
+// needs what the device lacks has another one in its place.
+//
+//   nox run tests/features.nox [-- vulkan|dx12|metal|gl]
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := import("../gpu.nox");
+
+ITEMS := 1000;
+PAGE := builtin.target.arch == .wasm32;
+CHECKED := builtin.mode == .debug or builtin.mode == .safe;
+
+static failures: u32 = 0;
+
+with M: type {
+    check := proc(good: bool, what: M) {
+        println(f"{"ok  "& if good else "FAIL"&} {what}");
+        if !good {
+            failures += 1;
+        }
+    };
+}
+
+// ------------------------------------------------------------ kernels and shaders
+
+// Each adds a number of its own, which tells them apart.
+by_subgroups := proc.kernel(64)(numbers: *mut []u32, step: *u32, id: gpu.Ids, sub: gpu.SubgroupIds) {
+    n := numbers[id.global.x] orelse return;
+    n* += step* * gpu.subgroup_max(sub.index / 1000 + 2);
+};
+
+one_by_one := proc.kernel(64)(numbers: *mut []u32, step: *u32, id: gpu.Ids) {
+    n := numbers[id.global.x] orelse return;
+    n* += step*;
+};
+
+by_halves := proc.kernel(64)(numbers: *mut []u32, step: *u32, id: gpu.Ids) {
+    n := numbers[id.global.x] orelse return;
+    half: f16 = 1.5;
+    n* += step* * u32.from(half * 2);
+};
+
+in_large_groups := proc.kernel(1024)(numbers: *mut []u32, step: *u32, id: gpu.Ids) {
+    n := numbers[id.global.x] orelse return;
+    n* += step* * 4;
+};
+
+// Ten buffers, and one more in a build with checks: WebGPU promises 8.
+from_many := proc.kernel(64)(
+    out: *mut []u32,
+    a: *[]u32,
+    b: *[]u32,
+    c: *[]u32,
+    d: *[]u32,
+    e: *[]u32,
+    f: *[]u32,
+    g: *[]u32,
+    h: *[]u32,
+    i: *[]u32,
+    id: gpu.Ids,
+) {
+    at := id.global.x;
+    n := out[at] orelse return;
+    n* = a[at]* + b[at]* + c[at]* + d[at]* + e[at]* + f[at]* + g[at]* + h[at]* + i[at]*;
+};
+
+corners := proc.vertex(id: gpu.VertexIds) -> gpu.Position {
+    return .{ .x = f32.from(id.vertex % 2) * 4 - 1, .y = f32.from(id.vertex / 2) * 4 - 1 };
+};
+
+red_by_halves := proc.fragment() -> Vec(4, f32) {
+    full: f16 = 1;
+    return [f32.from(full), 0, 0, 1];
+};
+
+green := proc.fragment() -> Vec(4, f32) {
+    return [0, 1, 0, 1];
+};
+
+// ------------------------------------------------------------ the checks
+
+Test := struct { device: gpu.Device, s: std.Stream };
+
+with K: type {
+    // What `kernel` adds to each number, times `step`: the same for all.
+    Test.adds := proc(self: Self, kernel: gpu.Kernel(K)) -> Result(gpu.Error, u32) {
+        zeros: [ITEMS]u32 = [0].repeat(ITEMS);
+        numbers := self.device.buffer_with("numbers"&, .{ .storage = true, .copy_src = true }, zeros&);
+        defer numbers.drop();
+        step := self.device.buffer_with("step"&, .{ .storage = true }, [u32.from(100)]&);
+        defer step.drop();
+        group := kernel.bind([numbers, step]&);
+        defer group.drop();
+        encoder := self.device.encoder();
+        pass := encoder.compute_pass();
+        pass.run(kernel, group, kernel.groups(ITEMS));
+        pass.end();
+        self.device.queue.submit([encoder.finish()]&);
+        got: [ITEMS]u32 = undefined;
+        try self.device.read(self.s, numbers, 0, got mut&);
+        for n: in got& {
+            if n* != got[0] {
+                return 0;
+            }
+        }
+        return got[0] / 100;
+    };
+}
+
+with V: type, F: type {
+    // The color of a pixel in a picture that `drawing` fills.
+    Test.draws := proc(self: Self, drawing: gpu.Drawing(V, F)) -> Result(gpu.Error, [4]u8) {
+        picture := self.device.texture(.{ .size = .{ .width = 64, .height = 4 }, .format = .rgba8unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+        defer picture.drop();
+        view := picture.view();
+        defer view.drop();
+        groups := drawing.bind((), ());
+        defer groups.drop();
+        encoder := self.device.encoder();
+        pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+        pass.use(drawing, groups, ());
+        pass.draw(3);
+        pass.end();
+        pixels := self.device.buffer([4]u8, .{ .len = 64 * 4, .usage = .{ .copy_src = true, .copy_dst = true } });
+        defer pixels.drop();
+        encoder.copy_texture_to_buffer(.{ .texture = picture }, .{ .buffer = pixels.any(), .bytes_per_row = 256 }, .{ .width = 64, .height = 4 });
+        self.device.queue.submit([encoder.finish()]&);
+        got: [1][4]u8 = undefined;
+        try self.device.read(self.s, pixels, 70, got mut&);
+        return got[0];
+    };
+}
+
+// The same program on a device: each kernel runs where it can, and the other
+// one in its place elsewhere.
+Test.program := proc(self: Self) -> Result(gpu.Error) {
+    device := self.device;
+    subgroups := device.has(.subgroups);
+    sums := device.kernel(by_subgroups, one_by_one);
+    defer sums.drop();
+    check(try self.adds(sums) == (2 if subgroups else 1) and device.can_run(by_subgroups) == subgroups, f"subgroups: {"with them"& if subgroups else "without"&}");
+
+    halves := device.kernel_start(by_halves, one_by_one);
+    half := try halves.await(self.s);
+    defer half.drop();
+    check(try self.adds(half) == (3 if device.has(.shader_f16) else 1), "f16, made in the background"&);
+
+    groups := device.kernel(in_large_groups, one_by_one);
+    defer groups.drop();
+    large := device.limits().max_compute_invocations_per_workgroup >= 1024 and device.limits().max_compute_workgroup_size_x >= 1024;
+    check(groups.groups(ITEMS) == (1 if large else 16) and try self.adds(groups) == (4 if large else 1), f"workgroups of {1024 if large else 64}");
+
+    options := gpu.DrawingOptions{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& };
+    want: [4]u8 = [255, 0, 0, 255] if device.has(.shader_f16) else [0, 255, 0, 255];
+    fill := device.drawing(corners, red_by_halves, options, green);
+    defer fill.drop();
+    filling := try device.drawing_start(corners, red_by_halves, options, green).await(self.s);
+    defer filling.drop();
+    check(try self.draws(fill) == want and try self.draws(filling) == want, "a fragment shader with f16, or the other one"&);
+    check(device.can_draw(corners) and device.can_draw(red_by_halves) == device.has(.shader_f16), "and the device says which"&);
+    return .ok;
+};
+
+refused := proc(made: Result(gpu.Error, gpu.Device)) -> bool {
+    switch made {
+        .ok => device: do {
+            device.drop();
+            return false;
+        }
+        .err => e: do { return e == .no_device }
+    }
+};
+
+main := proc() -> Result(gpu.Error, u32) {
+    s := std.Stream.blocking();
+    options := gpu.InstanceOptions{ };
+    if !PAGE {
+        for a: in std.process.args() {
+            for v: in gpu.Backend.variants {
+                if (*str).from(a*).eq(v.name&) {
+                    b: gpu.Backend;
+                    v.set(b mut&, ());
+                    options.backend = b;
+                }
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    memory := std.heap.DebugAllocator.new(std.heap.allocator);
+
+    // ---- a device as it comes
+    {
+        device := try adapter.device(s, .{ .label = "full"&, .allocator = memory mut&.allocator() });
+        lacking: ?gpu.Feature = null;
+        all := true;
+        print("has:");
+        for v: in gpu.Feature.variants {
+            f: gpu.Feature = undefined;
+            v.set(f mut&, ());
+            if device.has(f) {
+                print(f" {f.tag_name()}");
+            }
+            all = all and device.has(f) == adapter.has(f);
+            if !adapter.has(f) {
+                lacking = f;
+            }
+        }
+        println("");
+        check(all, "a device has every feature of its GPU"&);
+        (most:, got:) = (adapter.limits(), device.limits());
+        for f: in gpu.Limits.fields {
+            if f.get(most) != f.get(got) {
+                println(f"     {f.name}: {f.get(got)} of {f.get(most)}");
+            }
+        }
+        check(got == most, "and its limits"&);
+        t := Test{ .device = device, .s = s };
+        try t.program();
+        if device.limits().max_storage_buffers_per_shader_stage >= 11 {
+            many := device.kernel(from_many);
+            many.drop();
+        }
+        // (what it keeps in the program's memory)
+        timer := gpu.Timer.new(device);
+        if timer? mut& => kept: {
+            kept.drop();
+        }
+        encoder := device.encoder();
+        _ = encoder.upload([u32.from(1), 2, 3]&);
+        device.queue.submit([encoder.finish()]&);
+        check(device.errors() == 0, "no errors"&);
+
+        // ---- what a program can't do without
+        if lacking? => f: {
+            check(refused(adapter.device(s, .{ .features = [f]& })), "no device without a feature that the program asks for"&);
+        }
+        more := most;
+        more.max_bind_groups += 1;
+        check(refused(adapter.device(s, .{ .limits = more })), "nor with a lower limit"&);
+        device.drop();
+        check(memory mut&.drop() == 0, "nothing left in the program's memory"&);
+    }
+    if PAGE {
+        // (a page's adapter gives one device)
+        return failures;
+    }
+
+    // ---- the plainest one
+    device := try adapter.device(s, .{ .label = "plain"&, .plain = true });
+    defer device.drop();
+    none := true;
+    for v: in gpu.Feature.variants {
+        f: gpu.Feature = undefined;
+        v.set(f mut&, ());
+        none = none and (!device.has(f) or f == .vertex_writable_storage and CHECKED or f == .core_features_and_limits);
+    }
+    check(none, "a plain device has no features"&);
+    limits := device.limits();
+    check(limits.max_storage_buffers_per_shader_stage == 8 and limits.max_compute_invocations_per_workgroup == 256 and limits.max_immediate_size == 0, "and WebGPU's own limits"&);
+    t := Test{ .device = device, .s = s };
+    try t.program();
+    check(device.errors() == 0, "no errors"&);
+
+    // ---- and without another one to take, the reason is printed
+    check(!device.can_run(from_many), "ten buffers are too many here"&);
+    device.kernel(from_many).drop();
+    check(device.errors() > 0, "a kernel that the device can't run is an error"&);
+    println("all passed"& if failures == 0 else "FAILED"&);
+    return failures;
+};

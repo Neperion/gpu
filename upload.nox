@@ -101,12 +101,12 @@ Chunk := struct {
     turn: u64 = 0,                       // when it was last given back (`Pool.turn`)
 };
 
-Chunk.drop := proc(self: Self) {
+Chunk.drop := proc(self: Self, a: std.mem.Allocator) {
     if self.buffer? => b: {
         b.destroy();
         b.drop();
     }
-    std.heap.allocator.free(self.memory);
+    a.free(self.memory);
 };
 
 // What one encoder has uploaded: used by one thread at a time, as the
@@ -121,6 +121,7 @@ Spent := struct { buffer: gpu.Buffer(u8), turn: u64 };
 
 // A device's memory for uploads that no encoder has at the moment.
 Pool := struct {
+    a: std.mem.Allocator,                // the device's (`Device.allocator`)
     device: gpu.Device = undefined,
     lock: std.atomic.SpinLock = .{ },
     free: List(Chunk) = .{ },
@@ -136,16 +137,16 @@ Pool := struct {
 NO_MEMORY := "gpu: no memory for uploads";
 
 // A new device's; `Adapter.device` says whose.
-Pool.new := proc() -> *mut Self {
-    this := std.heap.allocator.create(Self).ok orelse std.panic(NO_MEMORY);
-    this* = .{ };
+Pool.new := proc(a: std.mem.Allocator) -> *mut Self {
+    this := a.create(Self).ok orelse std.panic(NO_MEMORY);
+    this* = .{ .a = a };
     return this;
 };
 
 Pool.drop := proc(this: *mut Self) {
-    a := std.heap.allocator;
+    a := this*.a;
     for c: in this*.free.elems {
-        c*.drop();
+        c*.drop(a);
     }
     this*.free mut&.drop(a);
     for b: in this*.spent.elems {
@@ -183,7 +184,7 @@ Pool.encoder := proc(this: *mut Self) -> *mut Uploads {
         u*.next = null;
         return u;
     }
-    u := std.heap.allocator.create(Uploads).ok orelse std.panic(NO_MEMORY);
+    u := this*.a.create(Uploads).ok orelse std.panic(NO_MEMORY);
     u* = .{ .pool = this };
     return u;
 };
@@ -205,7 +206,7 @@ Pool.take := proc(this: *mut Self, need: usize) -> Chunk {
     while len < want {
         len *= 2;
     }
-    memory := std.heap.allocator.alloc(Step, len).ok orelse std.panic(NO_MEMORY);
+    memory := this*.a.alloc(Step, len).ok orelse std.panic(NO_MEMORY);
     return .{ .memory = memory };
 };
 
@@ -228,7 +229,7 @@ Uploads.room := proc(this: *mut Self, len: usize) -> (gpu.Buffer(u8), usize, *mu
                 .usage = .{ .vertex = true, .index = true, .uniform = true, .storage = true, .indirect = true, .copy_src = true, .copy_dst = true },
             });
         }
-        if chunks.append(std.heap.allocator, chunk) != .ok {
+        if chunks.append(this*.pool*.a, chunk) != .ok {
             std.panic(NO_MEMORY);
         }
     }
@@ -263,11 +264,11 @@ Uploads.submitted := proc(this: *mut Self) {
                 buffer := chunk.buffer?;
                 buffer.destroy();
                 chunk.buffer = null;
-                if pool*.spent mut&.append(std.heap.allocator, .{ .buffer = buffer, .turn = pool*.turn }) != .ok {
+                if pool*.spent mut&.append(pool*.a, .{ .buffer = buffer, .turn = pool*.turn }) != .ok {
                     std.panic(NO_MEMORY);
                 }
             }
-            if pool*.free mut&.append(std.heap.allocator, chunk) != .ok {
+            if pool*.free mut&.append(pool*.a, chunk) != .ok {
                 std.panic(NO_MEMORY);
             }
         }
@@ -280,7 +281,7 @@ Uploads.submitted := proc(this: *mut Self) {
         i: usize = 0;
         while i < pool*.free.elems.len {
             if pool*.turn - pool*.free.elems[i]*.turn > PATIENCE {
-                pool*.free mut&.swap_remove(i).drop();
+                pool*.free mut&.swap_remove(i).drop(pool*.a);
             } else {
                 i += 1;
             }

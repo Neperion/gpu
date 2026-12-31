@@ -62,6 +62,35 @@ commands can read, and nothing else has to be done about it.
 - **Shown by**: `tests/frame.nox`, and `tests/threads.nox` for several
   threads.
 
+## What only some GPUs have is there to use
+
+A device has every feature and the highest limits of its GPU, and
+`device.kernel(fast, plain)` takes the kernel that it can run.
+
+- **The mistakes elsewhere**: a WebGPU or wgpu device has only what the
+  program lists when it opens it, so subgroups or a workgroup of 1,024
+  take a list of features, a set of limits and a test of the adapter
+  before the first line that uses them, and most programs do without. This
+  library was the same, and a kernel that needed something unlisted failed
+  with an error that didn't name it. In a page, a feature asked for in vain
+  was left out without a word. three.js and Bevy ask for all the features
+  by themselves (Bevy for all the limits too), and leave the second shader,
+  and choosing between the two, to the program.
+- **Here**: nothing to list. The compiler's text of a kernel, its bindings
+  and its workgroup say what it needs, so the library picks the one that
+  runs, and names what is missing when there is no other. The two take the
+  same bindings, checked by the compiler, so the program goes on the same
+  way after either.
+- **What it costs**: nothing we could measure (5,000 draws a frame take as
+  long on a device made `.plain`). WebGPU's text warns that high limits may
+  be slow; wgpu 29 only compares with them, but for one number that sizes a
+  table of Direct3D 12's, which gpu leaves at its default.
+- **What it risks**: a program that runs only on its author's GPU. So
+  `.plain = true` makes a device with nothing extra, to try the program
+  on, and `.features` and `.limits` say what it can't do without.
+- **Shown by**: `tests/features.nox`, which runs one program on a full
+  device and on a plain one; `tests/refused/other_kernel.nox`.
+
 ## Shaders in Nox, beside WGSL
 
 `proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids)`

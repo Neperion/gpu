@@ -55,17 +55,7 @@ main := proc() -> Result(gpu.Error) {
     defer instance.drop();
     adapter := try instance.adapter(s, .{ });
     defer adapter.drop();
-    wanted: [2]gpu.Feature = undefined;
-    n: usize = 0;
-    if adapter.has(.pipeline_statistics) {
-        wanted[n] = .pipeline_statistics;
-        n += 1;
-    }
-    if adapter.has(.multi_draw_indirect_count) {
-        wanted[n] = .multi_draw_indirect_count;
-        n += 1;
-    }
-    device := try adapter.device(s, .{ .label = "bundles"&, .features = wanted&[0..n] });
+    device := try adapter.device(s, .{ .label = "bundles"& });
     defer device.drop();
 
     module := device.shader("bundles"&, SHADER&);

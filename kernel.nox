@@ -19,7 +19,12 @@ export {
     forget,
     Look,
     look,
+    can_run,
     // for drawing.nox
+    lack,
+    Lack,
+    say,
+    takes_the_same,
     holds,
     Bindings,
     is_binding,
@@ -373,8 +378,8 @@ Wgsl := struct {
     changed: String = .{ },              // the text, when it isn't the compiler's own
 };
 
-Wgsl.drop := proc(this: *mut Self) {
-    this*.changed mut&.drop(std.heap.allocator);
+Wgsl.drop := proc(this: *mut Self, a: std.mem.Allocator) {
+    this*.changed mut&.drop(a);
 };
 
 // The module of the shader's text.
@@ -405,7 +410,7 @@ prepare := proc(K: type, device: gpu.Device, name: *str, wgsl: *str, uses: *[]bu
     layout := device.bind_group_layout(name, entries&[..n]);
     text := Wgsl{ .part = .{ .name = name, .wgsl = wgsl } };
     if told {
-        text.changed = told_layers(wgsl, bindings_of(K), group, n - 1).ok orelse panic("gpu: no memory for a shader's WGSL");
+        text.changed = told_layers(device.allocator(), wgsl, bindings_of(K), group, n - 1).ok orelse panic("gpu: no memory for a shader's WGSL");
         text.part.wgsl = text.changed.text;
     }
     return (Bindings(K){ .device = device, .layout = layout, .record = faults, .told = told }, text);
@@ -423,12 +428,13 @@ Parts := proc(K: type) -> type {
     };
 };
 
-parts_of := proc(device: gpu.Device, k: compl) -> Parts(k.type) {
+// `k`'s, whose bindings are those of a kernel of type `K`.
+parts_of := proc(K: type, device: gpu.Device, k: compl) -> Parts(K) {
     made := builtin.gpu.kernel(k);
     static known: Known = .{ };
     number := know(known mut&, .kernel, made.name, made.checks);
     checks := made.checks.len > 0;
-    (bindings:, text:) = prepare(k.type, device, made.name, text_for(device, made&), made.uses, .{ .compute = true }, 0, checks);
+    (bindings:, text:) = prepare(K, device, made.name, text_for(device, made&), made.uses, .{ .compute = true }, 0, checks);
     return .{
         .bindings = bindings,
         .size = made.size,
@@ -442,7 +448,7 @@ parts_of := proc(device: gpu.Device, k: compl) -> Parts(k.type) {
 with K: type {
     Parts(K).drop := proc(this: *mut Self) {
         this*.layout.drop();
-        this*.text mut&.drop();
+        this*.text mut&.drop(this*.bindings.device.allocator());
     };
 
     Parts(K).descriptor := proc(this: *Self, module: gpu.ShaderModule) -> gpu.ComputePipelineDescriptor {
@@ -455,9 +461,21 @@ with K: type {
     };
 }
 
-// `k`, a `proc.kernel(...)`, compiled for `device`.
-kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
-    parts := parts_of(device, k);
+// `k`, a `proc.kernel(...)`, compiled for `device`; or `otherwise`, when
+// there is one and the device can't run `k`.
+kernel := proc(device: gpu.Device, k: compl, otherwise: compl) -> Kernel(k.type) {
+    require(takes_the_same(k.type, otherwise.type), "the second kernel, for devices that can't run the first, must take the same buffers, textures and samplers, in the same order");
+    if otherwise.type.kind == .@"proc" {
+        if !can_run(device, k) {
+            return made_as(k.type, device, otherwise);
+        }
+    }
+    return made_as(k.type, device, k);
+};
+
+made_as := proc(K: type, device: gpu.Device, k: compl) -> Kernel(K) {
+    say_needs(device, k);
+    parts := parts_of(K, device, k);
     defer parts mut&.drop();
     module := parts.text&.module(device);
     defer module.drop();
@@ -465,12 +483,197 @@ kernel := proc(device: gpu.Device, k: compl) -> Kernel(k.type) {
 };
 
 // `kernel` without waiting (`Device.kernel_start`).
-kernel_start := proc(device: gpu.Device, k: compl) -> PendingKernel(k.type) {
-    parts := parts_of(device, k);
+kernel_start := proc(device: gpu.Device, k: compl, otherwise: compl) -> PendingKernel(k.type) {
+    require(takes_the_same(k.type, otherwise.type), "the second kernel, for devices that can't run the first, must take the same buffers, textures and samplers, in the same order");
+    if otherwise.type.kind == .@"proc" {
+        if !can_run(device, k) {
+            return started_as(k.type, device, otherwise);
+        }
+    }
+    return started_as(k.type, device, k);
+};
+
+started_as := proc(K: type, device: gpu.Device, k: compl) -> PendingKernel(K) {
+    say_needs(device, k);
+    parts := parts_of(K, device, k);
     defer parts mut&.drop();
     // (its module is made with the pipeline)
-    slot := gpu.backend.device_compute_pipeline_start(device.raw, parts&.descriptor(std.mem.zeroes(gpu.ShaderModule)), parts.text.part);
+    slot := gpu.backend.device_compute_pipeline_start(device, parts&.descriptor(std.mem.zeroes(gpu.ShaderModule)), parts.text.part);
     return .{ .coming = .{ .slot = slot }, .bindings = parts.bindings, .size = parts.size };
+};
+
+// ------------------------------------------------------------ what a device must have
+
+// Something that a kernel or shader needs and a device lacks.
+Lack := union {
+    feature: gpu.Feature,
+    limit: struct { name: *str, has: u64, needs: u64 },
+};
+
+// Says it on stderr: what is made all the same fails with an error of the
+// GPU's, which seldom names what to do about it.
+say := proc(stage: FaultStage, name: *str, what: ?Lack) {
+    switch what? orelse return {
+        .feature => f: do { eprintln(f"gpu: {stage.words()} '{name}' needs `.{f.tag_name()}`, which this device doesn't have") }
+        .limit => l: do { eprintln(f"gpu: {stage.words()} '{name}' needs a `{l.name}` of {l.needs}, and this device's is {l.has}") }
+    }
+};
+
+lack_of := proc(device: gpu.Device, k: compl) -> ?Lack {
+    made := builtin.gpu.kernel(k);
+    return lack(k.type, device, made.wgsl, made.uses, made.size, made.checks.len > 0);
+};
+
+say_needs := proc(device: gpu.Device, k: compl) {
+    say(.kernel, builtin.gpu.kernel(k).name, lack_of(device, k));
+};
+
+// Whether `device` has all that kernel `k` needs (`Device.can_run`).
+can_run := proc(device: gpu.Device, k: compl) -> bool {
+    return lack_of(device, k) == null;
+};
+
+// What a kernel or shader of type `K` needs that `device` lacks, or null.
+// `size`: of its workgroups, for a kernel. `faults`: it has the fault record.
+lack := proc(K: type, device: gpu.Device, wgsl: *str, uses: *[]builtin.gpu.Use, size: ?[3]u32, faults: bool) -> ?Lack {
+    layouts: [bindings_of(K) + 1]gpu.BindingLayout = undefined;
+    n: usize = 0;
+    for P: in K.params {
+        if is_binding(P) {
+            layouts[n] = layout_of(P, uses[n]*);
+            n += 1;
+        }
+    }
+    if faults {
+        layouts[n] = .{ .buffer = .{ .kind = .storage } };
+        n += 1;
+    }
+    if feature_of(device, wgsl, layouts&[0..n])? => f: {
+        return Lack{ .feature = f };
+    }
+    return limit_of(device.limits(), layouts&[0..n], size);
+};
+
+// WGSL's `enable` names, and the feature of each.
+ENABLED := ["f16"&, "subgroups"&, "clip_distances"&, "dual_source_blending"&, "primitive_index"&];
+ENABLED_BY: [5]gpu.Feature = [.shader_f16, .subgroups, .clip_distances, .dual_source_blending, .primitive_index];
+
+// The first feature that the text or the bindings need and `device` lacks.
+feature_of := proc(device: gpu.Device, wgsl: *str, layouts: *[]gpu.BindingLayout) -> ?gpu.Feature {
+    // the text's first lines say it (and a comment before them)
+    with lines := wgsl.split("\n"&) while lines mut&.next()? => line: {
+        if line.starts_with("enable "&) {
+            for name: in ENABLED&, f: in ENABLED_BY& {
+                if line.contains(name*) and !device.has(f*) {
+                    return f*;
+                }
+            }
+        } else if line.starts_with("diagnostic("&) {
+            // (the desktop's text has no `enable subgroups`: wgpu doesn't know it)
+            if line.contains("subgroup_uniformity"&) and !device.has(.subgroups) {
+                return .subgroups;
+            }
+        } else if !line.starts_with("//"&) and !line.starts_with("requires "&) {
+            break;
+        }
+    }
+    for l: in layouts {
+        needs: ?gpu.Feature = null;
+        switch l* {
+            .storage_texture => t: do { needs = format_needs(t.format, t.access) }
+            else { }
+        }
+        if needs? => f: {
+            if !device.has(f) {
+                return f;
+            }
+        }
+    }
+    return null;
+};
+
+// What a storage texture of `format` needs, used so.
+format_needs := proc(format: gpu.TextureFormat, access: gpu.StorageTextureAccess) -> ?gpu.Feature {
+    switch format {
+        .r32uint, .r32sint, .r32float do { return null }
+        .bgra8unorm do { return .bgra8unorm_storage }
+        .rgba8unorm, .rgba8uint, .rgba8sint, .rgba16uint, .rgba16sint, .rgba16float, .rgba32uint, .rgba32sint, .rgba32float do {
+            return .texture_formats_tier2 if access == .read_write else null;
+        }
+        .rgba8snorm, .rg32uint, .rg32sint, .rg32float do { return null }
+        .r8unorm, .r8uint, .r8sint, .r16uint, .r16sint, .r16float do {
+            return .texture_formats_tier2 if access == .read_write else .texture_formats_tier1;
+        }
+        else { return .texture_formats_tier1 }
+    }
+};
+
+// The first limit that the bindings or a workgroup of `size` go past.
+limit_of := proc(has: gpu.Limits, layouts: *[]gpu.BindingLayout, size: ?[3]u32) -> ?Lack {
+    storage: u32 = 0;
+    uniform: u32 = 0;
+    textures: u32 = 0;
+    images: u32 = 0;
+    samplers: u32 = 0;
+    for l: in layouts {
+        switch l* {
+            .buffer => b: do {
+                if b.kind == .uniform {
+                    uniform += 1;
+                } else {
+                    storage += 1;
+                }
+            }
+            .texture do { textures += 1 }
+            .storage_texture do { images += 1 }
+            .sampler do { samplers += 1 }
+            else { }
+        }
+    }
+    at := size? orelse [1, 1, 1];
+    checks: [9](*str, u32, u32) = [
+        ("max_storage_buffers_per_shader_stage"&, has.max_storage_buffers_per_shader_stage, storage),
+        ("max_uniform_buffers_per_shader_stage"&, has.max_uniform_buffers_per_shader_stage, uniform),
+        ("max_sampled_textures_per_shader_stage"&, has.max_sampled_textures_per_shader_stage, textures),
+        ("max_storage_textures_per_shader_stage"&, has.max_storage_textures_per_shader_stage, images),
+        ("max_samplers_per_shader_stage"&, has.max_samplers_per_shader_stage, samplers),
+        ("max_compute_invocations_per_workgroup"&, has.max_compute_invocations_per_workgroup, at[0] * at[1] * at[2]),
+        ("max_compute_workgroup_size_x"&, has.max_compute_workgroup_size_x, at[0]),
+        ("max_compute_workgroup_size_y"&, has.max_compute_workgroup_size_y, at[1]),
+        ("max_compute_workgroup_size_z"&, has.max_compute_workgroup_size_z, at[2]),
+    ];
+    for (name:, most:, needs:) in checks& {
+        if needs > most {
+            return Lack{ .limit = .{ .name = name, .has = most, .needs = needs } };
+        }
+    }
+    return null;
+};
+
+// Whether a kernel or shader of type `V` can be in the place of one of type
+// `K`: what is bound for the one fits the other. (Anything else than a
+// procedure is none at all, `()`.)
+takes_the_same := proc(K: type, V: type) -> compl bool {
+    if V.kind != .@"proc" {
+        return true;
+    } else {
+        n: usize = 0;
+        for P: in K.params {
+            if is_binding(P) {
+                m: usize = 0;
+                for Q: in V.params {
+                    if is_binding(Q) {
+                        if m == n and Q != P {
+                            return false;
+                        }
+                        m += 1;
+                    }
+                }
+                n += 1;
+            }
+        }
+        return n == bindings_of(V);
+    }
 };
 
 // A kernel on its way (`Device.kernel_start`): `is_done()`, `await(s)`,
@@ -519,8 +722,7 @@ with K: type {
 // `miscounts_layers`). So there `bind` tells the shader: `nox_layers`, the
 // binding after the others, has a number for each of them, and this is the
 // shader's WGSL with each `textureNumLayers(photos)` read from it.
-told_layers := proc(wgsl: *str, bindings: u32, group: u32, at: u32) -> Result(AllocError, String) {
-    a := std.heap.allocator;
+told_layers := proc(a: std.mem.Allocator, wgsl: *str, bindings: u32, group: u32, at: u32) -> Result(AllocError, String) {
     out := try String.from(a, wgsl);
     for n: u32 in 0..bindings {
         start := try f"@binding({n}) var ".allocate(a);
@@ -623,6 +825,15 @@ forget := proc(device: gpu.Device) {
 // What a check failed in.
 FaultStage := union { kernel:, vertex:, fragment: };
 
+// How a message names it.
+FaultStage.words := proc(self: Self) -> *str {
+    switch self {
+        .kernel do { return "kernel"& }
+        .vertex do { return "vertex shader"& }
+        .fragment do { return "fragment shader"& }
+    }
+};
+
 // A check that failed in a kernel or shader written in Nox: the first one
 // since the last look.
 KernelFault := struct {
@@ -643,11 +854,11 @@ KernelFault.fmt := proc(this: *Self) -> Format {
 write_fault := proc(this: *KernelFault, out: *mut Formatter) {
     others := this*.count - 1;
     id := this*.id;
-    out.print(f"{this*.place}: {this*.what} in ");
+    out.print(f"{this*.place}: {this*.what} in {this*.stage.words()} '{this*.kernel}' ");
     switch this*.stage {
-        .kernel do { out.print(f"kernel '{this*.kernel}' (invocation {id.x}, {id.y}, {id.z}") }
-        .vertex do { out.print(f"vertex shader '{this*.kernel}' (vertex {id.x}, instance {id.y}") }
-        .fragment do { out.print(f"fragment shader '{this*.kernel}' (pixel {id.x}, {id.y}") }
+        .kernel do { out.print(f"(invocation {id.x}, {id.y}, {id.z}") }
+        .vertex do { out.print(f"(vertex {id.x}, instance {id.y}") }
+        .fragment do { out.print(f"(pixel {id.x}, {id.y}") }
     }
     if others > 0 {
         out.print(f"; {others} more failed");

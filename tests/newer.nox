@@ -99,33 +99,17 @@ main := proc() -> Result(gpu.Error) {
     info := adapter.info(names mut&[..]);
     println(f"adapter: {info.device} ({info.backend.tag_name()})");
     print("has:");
-    wanted: [8]gpu.Feature = undefined;
-    n: usize = 0;
     newer: [7]gpu.Feature = .{ .core_features_and_limits, .texture_formats_tier1, .texture_formats_tier2, .texture_component_swizzle, .subgroup_size_control, .immediates, .texture_compression_unaligned };
     for f: in newer& {
         if adapter.has(f*) {
             print(f" {f*.tag_name()}");
-            wanted[n] = f*;
-            n += 1;
         }
     }
     println("");
-    // (BC for the unaligned texture below)
-    if adapter.has(.texture_compression_unaligned) and adapter.has(.texture_compression_bc) {
-        wanted[n] = .texture_compression_bc;
-        n += 1;
-    }
-    limits := gpu.Limits.default();
-    limits.max_immediate_size = adapter.limits().max_immediate_size;
-    if adapter.has(.immediates) and limits.max_immediate_size < 8 {
-        return fail("immediates without room for them"&);
-    }
-    device := try adapter.device(s, .{ .label = "newer"&, .features = wanted&[0..n], .limits = limits });
+    device := try adapter.device(s, .{ .label = "newer"& });
     defer device.drop();
-    for f: in wanted&[0..n] {
-        if !device.has(f*) {
-            return fail("a feature asked for"&);
-        }
+    if device.has(.immediates) and device.limits().max_immediate_size < 8 {
+        return fail("immediates without room for them"&);
     }
 
     // immediates: two dispatches, each with its own numbers

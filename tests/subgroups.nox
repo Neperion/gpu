@@ -376,7 +376,7 @@ main := proc() -> Result(gpu.Error) {
         println("no subgroups here: skipped");
         return .ok;
     }
-    device := try adapter.device(s, .{ .label = "test"&, .features = [gpu.Feature{ .subgroups }]& });
+    device := try adapter.device(s, .{ .label = "test"& });
     defer device.drop();
     t := Test{ .device = device, .s = s };
     try t mut&.shared();
