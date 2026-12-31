@@ -36,10 +36,9 @@ mip_levels := proc(width: u32, height: u32) -> u32 {
     return levels;
 };
 
-buffer_with := proc(device: gpu.Device, label: *str, usage: gpu.BufferUsage, bytes: *[]u8) -> gpu.Buffer {
-    // (a mapped buffer's size is a multiple of 4; the rest stays 0)
-    size := (u64.from(bytes.len) + 3) & ~u64.from(3);
-    buffer := device.buffer(.{ .label = label, .size = std.math.max(size, 4), .usage = usage, .mapped = true });
+// (`Device.buffer_with`: the buffer of the items whose bytes these are)
+buffer_with := proc(device: gpu.Device, label: *str, usage: gpu.BufferUsage, bytes: *[]u8) -> gpu.Buffer(u8) {
+    buffer := device.buffer(u8, .{ .label = label, .len = std.math.max(bytes.len, 4), .usage = usage, .mapped = true });
     buffer.write(0, bytes);
     buffer.unmap();
     return buffer;

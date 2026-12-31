@@ -91,14 +91,14 @@ main := proc() -> Result(gpu.Error) {
         texture := device.texture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8unorm, .usage = .{ .copy_dst = true, .copy_src = true, .render_attachment = true } });
         defer texture.drop();
         device.queue.copy_external_image(.{ .source = source, .flip_y = flip }, .{ .texture = texture }, .{ .width = 4, .height = 4 });
-        back := device.buffer(.{ .size = 256 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+        back := device.buffer(u32, .{ .len = 256, .usage = .{ .map_read = true, .copy_dst = true } });
         defer back.drop();
         encoder := device.encoder();
-        encoder.copy_texture_to_buffer(.{ .texture = texture }, .{ .buffer = back, .bytes_per_row = 256 }, .{ .width = 4, .height = 4 });
+        encoder.copy_texture_to_buffer(.{ .texture = texture }, .{ .buffer = back.any(), .bytes_per_row = 256 }, .{ .width = 4, .height = 4 });
         device.queue.submit([encoder.finish()]&);
         try back.map(s, .read);
         rows: [256]u32 = undefined;
-        back.read(0, std.mem.mut_bytes_of(rows mut&[..]));
+        back.read(0, rows mut&[..]);
         back.unmap();
         for y: u32 in 0..4 {
             for x: u32 in 0..4 {
@@ -122,9 +122,9 @@ main := proc() -> Result(gpu.Error) {
     defer module.drop();
     pipeline := device.compute_pipeline(.{ .module = module });
     defer pipeline.drop();
-    out := device.buffer(.{ .size = 64, .usage = .{ .storage = true, .copy_src = true } });
+    out := device.buffer(u32, .{ .len = 16, .usage = .{ .storage = true, .copy_src = true } });
     defer out.drop();
-    back := device.buffer(.{ .size = 64, .usage = .{ .map_read = true, .copy_dst = true } });
+    back := device.buffer(u32, .{ .len = 16, .usage = .{ .map_read = true, .copy_dst = true } });
     defer back.drop();
     external := device.external_texture(.{ .label = "frame"&, .source = frame });
     defer external.drop();
@@ -139,11 +139,11 @@ main := proc() -> Result(gpu.Error) {
     pass.set_bind_group(0, group);
     pass.dispatch(1);
     pass.end();
-    encoder.copy_buffer_to_buffer(out, 0, back, 0, 64);
+    encoder.copy_buffer_to_buffer(out, 0, back, 0, 16);
     device.queue.submit([encoder.finish()]&);
     try back.map(s, .read);
     texels: [16]u32 = undefined;
-    back.read(0, std.mem.mut_bytes_of(texels mut&[..]));
+    back.read(0, texels mut&[..]);
     back.unmap();
     for t: in texels&[..], i: u32 in 0.. {
         if !near(t*, expected(i % 4, i / 4)) {
@@ -158,9 +158,9 @@ main := proc() -> Result(gpu.Error) {
     defer kernel.drop();
     smooth := device.sampler(.{ .mag = .linear, .min = .linear });
     defer smooth.drop();
-    found := device.buffer(.{ .size = 33 * 4, .usage = .{ .storage = true, .copy_src = true } });
+    found := device.buffer(u32, .{ .len = 33, .usage = .{ .storage = true, .copy_src = true } });
     defer found.drop();
-    found_back := device.buffer(.{ .size = 33 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    found_back := device.buffer(u32, .{ .len = 33, .usage = .{ .map_read = true, .copy_dst = true } });
     defer found_back.drop();
     again := device.external_texture(.{ .label = "frame"&, .source = frame });
     defer again.drop();
@@ -170,11 +170,11 @@ main := proc() -> Result(gpu.Error) {
     kernel_pass := second.compute_pass();
     kernel_pass.run(kernel, kernel_group, 1);
     kernel_pass.end();
-    second.copy_buffer_to_buffer(found, 0, found_back, 0, 33 * 4);
+    second.copy_buffer_to_buffer(found, 0, found_back, 0, 33);
     device.queue.submit([second.finish()]&);
     try found_back.map(s, .read);
     read: [33]u32 = undefined;
-    found_back.read(0, std.mem.mut_bytes_of(read mut&[..]));
+    found_back.read(0, read mut&[..]);
     found_back.unmap();
     for t: in read&[..32], i: u32 in 0.. {
         if !near(t*, expected(i % 4, i % 16 / 4)) {
@@ -202,18 +202,18 @@ main := proc() -> Result(gpu.Error) {
     defer screen.drop();
     view := screen.view(.{ });
     defer view.drop();
-    drawn := device.buffer(.{ .size = 256 * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+    drawn := device.buffer(u32, .{ .len = 256, .usage = .{ .map_read = true, .copy_dst = true } });
     defer drawn.drop();
     last := device.encoder();
     draw := last.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
     draw.use(drawing, groups, ());
     draw.draw(3, 1);
     draw.end();
-    last.copy_texture_to_buffer(.{ .texture = screen }, .{ .buffer = drawn, .bytes_per_row = 256 }, .{ .width = 4, .height = 4 });
+    last.copy_texture_to_buffer(.{ .texture = screen }, .{ .buffer = drawn.any(), .bytes_per_row = 256 }, .{ .width = 4, .height = 4 });
     device.queue.submit([last.finish()]&);
     try drawn.map(s, .read);
     pixels: [256]u32 = undefined;
-    drawn.read(0, std.mem.mut_bytes_of(pixels mut&[..]));
+    drawn.read(0, pixels mut&[..]);
     drawn.unmap();
     for y: u32 in 0..4 {
         for x: u32 in 0..4 {

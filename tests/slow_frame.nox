@@ -79,7 +79,7 @@ main := proc() -> Result(gpu.Error) {
     defer adapter.drop();
     device := try adapter.device(s, .{ });
     defer device.drop();
-    data := device.buffer(.{ .size = 4 * 65536, .usage = .{ .storage = true } });
+    data := device.buffer(u32, .{ .len = 65536, .usage = .{ .storage = true } });
     pipeline := device.compute_pipeline(.{ .module = device.shader("busy"&, SHADER&) });
     group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
     busy := Busy{ .device = device, .pipeline = pipeline, .group = group };

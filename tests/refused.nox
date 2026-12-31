@@ -1,0 +1,34 @@
+// Programs that must not compile: each file of tests/refused/ mixes up what
+// buffers hold, and says on its second line which error it gets. Runs `nox`,
+// or the compiler named as the first argument, in gpu's folder.
+std := import("std.nox");
+using std.prelude;
+
+FILES := ["kernel_order"&, "vertex_type"&, "index_type"&, "write_type"&, "copy_type"&, "draw_args"&];
+
+main := proc() -> Result(std.Error, i32) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    nox: *[]u8 = "nox"&;
+    args := std.process.args();
+    if args.len > 1 {
+        nox = args[1]*;
+    }
+    wrong := 0;
+    for file: in FILES& {
+        path := try f"tests/refused/{file*}.nox".allocate(a);
+        text := try (*str).parse(try std.fs.read_file(s, a, path));
+        lines := text.split("\n"&);
+        _ = lines mut&.next();
+        line := (lines mut&.next()? orelse ""&).trim("\r"&);
+        want := line.part("// error: ".len, line.len);
+        r := try std.process.run(s, a, [nox, "check"&, path]&, .{ });
+        if r.term == .{ .exited = 1 } and (try (*str).parse(r.stderr)).contains(want) {
+            println(f"{file*}: refused");
+        } else {
+            wrong += 1;
+            println(f"{file*}: should be refused with: {want}\n{r.stderr#s}");
+        }
+    }
+    return wrong;
+};

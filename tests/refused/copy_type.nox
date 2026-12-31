@@ -1,0 +1,11 @@
+// A copy between buffers of two types.
+// error: 'copy_buffer_to_buffer' of 'CommandEncoder': an argument of type 'Buffer(f32)' does not match parameter 'dest'
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+copy := proc(encoder: gpu.CommandEncoder, whole: gpu.Buffer(i32), real: gpu.Buffer(f32)) {
+    encoder.copy_buffer_to_buffer(whole, 0, real, 0, 1);
+};
+
+main := proc() { };

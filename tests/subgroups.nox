@@ -149,17 +149,8 @@ Test.wrong := proc(this: *mut Self, what: Format) {
 };
 
 with T: type {
-    Test.read := proc(this: *mut Self, from: gpu.Buffer, out: *mut []T) -> Result(gpu.Error) {
-        size := u64.from(out.len * T.size);
-        back := this*.device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
-        defer back.drop();
-        encoder := this*.device.encoder();
-        encoder.copy_buffer_to_buffer(from, 0, back, 0, size);
-        this*.device.queue.submit([encoder.finish()]&);
-        try back.map(this*.s, .read);
-        back.read(0, std.mem.mut_bytes_of(out));
-        back.unmap();
-        return .ok;
+    Test.read := proc(this: *mut Self, from: gpu.Buffer(T), out: *mut []T) -> Result(gpu.Error) {
+        return this*.device.read(this*.s, from, 0, out);
     };
 }
 
@@ -279,15 +270,15 @@ Test.shared := proc(this: *mut Self) -> Result(gpu.Error) {
     for x: in data mut& {
         x* = u32.truncate(random mut&.next() % 1000);
     }
-    numbers := device.buffer_with("data"&, .{ .storage = true }, std.mem.bytes_of(data&[..]));
+    numbers := device.buffer_with("data"&, .{ .storage = true }, data&[..]);
     defer numbers.drop();
-    out := device.buffer(.{ .label = "seen"&, .size = ITEMS * Seen.size, .usage = .{ .storage = true, .copy_src = true } });
+    out := device.buffer(Seen, .{ .label = "seen"&, .len = ITEMS, .usage = .{ .storage = true, .copy_src = true } });
     defer out.drop();
     kernel := device.kernel(share);
     defer kernel.drop();
     group := kernel.bind((numbers, out));
     defer group.drop();
-    packed := device.buffer(.{ .label = "packed"&, .size = ITEMS * 4, .usage = .{ .storage = true, .copy_src = true } });
+    packed := device.buffer(u32, .{ .label = "packed"&, .len = ITEMS, .usage = .{ .storage = true, .copy_src = true } });
     defer packed.drop();
     packing := device.kernel(pack);
     defer packing.drop();
@@ -339,20 +330,20 @@ Test.pixels := proc(this: *mut Self) -> Result(gpu.Error) {
     defer drawing.drop();
     groups := drawing.bind((), ());
     defer groups.drop();
-    row: u32 = 256;
-    rows := device.buffer(.{ .label = "rows"&, .size = row * SIZE, .usage = .{ .map_read = true, .copy_dst = true } });
+    ACROSS := 64;                           // texels from a row to the next (256 bytes)
+    rows := device.buffer([4]u8, .{ .label = "rows"&, .len = ACROSS * SIZE, .usage = .{ .map_read = true, .copy_dst = true } });
     defer rows.drop();
     encoder := device.encoder();
     pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = target.view(), .clear = .{ } }]& });
     pass.use(drawing, groups, ());
     pass.draw(3);
     pass.end();
-    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = rows, .bytes_per_row = row, .rows_per_image = SIZE }, .{ .width = SIZE, .height = SIZE });
+    encoder.copy_texture_to_buffer(.{ .texture = target }, .{ .buffer = rows.any(), .bytes_per_row = ACROSS * 4, .rows_per_image = SIZE }, .{ .width = SIZE, .height = SIZE });
     device.queue.submit([encoder.finish()]&);
     try rows.map(this*.s, .read);
-    for y: u32 in 0..SIZE {
+    for y: usize in 0..SIZE {
         got: [SIZE][4]u8 = undefined;
-        rows.read(y * row, std.mem.mut_bytes_of(got mut&[..]));
+        rows.read(y * ACROSS, got mut&[..]);
         for p: in got&, x: u32 in 0.. {
             if p* != [255, 255, 255, 255] {
                 this.wrong(f"pixel {x} {y}: {p*#d}");

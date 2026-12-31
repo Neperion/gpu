@@ -109,19 +109,19 @@ uniform := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
     params := Params{ .size = 8, .scale = 0.25, .off = [1, 2], .inner = .{ .a = [1, 2, 3], .b = 0.5 }, .rows = [[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [4, 0, 0, 0]] };
     one: Vec(4, f32) = [0, 3, 0, 0];
     kernel := device.kernel(k1);
-    a := device.buffer_with("params"&, .{ .uniform = true }, std.mem.as_bytes(params&));
-    b := device.buffer_with("one"&, .{ .uniform = true }, std.mem.as_bytes(one&));
-    c := device.buffer(.{ .size = 64, .usage = .{ .storage = true, .copy_src = true } });
-    r := device.buffer(.{ .size = 64, .usage = .{ .map_read = true, .copy_dst = true } });
+    a := device.buffer_with("params"&, .{ .uniform = true }, [params]&);
+    b := device.buffer_with("one"&, .{ .uniform = true }, [one]&);
+    c := device.buffer(f32, .{ .len = 16, .usage = .{ .storage = true, .copy_src = true } });
+    r := device.buffer(f32, .{ .len = 16, .usage = .{ .map_read = true, .copy_dst = true } });
     encoder := device.encoder();
     pass := encoder.compute_pass();
-    pass.run(kernel, kernel.bind([a, b, c]&), 1);
+    pass.run(kernel, kernel.bind((a, b, c)), 1);
     pass.end();
-    encoder.copy_buffer_to_buffer(c, 0, r, 0, 64);
+    encoder.copy_buffer_to_buffer(c, 0, r, 0, 16);
     device.queue.submit([encoder.finish()]&);
     try r.map(s, .read);
     got: [16]f32 = undefined;
-    r.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    r.read(0, got mut&[..]);
     for v: in got&, i: u32 in 0.. {
         want := 23005.25 + f32.from(i % 4 + 1);
         if v* != want {

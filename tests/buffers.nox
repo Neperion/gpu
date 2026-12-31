@@ -1,0 +1,160 @@
+// Typed buffers: every place and count is in items, whatever their size.
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+
+Item := struct { at: Vec(2, f32), id: u32, weight: f32 };     // 16 bytes
+
+COUNT := 100;
+
+// (a kernel given a part of a buffer sees that part alone)
+heavier := proc.kernel(8)(items: *mut []Item, more: *f32, seen: *mut [4]u32, id: gpu.Ids) {
+    if id.global.x == 0 {
+        seen*[0] = u32.from(items.len);
+    }
+    it := items[id.global.x] orelse return;
+    it*.weight += more*;
+};
+
+// Two draws' numbers, for `buffer.as`.
+fill := proc.kernel(1)(draws: *mut []gpu.DrawArgs) {
+    draws[1]* = .{ .vertices = 3, .instances = 7, .first_vertex = 2 };
+};
+
+fail := proc(what: *str) -> Result(gpu.Error) {
+    println(f"FAILED: {what}");
+    return .map_failed;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ .label = "buffers"& });
+    defer device.drop();
+
+    items: [COUNT]Item = undefined;
+    for it: in items mut&, k: u32 in 0.. {
+        it* = .{ .at = [f32.from(k), 0.5], .id = k, .weight = 1 };
+    }
+    buffer := device.buffer(Item, .{ .label = "items"&, .len = COUNT });
+    defer buffer.drop();
+    if buffer.len() != COUNT or buffer.size() != 1600 {
+        return fail("a buffer's length"&);
+    }
+    device.queue.write(buffer, 0, items&);
+    items[10].id = 1000;
+    items[11].id = 1001;
+    device.queue.write(buffer, 10, items&[10..12]);
+
+    // the items from 32 on (512 bytes, two of WebGPU's steps of 256), 20 of them
+    kernel := device.kernel(heavier);
+    defer kernel.drop();
+    added := device.buffer_with("added"&, .{ .storage = true }, [f32.from(2)]&);
+    defer added.drop();
+    seen := device.buffer([4]u32, .{ .len = 1 });
+    defer seen.drop();
+    group := kernel.bind((buffer.range(32, 20), added, seen));
+    defer group.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.run(kernel, group, kernel.groups(COUNT));
+    pass.end();
+    device.queue.submit([encoder.finish()]&);
+    got: [COUNT]Item = undefined;
+    try device.read(s, buffer, 0, got mut&);
+    for it: in got&, k: u32 in 0.. {
+        want: f32 = 3 if k >= 32 and k < 52 else 1;
+        if it*.id != items[k].id or it*.at.x != f32.from(k) or it*.weight != want {
+            println(f"item {k}: {it*.id} at {it*.at.x}, weight {it*.weight}, not {want}");
+            return fail("a range in a kernel"&);
+        }
+    }
+    length: [1][4]u32 = undefined;
+    try device.read(s, seen, 0, length mut&);
+    if length[0][0] != 20 {
+        return fail("the length of a range in a kernel"&);
+    }
+
+    // from the middle of one buffer into the middle of another, and cleared
+    other := device.buffer(Item, .{ .label = "other"&, .len = 8 });
+    defer other.drop();
+    more := device.encoder();
+    more.copy_buffer_to_buffer(buffer, 9, other, 2, 4);
+    more.clear_buffer(other, 3, 1);
+    device.queue.submit([more.finish()]&);
+    few: [6]Item = undefined;
+    try device.read(s, other, 1, few mut&);
+    if few[0].id != 0 or few[1].id != 9 or few[2].id != 0 or few[2].weight != 0 or few[3].id != 1001 or few[4].id != 12 or few[5].id != 0 {
+        println(f"{few[0].id} {few[1].id} {few[2].id} {few[3].id} {few[4].id} {few[5].id}");
+        return fail("a copy"&);
+    }
+
+    // the same memory as numbers, and as what a draw reads
+    numbers := device.buffer(u32, .{ .len = 8, .usage = .{ .storage = true, .indirect = true, .copy_src = true } });
+    defer numbers.drop();
+    filler := device.kernel(fill);
+    defer filler.drop();
+    draws := filler.bind((numbers.as(gpu.DrawArgs),));
+    defer draws.drop();
+    third := device.encoder();
+    third_pass := third.compute_pass();
+    third_pass.run(filler, draws, 1);
+    third_pass.end();
+    device.queue.submit([third.finish()]&);
+    words: [8]u32 = undefined;
+    try device.read(s, numbers, 0, words mut&);
+    if words != [0, 0, 0, 0, 3, 7, 2, 0] {
+        return fail("a buffer seen as another type"&);
+    }
+
+    // items smaller than 4 bytes: five u16 take 12 bytes, and read back as they were
+    small := [u16.from(1), 2, 3, 4, 500];
+    order := device.buffer_with("order"&, .{ .index = true, .copy_src = true }, small&);
+    defer order.drop();
+    back: [5]u16 = undefined;
+    try device.read(s, order, 0, back mut&);
+    if back != small or order.size() != 12 {
+        return fail("five u16"&);
+    }
+    two: [2]u16 = undefined;
+    try device.read(s, order, 3, two mut&);
+    if two != [4, 500] {
+        return fail("two u16 from the fourth on"&);
+    }
+    // (mapped from the fourth number on, which isn't at a multiple of 8 bytes)
+    mapped := device.buffer(u32, .{ .len = 6, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer mapped.drop();
+    device.queue.write(mapped, 0, [u32.from(0), 1, 2, 3, 4, 5]&);
+    device.queue.submit([]&);
+    try mapped.map(s, .read, 3, 2);
+    pair: [2]u32 = undefined;
+    mapped.read(3, pair mut&);
+    mapped.unmap();
+    if pair != [3, 4] {
+        return fail("a mapping from the fourth number on"&);
+    }
+
+    // written as it is made
+    made := device.buffer(u32, .{ .len = 4, .mapped = true });
+    defer made.drop();
+    made.write(1, [u32.from(7), 8]&);
+    made.unmap();
+    four: [4]u32 = undefined;
+    try device.read(s, made, 0, four mut&);
+    if four != [0, 7, 8, 0] {
+        return fail("a mapped buffer"&);
+    }
+
+    if (try device.kernel_fault(s))? => f: {
+        println(f"{f&.fmt()}");
+        return fail("a fault"&);
+    }
+    if device.errors() != 0 {
+        return fail("errors"&);
+    }
+    println("buffers test passed");
+    return .ok;
+};

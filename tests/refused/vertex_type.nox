@@ -1,0 +1,22 @@
+// A vertex buffer of another struct than the vertex shader takes.
+// error: 'use' can't be used with V = proc(Quad) -> Position
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+Quad := struct { at: Vec(2, f32), uv: Vec(2, f32) };
+Line := struct { from: Vec(2, f32), to: Vec(2, f32) };
+
+place := proc.vertex(quad: Quad) -> gpu.Position {
+    return .{ .x = quad.at.x, .y = quad.at.y };
+};
+shade := proc.fragment() -> Vec(4, f32) {
+    return [1, 1, 1, 1];
+};
+
+draw := proc(device: gpu.Device, pass: gpu.RenderPass, lines: gpu.Buffer(Line)) {
+    drawing := device.drawing(place, shade, .{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& });
+    pass.use(drawing, drawing.bind((), ()), (lines,));
+};
+
+main := proc() { };

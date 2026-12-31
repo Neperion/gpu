@@ -1104,8 +1104,8 @@ limits_to := proc(l: *gpu.Limits) -> w.WGPULimits {
 
 // ------------------------------------------------------------ buffers
 
-device_buffer := proc(d: Device, desc: *gpu.BufferDescriptor) -> Buffer {
-    return w.wgpuDeviceCreateBuffer(d, w.WGPUBufferDescriptor{ .nextInChain = null, .label = view(desc*.label), .usage = desc*.usage.bits(), .size = desc*.size, .mappedAtCreation = wbool(desc*.mapped) }&);
+device_buffer := proc(d: Device, label: *str, size: u64, usage: gpu.BufferUsage, mapped: bool) -> Buffer {
+    return w.wgpuDeviceCreateBuffer(d, w.WGPUBufferDescriptor{ .nextInChain = null, .label = view(label), .usage = usage.bits(), .size = size, .mappedAtCreation = wbool(mapped) }&);
 };
 
 buffer_drop := proc(b: Buffer) {

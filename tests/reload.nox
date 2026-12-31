@@ -15,9 +15,9 @@ fail := proc(what: *str) -> Result(gpu.Error) {
 
 // Runs the module's pipeline over 64 numbers: the 10th's result.
 run := proc(s: std.Stream, device: gpu.Device, module: gpu.ShaderModule) -> Result(gpu.Error, u32) {
-    data := device.buffer(.{ .size = 256, .usage = .{ .storage = true, .copy_src = true } });
+    data := device.buffer(u32, .{ .len = 64, .usage = .{ .storage = true, .copy_src = true } });
     defer data.drop();
-    back := device.buffer(.{ .size = 256, .usage = .{ .map_read = true, .copy_dst = true } });
+    back := device.buffer(u32, .{ .len = 64, .usage = .{ .map_read = true, .copy_dst = true } });
     defer back.drop();
     pipeline := try device.compute_pipeline_start(.{ .module = module }).await(s);
     defer pipeline.drop();
@@ -29,11 +29,11 @@ run := proc(s: std.Stream, device: gpu.Device, module: gpu.ShaderModule) -> Resu
     pass.set_bind_group(0, group);
     pass.dispatch(1);
     pass.end();
-    encoder.copy_buffer_to_buffer(data, 0, back, 0, 256);
+    encoder.copy_buffer_to_buffer(data, 0, back, 0, 64);
     device.queue.submit([encoder.finish()]&);
     try back.map(s, .read);
     got: [64]u32 = undefined;
-    back.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    back.read(0, got mut&[..]);
     back.unmap();
     return got[10];
 };

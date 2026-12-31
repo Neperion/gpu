@@ -1,0 +1,11 @@
+// Items of another type written into a buffer.
+// error: 'write' of 'Queue': an argument of type '*[]f32' does not match parameter 'items'
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+set := proc(device: gpu.Device, particles: gpu.Buffer(Vec(4, f32)), numbers: *[]f32) {
+    device.queue.write(particles, 0, numbers);
+};
+
+main := proc() { };

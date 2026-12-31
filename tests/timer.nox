@@ -22,7 +22,7 @@ main := proc() -> Result(gpu.Error) {
     timer := Timer_of(device);
     defer timer mut&.drop();
 
-    data := device.buffer(.{ .size = 4 * 65536, .usage = .{ .storage = true } });
+    data := device.buffer(u32, .{ .len = 65536, .usage = .{ .storage = true } });
     module := device.shader("busy"&, SHADER&);
     pipeline := device.compute_pipeline(.{ .module = module });
     group := device.bind_group(""&, pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);

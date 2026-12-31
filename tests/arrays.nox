@@ -14,7 +14,7 @@ fail := proc(what: *str) -> Result(gpu.Error) {
 
 // Runs `entry` of `source` over 4 invocations with `layout` and `group`'s
 // entries, and gives what it wrote to the 4 u32s at binding 0 of group 0.
-run := proc(s: std.Stream, device: gpu.Device, source: *str, entries: *[]gpu.LayoutEntry, binds: *[]gpu.BindGroupEntry, out: gpu.Buffer) -> Result(gpu.Error, [4]u32) {
+run := proc(s: std.Stream, device: gpu.Device, source: *str, entries: *[]gpu.LayoutEntry, binds: *[]gpu.BindGroupEntry, out: gpu.Buffer(u32)) -> Result(gpu.Error, [4]u32) {
     module := device.shader("arrays"&, source);
     defer module.drop();
     layout := device.bind_group_layout("arrays"&, entries);
@@ -25,7 +25,7 @@ run := proc(s: std.Stream, device: gpu.Device, source: *str, entries: *[]gpu.Lay
     defer pipeline.drop();
     group := device.bind_group("arrays"&, layout, binds);
     defer group.drop();
-    readback := device.buffer(.{ .size = 16, .usage = .{ .map_read = true, .copy_dst = true } });
+    readback := device.buffer(u32, .{ .len = 4, .usage = .{ .map_read = true, .copy_dst = true } });
     defer readback.drop();
     encoder := device.encoder();
     pass := encoder.compute_pass(.{ });
@@ -33,11 +33,11 @@ run := proc(s: std.Stream, device: gpu.Device, source: *str, entries: *[]gpu.Lay
     pass.set_bind_group(0, group);
     pass.dispatch(1, 1, 1);
     pass.end();
-    encoder.copy_buffer_to_buffer(out, 0, readback, 0, 16);
+    encoder.copy_buffer_to_buffer(out, 0, readback, 0, 4);
     device.queue.submit([encoder.finish()]&);
     try readback.map(s, .read);
     got: [4]u32 = undefined;
-    readback.read(0, std.mem.mut_bytes_of(got mut&[..]));
+    readback.read(0, got mut&[..]);
     readback.unmap();
     return got;
 };
@@ -95,7 +95,7 @@ main := proc() -> Result(gpu.Error) {
     limits.max_binding_array_elements_per_shader_stage = adapter.limits().max_binding_array_elements_per_shader_stage;
     device := try adapter.device(s, .{ .label = "arrays"&, .features = wanted&[0..n], .limits = limits });
     defer device.drop();
-    out := device.buffer(.{ .size = 16, .usage = .{ .storage = true, .copy_src = true } });
+    out := device.buffer(u32, .{ .len = 4, .usage = .{ .storage = true, .copy_src = true } });
     defer out.drop();
     stages: gpu.ShaderStages = .{ .compute = true };
     passed: usize = 0;
@@ -128,11 +128,11 @@ main := proc() -> Result(gpu.Error) {
     if buffers {
         first := [u32.from(1), 2, 3, 4];
         second := [u32.from(5), 6, 7, 8];
-        a := device.buffer_with("first"&, .{ .storage = true }, std.mem.as_bytes(first&));
+        a := device.buffer_with("first"&, .{ .storage = true }, first&);
         defer a.drop();
-        b := device.buffer_with("second"&, .{ .storage = true }, std.mem.as_bytes(second&));
+        b := device.buffer_with("second"&, .{ .storage = true }, second&);
         defer b.drop();
-        parts := [a, b];
+        parts := [a.any(), b.any()];
         got := try run(s, device, BUFFERS&, [
             gpu.LayoutEntry.buffer(0, stages, .storage),
             gpu.LayoutEntry{ .binding = 1, .visibility = stages, .resource = .{ .buffer = .{ .kind = .read_only_storage } }, .count = 2 },

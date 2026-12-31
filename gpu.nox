@@ -52,6 +52,7 @@ export {
     Device,
     Queue,
     Buffer,
+    AnyBuffer,
     Pending,
     PendingCompute,
     PendingRender,
@@ -191,6 +192,10 @@ export {
     BindGroupEntry,
     Resource,
     BufferRange,
+    AnyRange,
+    DispatchArgs,
+    DrawArgs,
+    DrawIndexedArgs,
     Constant,
     ComputePipelineDescriptor,
     RenderPipelineDescriptor,
@@ -990,50 +995,161 @@ Instance.report := proc(self: Self) -> ?Report {
 
 // ------------------------------------------------------------ buffers
 
+// What `device.buffer` makes: room for `len` items. Without a `usage` it is
+// for kernels and shaders to read and write, and for copies either way
+// (`queue.write`, `device.read`): add what else it is for, and leave out
+// nothing that is used (`.{ .storage = true, .vertex = true, .copy_dst = true }`).
 BufferDescriptor := struct {
     label: *str = ""&,
-    size: u64,
-    usage: BufferUsage,
+    len: usize,
+    usage: BufferUsage = .{ .storage = true, .copy_src = true, .copy_dst = true },
     mapped: bool = false,                // mapped for writing as it is made (`write`, then `unmap`)
 };
 
-Buffer := struct { raw: impl.Buffer };
-
-// A buffer made with `bytes` in it (its size rounded up to 4), without a
-// copy through the queue: `device.buffer_with("vertices"&, .{ .vertex = true }, std.mem.as_bytes(corners&))`.
-Device.buffer_with := proc(self: Self, label: *str, usage: BufferUsage, bytes: *[]u8) -> Buffer {
-    return upload.buffer_with(self, label, usage, bytes);
+// Memory of the GPU that holds items of type `T`, a handle. Every place and
+// count in one is in items, never bytes: `queue.write(particles, 10, some)`
+// starts at the eleventh particle. What a kernel or a shader in Nox is
+// given is checked against its parameters when the program is compiled:
+// `*[]Particle` and `*Particle` take a `Buffer(Particle)`.
+//
+// The items lie as they do on the CPU, as they do in Nox's kernels. For a
+// shader in WGSL, `gpu.check_layout` says where a struct differs. Bytes with
+// no type of their own are a `Buffer(u8)`.
+Buffer := proc(T: type) -> type {
+    return struct { raw: impl.Buffer };
 };
 
-Device.buffer := proc(self: Self, d: BufferDescriptor) -> Buffer {
-    return .{ .raw = impl.device_buffer(self.raw, d&) };
+// A buffer whatever it holds: what descriptors name (`TexelCopyBuffer`,
+// `Resource`), as `buffer.any()` gives it.
+AnyBuffer := struct { raw: impl.Buffer };
+
+// Some of a buffer's items (`particles.range(100, 50)`), wherever a whole
+// buffer goes: a kernel's `bind`, a drawing's `use`. One that is bound
+// starts at a multiple of 256 bytes (the device's
+// `limits().min_storage_buffer_offset_alignment`).
+BufferRange := proc(T: type) -> type {
+    return struct {
+        buffer: Buffer(T),
+        from: usize = 0,
+        len: ?usize = null,              // null: up to the end
+    };
 };
 
-Buffer.drop := proc(self: Self) {
-    impl.buffer_drop(self.raw);
+// A buffer for `d.len` items of type `T`, all zeros:
+// `device.buffer(Particle, .{ .len = 1000 })`.
+Device.buffer := proc(self: Self, T: type, d: BufferDescriptor) -> Buffer(T) {
+    return .{ .raw = impl.device_buffer(self.raw, d.label, bytes_for(u64.from(d.len) * T.size), d.usage, d.mapped) };
 };
 
-// Frees its memory now (it can't be used after).
-Buffer.destroy := proc(self: Self) {
-    impl.buffer_destroy(self.raw);
+// (WebGPU maps and copies four bytes at a time)
+bytes_for := proc(n: u64) -> u64 {
+    return (n + 3) & ~u64.from(3);
 };
 
-Buffer.size := proc(self: Self) -> u64 {
-    return impl.buffer_size(self.raw);
-};
+with T: type {
+    // A buffer made with `items` in it, without a copy through the queue:
+    // `device.buffer_with("corners"&, .{ .vertex = true }, CORNERS&)`.
+    Device.buffer_with := proc(self: Self, label: *str, usage: BufferUsage, items: *[]T) -> Buffer(T) {
+        return upload.buffer_with(self, label, usage, bytes_in(items)).as(T);
+    };
 
-// Maps `size` bytes from `offset` (null: up to the end), waiting until the
-// GPU is done with them; then `read` or `write` them, and `unmap`.
-Buffer.map := proc(self: Self, s: std.Stream, mode: MapMode, offset: u64 = 0, size: ?u64 = null) -> Result(Error) {
-    return self.map_start(mode, offset, size).await(s);
-};
+    // Copies the items of `buffer` from `from` on into `out`, and waits
+    // until the GPU has done what was submitted before and the copy. For
+    // tools and tests, and results needed now: a frame that must not wait
+    // copies into a buffer of its own and maps it (`map_start`). `buffer`
+    // needs `.copy_src`.
+    Device.read := proc(self: Self, s: std.Stream, buffer: Buffer(T), from: usize, out: *mut []T) -> Result(Error) {
+        if out.len == 0 {
+            return .ok;
+        }
+        // (four bytes at a time, from a multiple of 4)
+        at := from * T.size;
+        skip := at % 4;
+        bytes := std.mem.mut_bytes_of(out);
+        copy := self.buffer(u8, .{ .label = "gpu read"&, .len = skip + bytes.len, .usage = .{ .map_read = true, .copy_dst = true } });
+        defer copy.drop();
+        encoder := self.encoder("gpu read"&);
+        encoder.copy_buffer_to_buffer(buffer.as(u8), at - skip, copy, 0, usize.from(copy.size()));
+        self.queue.submit([encoder.finish()]&);
+        try copy.map(s, .read);
+        copy.read(skip, bytes);
+        copy.unmap();
+        return .ok;
+    };
 
-// `map` without waiting: the mapping comes later (`Pending`), while the
-// program goes on (a frame that checks each time whether it has come).
-Buffer.map_start := proc(self: Self, mode: MapMode, offset: u64 = 0, size: ?u64 = null) -> Pending {
-    n := size? orelse impl.buffer_size(self.raw) - offset;
-    return .{ .slot = impl.buffer_map_start(self.raw, mode, offset, n) };
-};
+    Buffer(T).drop := proc(self: Self) {
+        impl.buffer_drop(self.raw);
+    };
+
+    // Frees its memory now (it can't be used after).
+    Buffer(T).destroy := proc(self: Self) {
+        impl.buffer_destroy(self.raw);
+    };
+
+    // How many items it has room for.
+    Buffer(T).len := proc(self: Self) -> usize {
+        return usize.from(impl.buffer_size(self.raw) / T.size);
+    };
+
+    // How many bytes it takes: its items', up to a multiple of 4.
+    Buffer(T).size := proc(self: Self) -> u64 {
+        return impl.buffer_size(self.raw);
+    };
+
+    Buffer(T).any := proc(self: Self) -> AnyBuffer {
+        return .{ .raw = self.raw };
+    };
+
+    // The same memory seen as items of type `U`: `counts.as(DrawArgs)`,
+    // `particles.as(u8)`. Nothing is copied, and either drops it.
+    Buffer(T).as := proc(self: Self, U: type) -> Buffer(U) {
+        return .{ .raw = self.raw };
+    };
+
+    // `len` items from `from` on (null: up to the end).
+    Buffer(T).range := proc(self: Self, from: usize, len: ?usize = null) -> BufferRange(T) {
+        return .{ .buffer = self, .from = from, .len = len };
+    };
+
+    // Maps `len` items from `from` on (null: up to the end), waiting until
+    // the GPU is done with them; then `read` or `write` them, and `unmap`.
+    Buffer(T).map := proc(self: Self, s: std.Stream, mode: MapMode, from: usize = 0, len: ?usize = null) -> Result(Error) {
+        return self.map_start(mode, from, len).await(s);
+    };
+
+    // `map` without waiting: the mapping comes later (`Pending`), while the
+    // program goes on (a frame that checks each time whether it has come).
+    Buffer(T).map_start := proc(self: Self, mode: MapMode, from: usize = 0, len: ?usize = null) -> Pending {
+        (at:, n:) = self.bytes(from, len);
+        skip := at % 8;                  // (WebGPU maps from a multiple of 8)
+        return .{ .slot = impl.buffer_map_start(self.raw, mode, at - skip, bytes_for(skip + n)) };
+    };
+
+    // Copies mapped items from `from` on into `out`.
+    Buffer(T).read := proc(self: Self, from: usize, out: *mut []T) {
+        impl.buffer_read(self.raw, u64.from(from) * T.size, std.mem.mut_bytes_of(out));
+    };
+
+    // Copies `items` into the mapped ones from `from` on.
+    Buffer(T).write := proc(self: Self, from: usize, items: *[]T) {
+        impl.buffer_write(self.raw, u64.from(from) * T.size, bytes_in(items));
+    };
+
+    Buffer(T).unmap := proc(self: Self) {
+        impl.buffer_unmap(self.raw);
+    };
+
+    // Where `len` items from `from` on are, in bytes: the first and how many.
+    // Internal.
+    Buffer(T).bytes := proc(self: Self, from: usize, len: ?usize) -> (u64, u64) {
+        at := u64.from(from) * T.size;
+        return (at, u64.from(len?) * T.size if len != null else impl.buffer_size(self.raw) - at);
+    };
+
+    bytes_in := proc(items: *[]T) -> *[]u8 {
+        return ([*]u8).from(items.ptr)[0..items.len * T.size];
+    };
+}
 
 // An answer of the GPU on its way: a buffer's mapping (`map_start`) or
 // the queue's work (`Queue.done_start`). `is_done()` says, without
@@ -1064,20 +1180,6 @@ Pending.poll := proc(self: Self) -> ?Result(Error) {
 // comes leaves the buffer mapped: unmap it, or drop the buffer).
 Pending.abandon := proc(self: Self) {
     impl.abandon(self.slot);
-};
-
-// Copies mapped bytes from `offset` into `out`.
-Buffer.read := proc(self: Self, offset: u64, out: *mut []u8) {
-    impl.buffer_read(self.raw, offset, out);
-};
-
-// Copies `bytes` into the mapped bytes at `offset`.
-Buffer.write := proc(self: Self, offset: u64, bytes: *[]u8) {
-    impl.buffer_write(self.raw, offset, bytes);
-};
-
-Buffer.unmap := proc(self: Self) {
-    impl.buffer_unmap(self.raw);
 };
 
 // ------------------------------------------------------------ textures and samplers
@@ -1811,18 +1913,19 @@ PipelineLayout.drop := proc(self: Self) {
     impl.pipeline_layout_drop(self.raw);
 };
 
-BufferRange := struct {
-    buffer: Buffer,
+// Part of a buffer as a bind group names it, in bytes.
+AnyRange := struct {
+    buffer: AnyBuffer,
     offset: u64 = 0,
     size: ?u64 = null,                   // null: up to the end
 };
 
 Resource := union {
-    buffer: BufferRange,
+    buffer: AnyRange,
     sampler: Sampler,
     view: TextureView,
     // a binding array (`LayoutEntry.count`): one per slot, in order (whole buffers)
-    buffers: *[]Buffer,
+    buffers: *[]AnyBuffer,
     samplers: *[]Sampler,
     views: *[]TextureView,
     external: ExternalTexture,       // a page's video frame (`texture_external`)
@@ -1833,10 +1936,13 @@ BindGroupEntry := struct {
     resource: Resource,
 };
 
-// A whole buffer at `binding`.
-BindGroupEntry.buffer := proc(binding: u32, buffer: Buffer) -> Self {
-    return .{ .binding = binding, .resource = .{ .buffer = .{ .buffer = buffer } } };
-};
+with T: type {
+    // A buffer at `binding`: `len` items from `from` on (null: up to the end).
+    BindGroupEntry.buffer := proc(binding: u32, buffer: Buffer(T), from: usize = 0, len: ?usize = null) -> Self {
+        (at:, n:) = buffer.bytes(from, len);
+        return .{ .binding = binding, .resource = .{ .buffer = .{ .buffer = buffer.any(), .offset = at, .size = n } } };
+    };
+}
 
 BindGroupEntry.sampler := proc(binding: u32, sampler: Sampler) -> Self {
     return .{ .binding = binding, .resource = .{ .sampler = sampler } };
@@ -1852,7 +1958,8 @@ BindGroupEntry.views := proc(binding: u32, views: *[]TextureView) -> Self {
     return .{ .binding = binding, .resource = .{ .views = views } };
 };
 
-BindGroupEntry.buffers := proc(binding: u32, buffers: *[]Buffer) -> Self {
+// A binding array of buffers, each `buffer.any()`.
+BindGroupEntry.buffers := proc(binding: u32, buffers: *[]AnyBuffer) -> Self {
     return .{ .binding = binding, .resource = .{ .buffers = buffers } };
 };
 
@@ -2224,14 +2331,24 @@ CommandEncoder.insert_debug_marker := proc(self: Self, label: *str) {
     impl.encoder_debug(self.raw, .marker, label);
 };
 
-CommandEncoder.copy_buffer_to_buffer := proc(self: Self, source: Buffer, source_offset: u64, dest: Buffer, dest_offset: u64, size: u64) {
-    impl.encoder_copy_buffer(self.raw, source.raw, source_offset, dest.raw, dest_offset, size);
-};
+with T: type {
+    // Copies `len` items of `source` from `from` on into `dest` from `to` on.
+    CommandEncoder.copy_buffer_to_buffer := proc(self: Self, source: Buffer(T), from: usize, dest: Buffer(T), to: usize, len: usize) {
+        impl.encoder_copy_buffer(self.raw, source.raw, u64.from(from) * T.size, dest.raw, u64.from(to) * T.size, u64.from(len) * T.size);
+    };
 
-// Where texels sit in a buffer: `bytes_per_row` a multiple of 256 when
-// the encoder copies (null for a single row).
+    // Zeroes `len` items from `from` on (null: up to the end).
+    CommandEncoder.clear_buffer := proc(self: Self, buffer: Buffer(T), from: usize = 0, len: ?usize = null) {
+        (at:, n:) = buffer.bytes(from, len);
+        impl.encoder_clear_buffer(self.raw, buffer.raw, at, n);
+    };
+}
+
+// Where texels sit in a buffer (`.buffer = pixels.any()`), in bytes:
+// `bytes_per_row` a multiple of 256 when the encoder copies (null for a
+// single row).
 TexelCopyBuffer := struct {
-    buffer: Buffer,
+    buffer: AnyBuffer,
     offset: u64 = 0,
     bytes_per_row: ?u32 = null,
     rows_per_image: ?u32 = null,
@@ -2263,15 +2380,10 @@ CommandEncoder.copy_texture_to_texture := proc(self: Self, source: TexelCopyText
     impl.encoder_copy_texture_to_texture(self.raw, source&, dest&, size);
 };
 
-// Zeroes `size` bytes from `offset` (null: up to the end).
-CommandEncoder.clear_buffer := proc(self: Self, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
-    impl.encoder_clear_buffer(self.raw, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
-};
-
-// Writes queries' results (u64 each) into `dest` at `offset` (a multiple
-// of 256).
-CommandEncoder.resolve_query_set := proc(self: Self, set: QuerySet, first: u32, count: u32, dest: Buffer, offset: u64) {
-    impl.encoder_resolve_query_set(self.raw, set.raw, first, count, dest.raw, offset);
+// Writes queries' results into `dest` from its item `to` on (a multiple of
+// 32: 256 bytes).
+CommandEncoder.resolve_query_set := proc(self: Self, set: QuerySet, first: u32, count: u32, dest: Buffer(u64), to: usize = 0) {
+    impl.encoder_resolve_query_set(self.raw, set.raw, first, count, dest.raw, u64.from(to) * 8);
 };
 
 ComputePassDescriptor := struct {
@@ -2325,9 +2437,13 @@ ComputePass.dispatch := proc(self: Self, x: u32, y: u32 = 1, z: u32 = 1) {
     impl.compute_dispatch(self.raw, x, y, z);
 };
 
-// The counts are three u32s in `buffer` at `offset`.
-ComputePass.dispatch_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
-    impl.compute_dispatch_indirect(self.raw, buffer.raw, offset);
+// How many workgroups, as the GPU reads it for `dispatch_indirect`.
+DispatchArgs := struct { x: u32, y: u32 = 1, z: u32 = 1 };
+
+// As many workgroups as the item `at` of `groups` says: a kernel may have
+// written it (`groups: *mut []gpu.DispatchArgs`). The buffer needs `.indirect`.
+ComputePass.dispatch_indirect := proc(self: Self, groups: Buffer(DispatchArgs), at: usize = 0) {
+    impl.compute_dispatch_indirect(self.raw, groups.raw, u64.from(at) * DispatchArgs.size);
 };
 
 ComputePass.end := proc(self: Self) {
@@ -2387,6 +2503,8 @@ CommandEncoder.render_pass := proc(self: Self, d: RenderPassDescriptor) -> Rende
 // `groups` is what they point to (`Drawing.bind`), `vertices` a tuple with
 // a `Buffer` or `BufferRange` for each value the vertex shader takes.
 with V: type, F: type, X: type {
+    require(drawings.feeds(V, X), drawings.FEEDS);
+
     RenderPass.use := proc(self: Self, drawing: Drawing(V, F), groups: DrawingGroups, vertices: X) {
         drawings.use(self, drawing, groups, vertices);
     };
@@ -2405,13 +2523,23 @@ RenderPass.set_immediates := proc(self: Self, offset: u32, bytes: *[]u8) {
     impl.render_set_immediates(self.raw, offset, bytes);
 };
 
-RenderPass.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
-    impl.render_set_vertex_buffer(self.raw, slot, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
-};
+with T: type {
+    // `len` items from `from` on (null: up to the end) for vertex buffer `slot`.
+    RenderPass.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer(T), from: usize = 0, len: ?usize = null) {
+        (at:, n:) = buffer.bytes(from, len);
+        impl.render_set_vertex_buffer(self.raw, slot, buffer.raw, at, n);
+    };
+}
 
-RenderPass.set_index_buffer := proc(self: Self, buffer: Buffer, format: IndexFormat, offset: u64 = 0, size: ?u64 = null) {
-    impl.render_set_index_buffer(self.raw, buffer.raw, format, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
-};
+with T: type {
+    require(T == u16 or T == u32, "an index buffer holds `u16`s or `u32`s");
+
+    // The indices `draw_indexed` goes by, `u16`s or `u32`s.
+    RenderPass.set_index_buffer := proc(self: Self, buffer: Buffer(T), from: usize = 0, len: ?usize = null) {
+        (at:, n:) = buffer.bytes(from, len);
+        impl.render_set_index_buffer(self.raw, buffer.raw, .uint16 if T == u16 else .uint32, at, n);
+    };
+}
 
 RenderPass.set_viewport := proc(self: Self, x: f32, y: f32, width: f32, height: f32, min_depth: f32 = 0.0, max_depth: f32 = 1.0) {
     impl.render_set_viewport(self.raw, x, y, width, height, min_depth, max_depth);
@@ -2437,27 +2565,44 @@ RenderPass.draw_indexed := proc(self: Self, indices: u32, instances: u32 = 1, fi
     impl.render_draw_indexed(self.raw, indices, instances, first_index, base_vertex, first_instance);
 };
 
-RenderPass.draw_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
-    impl.render_draw_indirect(self.raw, buffer.raw, offset, false);
+// What `draw` and `draw_indexed` take, as the GPU reads it for a draw whose
+// numbers a kernel wrote (`draws: *mut []gpu.DrawArgs`). A `first_instance`
+// other than 0 needs `.indirect_first_instance`.
+DrawArgs := struct { vertices: u32, instances: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0 };
+DrawIndexedArgs := struct { indices: u32, instances: u32 = 1, first_index: u32 = 0, base_vertex: i32 = 0, first_instance: u32 = 0 };
+
+// Whether `T` is what an indirect draw reads.
+is_draw := proc(T: type) -> compl bool {
+    return T == DrawArgs or T == DrawIndexedArgs;
 };
 
-RenderPass.draw_indexed_indirect := proc(self: Self, buffer: Buffer, offset: u64) {
-    impl.render_draw_indirect(self.raw, buffer.raw, offset, true);
-};
+with T: type {
+    require(is_draw(T), "an indirect draw reads `gpu.DrawArgs` (`draw`) or `gpu.DrawIndexedArgs` (`draw_indexed`): `buffer.as(gpu.DrawArgs)` sees another buffer as them");
 
-// `count` draws whose arguments follow each other in `buffer` from
-// `offset` (16 bytes each, 20 indexed). wgpu-native does them in one
-// call; a page draws them one by one.
-RenderPass.multi_draw_indirect := proc(self: Self, buffer: Buffer, offset: u64, count: u32, indexed: bool = false) {
-    impl.render_multi_draw_indirect(self.raw, buffer.raw, offset, count, indexed);
-};
+    // The draw that the item `at` of `draws` says, indexed when they are
+    // `DrawIndexedArgs`. The buffer needs `.indirect`.
+    RenderPass.draw_indirect := proc(self: Self, draws: Buffer(T), at: usize = 0) {
+        impl.render_draw_indirect(self.raw, draws.raw, u64.from(at) * T.size, T == DrawIndexedArgs);
+    };
 
-// As `multi_draw_indirect`, the count read by the GPU from a u32 in
-// `count_buffer` (at most `max_count`): draws a compute pass decided on.
-// Needs `.multi_draw_indirect_count` (the desktop only).
-RenderPass.multi_draw_indirect_count := proc(self: Self, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32, indexed: bool = false) {
-    impl.render_multi_draw_indirect_count(self.raw, buffer.raw, offset, count_buffer.raw, count_offset, max_count, indexed);
-};
+    // The `count` draws of `draws` from `at` on. wgpu-native does them in
+    // one call; a page draws them one by one.
+    RenderPass.multi_draw_indirect := proc(self: Self, draws: Buffer(T), at: usize, count: u32) {
+        impl.render_multi_draw_indirect(self.raw, draws.raw, u64.from(at) * T.size, count, T == DrawIndexedArgs);
+    };
+
+    // As `multi_draw_indirect`, as many as the item `count_at` of `counts`
+    // says when the GPU gets there (at most `most`): draws a compute pass
+    // decided on. Needs `.multi_draw_indirect_count` (the desktop only).
+    RenderPass.multi_draw_indirect_count := proc(self: Self, draws: Buffer(T), at: usize, counts: Buffer(u32), count_at: usize, most: u32) {
+        impl.render_multi_draw_indirect_count(self.raw, draws.raw, u64.from(at) * T.size, counts.raw, u64.from(count_at) * 4, most, T == DrawIndexedArgs);
+    };
+
+    // As `RenderPass.draw_indirect`.
+    RenderBundleEncoder.draw_indirect := proc(self: Self, draws: Buffer(T), at: usize = 0) {
+        impl.bundle_draw_indirect(self.raw, draws.raw, u64.from(at) * T.size, T == DrawIndexedArgs);
+    };
+}
 
 // As `ComputePass.begin_statistics`.
 RenderPass.begin_statistics := proc(self: Self, set: QuerySet, index: u32) {
@@ -2507,16 +2652,12 @@ Queue.submit := proc(self: Self, commands: *[]CommandBuffer) {
     impl.queue_submit(self.raw, commands);
 };
 
-// Copies `bytes` into `buffer` at `offset` (a multiple of 4) when the
-// queue next runs.
-Queue.write_buffer := proc(self: Self, buffer: Buffer, offset: u64, bytes: *[]u8) {
-    impl.queue_write_buffer(self.raw, buffer.raw, offset, bytes);
-};
-
 with T: type {
-    // The same with any items: `queue.write(buffer, 0, values[..])`.
-    Queue.write := proc(self: Self, buffer: Buffer, offset: u64, items: *[]T) {
-        impl.queue_write_buffer(self.raw, buffer.raw, offset, ([*]u8).from(items.ptr)[0..items.len * T.size]);
+    // Copies `items` into `buffer` from its item `from` on, before what is
+    // submitted next: `queue.write(particles, 0, all[..])`. WebGPU copies
+    // four bytes at a time: of items smaller than that, a multiple.
+    Queue.write := proc(self: Self, buffer: Buffer(T), from: usize, items: *[]T) {
+        impl.queue_write_buffer(self.raw, buffer.raw, u64.from(from) * T.size, bytes_in(items));
     };
 }
 
@@ -2621,9 +2762,9 @@ Surface.present := proc(self: Self) {
 Timer := struct {
     device: Device,
     set: QuerySet,
-    resolved: Buffer,
+    resolved: Buffer(u64),
     spans: usize,                        // how many a frame holds,
-    stride: u64,                         // and the bytes of one in `resolved`
+    stride: usize,                       // and the numbers of one in `resolved`
     tick: f64,                           // a timestamp's unit, in milliseconds
     frames: *mut []TimerFrame,
     labels: *mut []*str,                 // `spans` for each frame
@@ -2636,7 +2777,7 @@ Timer := struct {
 };
 
 TimerFrame := struct {
-    readback: Buffer,
+    readback: Buffer(u64),
     mapping: ?Pending = null,            // its read-back, under way
     count: usize = 0,                    // the spans given for it
 };
@@ -2657,16 +2798,16 @@ Timer.new := proc(device: Device, options: TimerOptions = .{ }) -> ?Self {
         panic(f"gpu: a timer of {frames} frames of {spans} spans: `frames * spans` goes from 1 to 2048");
     }
     a := std.heap.allocator;
-    bytes: u64 = u64.from(spans) * 16;
-    stride := (bytes + 255) / 256 * 256;         // (where WebGPU can resolve to)
+    stamps := spans * 2;
+    stride := (stamps + 31) / 32 * 32;           // (where WebGPU can resolve to)
     all := a.alloc(TimerFrame, frames).ok orelse panic("gpu: no memory for a timer");
     for f: in all {
-        f* = .{ .readback = device.buffer(.{ .label = "timer read back"&, .size = bytes, .usage = .{ .map_read = true, .copy_dst = true } }) };
+        f* = .{ .readback = device.buffer(u64, .{ .label = "timer read back"&, .len = stamps, .usage = .{ .map_read = true, .copy_dst = true } }) };
     }
     return Self{
         .device = device,
         .set = device.query_set(.{ .label = "timer"&, .kind = .timestamp, .count = u32.from(spans * 2 * frames) }),
-        .resolved = device.buffer(.{ .label = "timer resolved"&, .size = stride * frames, .usage = .{ .query_resolve = true, .copy_src = true } }),
+        .resolved = device.buffer(u64, .{ .label = "timer resolved"&, .len = stride * frames, .usage = .{ .query_resolve = true, .copy_src = true } }),
         .spans = spans,
         .stride = stride,
         .tick = device.queue.timestamp_period() / 1_000_000.0,
@@ -2719,7 +2860,7 @@ Timer.resolve := proc(this: *mut Self, encoder: CommandEncoder) {
     }
     at := this*.stride * this*.frame;
     encoder.resolve_query_set(this*.set, u32.from(this*.frame * this*.spans) * 2, u32.from(f*.count) * 2, this*.resolved, at);
-    encoder.copy_buffer_to_buffer(this*.resolved, at, f*.readback, 0, u64.from(f*.count) * 16);
+    encoder.copy_buffer_to_buffer(this*.resolved, at, f*.readback, 0, f*.count * 2);
 };
 
 // After this frame's commands are submitted: starts reading its times
@@ -2730,7 +2871,7 @@ Timer.resolve := proc(this: *mut Self, encoder: CommandEncoder) {
 Timer.collect := proc(this: *mut Self) {
     f := this*.frames[this*.frame];
     if f*.count > 0 and f*.mapping == null {
-        f*.mapping = f*.readback.map_start(.read, 0, u64.from(f*.count) * 16);
+        f*.mapping = f*.readback.map_start(.read, 0, f*.count * 2);
     }
     for i: in 0..this*.frames.len {
         if this*.frames[i]*.mapping? => pending: {
@@ -2767,7 +2908,7 @@ Timer.take := proc(this: *mut Self, i: usize, mapped: bool) {
         return;
     }
     stamps := this*.stamps[0..n * 2];
-    f*.readback.read(0, std.mem.mut_bytes_of(stamps));
+    f*.readback.read(0, stamps);
     f*.readback.unmap();
     for k: in 0..n {
         ms := f64.from(i64.bitcast(u64.wrapping.sub(stamps[k * 2 + 1]*, stamps[k * 2]*))) * this*.tick;
@@ -2847,6 +2988,8 @@ Device.bundle_encoder := proc(self: Self, d: RenderBundleDescriptor) -> RenderBu
 
 // (as `RenderPass.use`)
 with V: type, F: type, X: type {
+    require(drawings.feeds(V, X), drawings.FEEDS);
+
     RenderBundleEncoder.use := proc(self: Self, drawing: Drawing(V, F), groups: DrawingGroups, vertices: X) {
         drawings.use(self, drawing, groups, vertices);
     };
@@ -2860,13 +3003,23 @@ RenderBundleEncoder.set_bind_group := proc(self: Self, index: u32, group: BindGr
     impl.bundle_set_bind_group(self.raw, index, group.raw, dynamic_offsets);
 };
 
-RenderBundleEncoder.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer, offset: u64 = 0, size: ?u64 = null) {
-    impl.bundle_set_vertex_buffer(self.raw, slot, buffer.raw, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
-};
+with T: type {
+    // `len` items from `from` on (null: up to the end) for vertex buffer `slot`.
+    RenderBundleEncoder.set_vertex_buffer := proc(self: Self, slot: u32, buffer: Buffer(T), from: usize = 0, len: ?usize = null) {
+        (at:, n:) = buffer.bytes(from, len);
+        impl.bundle_set_vertex_buffer(self.raw, slot, buffer.raw, at, n);
+    };
+}
 
-RenderBundleEncoder.set_index_buffer := proc(self: Self, buffer: Buffer, format: IndexFormat, offset: u64 = 0, size: ?u64 = null) {
-    impl.bundle_set_index_buffer(self.raw, buffer.raw, format, offset, size? orelse impl.buffer_size(buffer.raw) - offset);
-};
+with T: type {
+    require(T == u16 or T == u32, "an index buffer holds `u16`s or `u32`s");
+
+    // The indices `draw_indexed` goes by, `u16`s or `u32`s.
+    RenderBundleEncoder.set_index_buffer := proc(self: Self, buffer: Buffer(T), from: usize = 0, len: ?usize = null) {
+        (at:, n:) = buffer.bytes(from, len);
+        impl.bundle_set_index_buffer(self.raw, buffer.raw, .uint16 if T == u16 else .uint32, at, n);
+    };
+}
 
 RenderBundleEncoder.draw := proc(self: Self, vertices: u32, instances: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0) {
     impl.bundle_draw(self.raw, vertices, instances, first_vertex, first_instance);
@@ -2874,10 +3027,6 @@ RenderBundleEncoder.draw := proc(self: Self, vertices: u32, instances: u32 = 1, 
 
 RenderBundleEncoder.draw_indexed := proc(self: Self, indices: u32, instances: u32 = 1, first_index: u32 = 0, base_vertex: i32 = 0, first_instance: u32 = 0) {
     impl.bundle_draw_indexed(self.raw, indices, instances, first_index, base_vertex, first_instance);
-};
-
-RenderBundleEncoder.draw_indirect := proc(self: Self, buffer: Buffer, offset: u64, indexed: bool = false) {
-    impl.bundle_draw_indirect(self.raw, buffer.raw, offset, indexed);
 };
 
 // The bundle; the encoder is used up.

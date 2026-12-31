@@ -778,12 +778,12 @@ device_errors := proc(d: Device) -> u32 {
 
 // ------------------------------------------------------------ buffers
 
-device_buffer := proc(d: Device, desc: *gpu.BufferDescriptor) -> Buffer {
+device_buffer := proc(d: Device, label: *str, size: u64, usage: gpu.BufferUsage, mapped: bool) -> Buffer {
     return create_buffer(d, .{
-        .label = desc*.label,
-        .size = f64.from(desc*.size),
-        .usage = u32.from(desc*.usage.bits()),
-        .mappedAtCreation = desc*.mapped,
+        .label = label,
+        .size = f64.from(size),
+        .usage = u32.from(usage.bits()),
+        .mappedAtCreation = mapped,
     });
 };
 

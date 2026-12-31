@@ -48,7 +48,7 @@ work := proc(sh: *mut Shared, id: usize) {
         device.push_error_scope(.validation);
         device.push_error_scope(.out_of_memory);
         if id == 1 {
-            bad := device.buffer(.{ .label = "bad"&, .size = 64, .usage = .{ .map_read = true, .storage = true } });
+            bad := device.buffer(u8, .{ .label = "bad"&, .len = 64, .usage = .{ .map_read = true, .storage = true } });
             bad.drop();
         }
         if id == 2 and round == 0 {
@@ -74,8 +74,8 @@ work := proc(sh: *mut Shared, id: usize) {
         for v: in values mut&[..], i: u32 in 0.. {
             v* = base + i;
         }
-        data := device.buffer(.{ .label = "data"&, .size = N * 4, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
-        out := device.buffer(.{ .label = "out"&, .size = N * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+        data := device.buffer(u32, .{ .label = "data"&, .len = N, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+        out := device.buffer(u32, .{ .label = "out"&, .len = N, .usage = .{ .map_read = true, .copy_dst = true } });
         device.queue.write(data, 0, values[..]&);
         group := device.bind_group(""&, sh*.pipeline.bind_group_layout(0), [gpu.BindGroupEntry.buffer(0, data)]&);
         encoder := device.encoder();
@@ -84,13 +84,13 @@ work := proc(sh: *mut Shared, id: usize) {
         pass.set_bind_group(0, group);
         pass.dispatch(u32.from(N / 64));
         pass.end();
-        encoder.copy_buffer_to_buffer(data, 0, out, 0, N * 4);
+        encoder.copy_buffer_to_buffer(data, 0, out, 0, N);
         device.queue.submit([encoder.finish()]&);
         if out.map(s, .read) == .err {
             fail(sh, id, "map"&);
             return;
         }
-        out.read(0, std.mem.mut_bytes_of(got mut&[..]));
+        out.read(0, got mut&[..]);
         out.unmap();
         group.drop();
         data.drop();
@@ -131,7 +131,7 @@ devices := proc(adapter: gpu.Adapter, times: usize, failures: *mut atomic.Value(
             return;
         }
         device := made?;
-        b := device.buffer(.{ .size = 256, .usage = .{ .storage = true } });
+        b := device.buffer(u32, .{ .len = 64, .usage = .{ .storage = true } });
         b.drop();
         device.drop();
     }

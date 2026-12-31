@@ -1,0 +1,18 @@
+// A kernel's two buffers the wrong way round.
+// error: 'bind' can't be used with K = proc(*mut []Particle, *f32), X = (Buffer(f32), Buffer(Particle))
+std := import("std.nox");
+using std.prelude;
+gpu := import("../../gpu.nox");
+
+Particle := struct { at: Vec(2, f32), speed: Vec(2, f32) };
+
+move := proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids) {
+    p := particles[id.global.x] orelse return;
+    p*.at += p*.speed * Vec(2, f32).splat(time*);
+};
+
+bind := proc(kernel: gpu.Kernel(proc(*mut []Particle, *f32)), particles: gpu.Buffer(Particle), time: gpu.Buffer(f32)) -> gpu.BindGroup {
+    return kernel.bind((time, particles));
+};
+
+main := proc() { };

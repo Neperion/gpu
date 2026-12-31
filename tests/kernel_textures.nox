@@ -226,23 +226,14 @@ with X: type {
 }
 
 with T: type {
-    Test.read := proc(this: *mut Self, from: gpu.Buffer, out: *mut []T) -> Result(gpu.Error) {
-        size := u64.from(out.len * T.size);
-        back := this*.device.buffer(.{ .label = "back"&, .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
-        defer back.drop();
-        encoder := this*.device.encoder();
-        encoder.copy_buffer_to_buffer(from, 0, back, 0, size);
-        this*.device.queue.submit([encoder.finish()]&);
-        try back.map(this*.s, .read);
-        back.read(0, std.mem.mut_bytes_of(out));
-        back.unmap();
-        return .ok;
+    Test.read := proc(this: *mut Self, from: gpu.Buffer(T), out: *mut []T) -> Result(gpu.Error) {
+        return this*.device.read(this*.s, from, 0, out);
     };
 }
 
 // What `reads`, `samples`, ... wrote to `out`, and what they should have
 // (within a step of 8 bits, which is what some filters round to).
-Test.compare := proc(this: *mut Self, name: *str, out: gpu.Buffer, want: *[][4]f32) -> Result(gpu.Error) {
+Test.compare := proc(this: *mut Self, name: *str, out: gpu.Buffer(f32), want: *[][4]f32) -> Result(gpu.Error) {
     got: [64]f32 = undefined;
     try this.read(out, got mut&[..]);
     try this.no_fault(name);
@@ -294,7 +285,7 @@ main := proc() -> Result(gpu.Error) {
     t := Test{ .device = device, .s = s };
     bound: gpu.TextureUsage = .{ .texture_binding = true, .copy_dst = true };
     stored: gpu.TextureUsage = .{ .texture_binding = true, .storage_binding = true, .copy_src = true };
-    out := device.buffer(.{ .label = "out"&, .size = 256, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
+    out := device.buffer(f32, .{ .label = "out"&, .len = 64, .usage = .{ .storage = true, .copy_src = true, .copy_dst = true } });
     defer out.drop();
 
     // a picture with two mipmap levels
@@ -320,14 +311,14 @@ main := proc() -> Result(gpu.Error) {
     smear_view := smear_out.view();
     defer smear_view.drop();
     half: [1]f32 = [0.5];
-    gain := device.buffer_with("gain"&, .{ .storage = true }, std.mem.bytes_of(half&[..]));
+    gain := device.buffer_with("gain"&, .{ .storage = true }, half&[..]);
     defer gain.drop();
     t mut&.run(smear, (photo_view, smear_view, gain), 3, 2);
-    rows := device.buffer(.{ .label = "rows"&, .size = 256 * HEIGHT, .usage = .{ .copy_dst = true, .copy_src = true } });
+    rows := device.buffer(u8, .{ .label = "rows"&, .len = 256 * HEIGHT, .usage = .{ .copy_dst = true, .copy_src = true } });
     defer rows.drop();
     {
         encoder := device.encoder();
-        encoder.copy_texture_to_buffer(.{ .texture = smear_out }, .{ .buffer = rows, .bytes_per_row = 256, .rows_per_image = HEIGHT }, .{ .width = WIDTH, .height = HEIGHT });
+        encoder.copy_texture_to_buffer(.{ .texture = smear_out }, .{ .buffer = rows.any(), .bytes_per_row = 256, .rows_per_image = HEIGHT }, .{ .width = WIDTH, .height = HEIGHT });
         device.queue.submit([encoder.finish()]&);
     }
     copied: [256 * HEIGHT]u8 = undefined;
@@ -432,8 +423,8 @@ main := proc() -> Result(gpu.Error) {
     defer linear.drop();
     nearest := device.sampler();
     defer nearest.drop();
-    meeting: [2]f32 = [2.0 / 20.0, 2.0 / 13.0];
-    corner := device.buffer_with("corner"&, .{ .storage = true }, std.mem.bytes_of(meeting&[..]));
+    meeting: [1]Vec(2, f32) = [[2.0 / 20.0, 2.0 / 13.0]];
+    corner := device.buffer_with("corner"&, .{ .storage = true }, meeting&[..]);
     defer corner.drop();
     t mut&.run(samples, (photo_view, linear, nearest, sky_view, skies_view, layers_view, ids_view, corner, out));
     try t mut&.compare("samples"&, out, [
@@ -514,10 +505,10 @@ main := proc() -> Result(gpu.Error) {
     if builtin.mode == .debug or builtin.mode == .safe {
         for what: in FAULTS, k: u32 in 1.. {
             which: [1]u32 = [k];
-            how := device.buffer_with("how"&, .{ .storage = true }, std.mem.bytes_of(which&[..]));
+            how := device.buffer_with("how"&, .{ .storage = true }, which&[..]);
             defer how.drop();
             finished: [16]u32 = [0].repeat(16);
-            done := device.buffer_with("done"&, .{ .storage = true, .copy_src = true }, std.mem.bytes_of(finished&[..]));
+            done := device.buffer_with("done"&, .{ .storage = true, .copy_src = true }, finished&[..]);
             defer done.drop();
             t mut&.run(faulty, (marks_view, tall_view, how, done));
             if (try device.kernel_fault(s))? => f: {
