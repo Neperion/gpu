@@ -1,0 +1,43 @@
+// What a texture holds, back on the CPU: `Device.read_texture`.
+std := import("std.nox");
+using std.prelude;
+gpu := import("gpu.nox");
+upload := import("upload.nox");
+
+export { read_texture }
+
+// A copy's rows start at multiples of this many bytes (WebGPU's rule).
+ROW := 256;
+
+// (`Device.read_texture`)
+read_texture := proc(device: gpu.Device, s: std.Stream, texture: gpu.Texture, out: *mut []u8, mip: u32) -> Result(gpu.Error) {
+    block := upload.block_of(texture.format());
+    assert(block.bytes > 0);    // (depth and stencil: let a shader read them)
+    size := gpu.Extent3D{
+        .width = std.math.max(texture.width() >> mip, 1),
+        .height = std.math.max(texture.height() >> mip, 1),
+        .depth = texture.layers(),
+    };
+    across := (size.width + block.width - 1) / block.width;
+    down := (size.height + block.height - 1) / block.height;
+    row := usize.from(across * block.bytes);
+    rows := usize.from(down) * usize.from(size.depth);
+    assert(out.len == row * rows);    // (its rows packed, one layer after the other)
+
+    apart := (row + ROW - 1) / ROW * ROW;
+    copy := device.buffer(u8, .{ .label = "gpu read"&, .len = apart * rows, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer copy.drop();
+    encoder := device.encoder("gpu read"&);
+    encoder.copy_texture_to_buffer(
+        .{ .texture = texture, .mip = mip },
+        .{ .buffer = copy.any(), .bytes_per_row = u32.from(apart), .rows_per_image = down },
+        .{ .width = across * block.width, .height = down * block.height, .depth = size.depth },
+    );
+    device.queue.submit([encoder.finish()]&);
+    try copy.map(s, .read);
+    for n: usize in 0..rows {
+        copy.read(n * apart, out[n * row..][..row]);
+    }
+    copy.unmap();
+    return .ok;
+};

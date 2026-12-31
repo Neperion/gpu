@@ -1,12 +1,17 @@
 // What the examples import, as a program of yours would: gpu (here the
-// folder above; `nox fetch --save gpu URL` writes the line for a release)
-// and media, for a window.
+// folder above; `nox fetch --save gpu URL` writes the line for a release),
+// media, for windows, and codec, which reads and writes pictures.
 nox_version := "0.1.0-dev.1";
 deps := .{
     .gpu = .{ .path = ".." },
     .media = .{
         .url = "https://github.com/Neperion/media/archive/c5ebe2f356cef173f53597a80d03af53ddf81469.tar.gz",
         .hash = "sha256-0a6c7a96106104668e49269fab90b06f8d407453cb1a7e1d66bb5aba9ca3b2ed",
+        .strip = 1,
+    },
+    .codec = .{
+        .url = "https://github.com/Neperion/codec/archive/eebf44e9d2c5ffca085dc8da3ed01c836bcfd0a4.tar.gz",
+        .hash = "sha256-7aa2fd836dd6378693cd9e3339fd7791cbe3529a2dd6383469c9f191c3adbccd",
         .strip = 1,
     },
 };

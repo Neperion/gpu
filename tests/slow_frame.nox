@@ -1,45 +1,15 @@
 // A window whose frames take longer than wgpu waits for a picture: 1.5
 // seconds of work before one of them, on the way to the card or already
 // there. `current_texture` says `.timeout` until it is done, and the
-// program goes on. The window is never shown: Windows' own calls make it,
-// or Xlib's on Linux; elsewhere, or without a display, it is skipped.
+// program goes on. Elsewhere than on Linux and Windows, or without a
+// display, it is skipped.
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
-c := import("c");
 gpu := import("../gpu.nox");
+window := import("hidden_window.nox").window;
 
 SHADER := builtin.read_file("timer.wgsl");
-
-Handle := [*mut]u8;
-
-extern "kernel32" GetModuleHandleW: proc.callconv(.winapi)(name: ?[*]u16) -> ?Handle;
-extern "user32" CreateWindowExW: proc.callconv(.winapi)(ex_style: u32, class: [*]u16, title: [*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?Handle, menu: ?Handle, instance: ?Handle, param: ?Handle) -> ?Handle;
-STATIC: [.]u16 = ['S', 't', 'a', 't', 'i', 'c', 0];
-
-extern dlopen: proc(name: c.str, flags: c.int) -> ?Handle;
-extern dlsym: proc(library: Handle, name: c.str) -> ?Handle;
-XOpenDisplay := proc.callconv(.C)(name: ?c.str) -> ?Handle;
-XDefaultRootWindow := proc.callconv(.C)(display: Handle) -> c.ulong;
-XCreateSimpleWindow := proc.callconv(.C)(display: Handle, parent: c.ulong, x: c.int, y: c.int, w: c.uint, h: c.uint, border: c.uint, color: c.ulong, background: c.ulong) -> c.ulong;
-
-window := proc() -> ?std.WindowHandle {
-    if builtin.target.os == .windows {
-        // (a tool window that is never activated, and never made visible)
-        module := GetModuleHandleW(null)? orelse return null;
-        hidden := CreateWindowExW(0x08000080, STATIC[&], STATIC[&], 0x80000000, 0, 0, 320, 200, null, null, module, null)? orelse return null;
-        return std.WindowHandle{ .win32 = .{ .hinstance = module, .hwnd = hidden } };
-    } else if builtin.target.os == .linux {
-        library := dlopen("libX11.so.6", 2)? orelse return null;
-        open := (*XOpenDisplay).from(dlsym(library, "XOpenDisplay")? orelse return null);
-        root := (*XDefaultRootWindow).from(dlsym(library, "XDefaultRootWindow")? orelse return null);
-        create := (*XCreateSimpleWindow).from(dlsym(library, "XCreateSimpleWindow")? orelse return null);
-        display := open*(null)? orelse return null;
-        made := create*(display, root*(display), 0, 0, 320, 200, 0, 0, 0);
-        return std.WindowHandle{ .xlib = .{ .display = display, .window = made } };
-    }
-    return null;
-};
 
 Busy := struct { device: gpu.Device, pipeline: gpu.ComputePipeline, group: gpu.BindGroup };
 
@@ -69,7 +39,7 @@ skip := proc() -> Result(gpu.Error) {
 
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
-    handle := window()? orelse return skip();
+    handle := window(320, 200)? orelse return skip();
     instance := gpu.Instance.new();
     defer instance.drop();
     surface := try instance.surface(handle);

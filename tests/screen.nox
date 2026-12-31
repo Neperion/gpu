@@ -1,0 +1,181 @@
+// `gpu.Screen`: depth, samples, a second pass over the first, windows that
+// change size, are minimized or lose their device. The window is a hidden
+// one (tests/hidden_window.nox), or a page's first canvas; without either it
+// is skipped. A page only counts the errors: there, a picture can't be read
+// back once a canvas showed one (headless Chrome).
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+hidden := import("hidden_window.nox") if !gpu.is_web else struct { };
+
+W: u32 = 320;
+H: u32 = 200;
+
+Item := struct { left: f32, right: f32, far: f32, color: Vec(4, f32) };
+Out := struct { place: gpu.Position, color: Vec(4, f32) };
+
+// A triangle from the top to the bottom: its left side stands straight at
+// `left`, its right side goes from `right` at the top to `left` at the
+// bottom.
+place := proc.vertex(item: Item, ids: gpu.VertexIds) -> Out {
+    x := item.right if ids.vertex == 2 else item.left;
+    y: f32 = -1 if ids.vertex == 1 else 1;
+    return .{ .place = .{ .x = x, .y = y, .z = item.far }, .color = item.color };
+};
+
+shade := proc.fragment(out: Out) -> Vec(4, f32) {
+    return out.color;
+};
+
+RED: Vec(4, f32) = [1, 0, 0, 1];
+GREEN: Vec(4, f32) = [0, 1, 0, 1];
+WHITE: Vec(4, f32) = [1, 1, 1, 1];
+
+Test := struct {
+    s: std.Stream,
+    screen: gpu.Screen,
+    drawing: gpu.Drawing(place.type, shade.type),
+    groups: gpu.DrawingGroups,
+    items: gpu.Buffer(Item),
+    wrong: usize = 0,
+};
+
+// Draws a frame of `size` pixels: a near green triangle, then a far red one
+// that it hides, on blue; in a second pass a white one at the right.
+Test.frame := proc(this: *mut Self, size: [2]u32) -> Result(gpu.Error, bool) {
+    if (try this*.screen mut&.frame(size))? => frame: {
+        first := frame.render_pass(.{ .b = 1 });
+        first.use(this*.drawing, this*.groups, (this*.items,));
+        first.draw(3, 2);
+        first.end();
+        second := frame.render_pass(null);
+        second.use(this*.drawing, this*.groups, (this*.items,));
+        second.draw(3, 1, 0, 2);
+        second.end();
+        if gpu.is_web {
+            frame.show();
+            return true;
+        }
+        // (`show`, with a look at the picture before it goes)
+        this*.screen.device.queue.submit([frame.encoder.finish()]&);
+        try this.look(frame.texture, size);
+        frame.surface.present();
+        frame.view.drop();
+        frame.texture.drop();
+        return true;
+    }
+    return false;
+};
+
+Test.look := proc(this: *mut Self, texture: gpu.Texture, size: [2]u32) -> Result(gpu.Error) {
+    if texture.width() != size[0] or texture.height() != size[1] {
+        this.fail(f"a picture of {texture.width()} x {texture.height()} for {size}");
+        return .ok;
+    }
+    a := std.heap.allocator;
+    texels := a.alloc(u8, usize.from(size[0] * size[1]) * 4).ok orelse return .map_failed;
+    defer a.free(texels);
+    try this*.screen.device.read_texture(this*.s, texture, texels);
+    blue_first := this*.screen.format == .bgra8unorm;
+    at := proc.inline(x: u32, y: u32) -> [4]u8 {
+        i := usize.from(y * size[0] + x) * 4;
+        p := texels[i..][..4];
+        return [p[2]*, p[1]*, p[0]*, p[3]*] if blue_first else [p[0]*, p[1]*, p[2]*, p[3]*];
+    };
+    this.expect("nearest first"&, at(2, 2), [0, 255, 0, 255]);
+    this.expect("the background"&, at(size[0] / 2, size[1] - 2), [0, 0, 255, 255]);
+    this.expect("the second pass"&, at(size[0] * 3 / 4 + 1, 2), [255, 255, 255, 255]);
+    // where the slanted side crosses pixels, some are neither green nor blue
+    mixed := 0;
+    for y: u32 in 0..size[1] {
+        for x: u32 in 0..size[0] / 2 {
+            c := at(x, y);
+            if c[1] > 20 and c[1] < 235 {
+                mixed += 1;
+            }
+        }
+    }
+    smooth := this*.screen.options.samples > 1;
+    if (mixed > 0) != smooth {
+        this.fail(f"{mixed} pixels at the edge are in between, with {this*.screen.options.samples} samples");
+    }
+    return .ok;
+};
+
+Test.expect := proc(this: *mut Self, what: *str, got: [4]u8, want: [4]u8) {
+    if got != want {
+        this.fail(f"{what}: {got#d}, not {want#d}");
+    }
+};
+
+with F: type {
+    Test.fail := proc(this: *mut Self, why: F) {
+        println(why);
+        this*.wrong += 1;
+    };
+}
+
+// All of it with one set of options; how many things were wrong.
+run := proc(s: std.Stream, window: std.WindowHandle, options: gpu.ScreenOptions) -> Result(gpu.Error, usize) {
+    screen := try gpu.Screen.open(s, window, [W, H], options);
+    drawing := screen&.drawing(place, shade, .{ .steps = [gpu.VertexStepMode{ .instance }]& });
+    items := [
+        Item{ .left = -1, .right = 0, .far = 0.2, .color = GREEN },
+        Item{ .left = -1, .right = 0, .far = 0.7, .color = RED },
+        Item{ .left = 0.5, .right = 1, .far = 0.9, .color = WHITE },
+    ];
+    test := Test{
+        .s = s,
+        .screen = screen,
+        .drawing = drawing,
+        .groups = drawing.bind((), ()),
+        .items = screen.device.buffer_with("items"&, .{ .vertex = true }, items&),
+    };
+    drawn := 0;
+    for size: [2]u32 in [[W, H], [W, H], [W / 2, H / 2 + 3], [W, H]] {
+        for attempt: u32 in 0..100 { // (the card may be busy)
+            if try test mut&.frame(size) {
+                drawn += 1;
+                break;
+            }
+        }
+    }
+    if drawn != 4 {
+        test mut&.fail(f"{drawn} of 4 frames drawn");
+    }
+    if try test mut&.frame([0, 0]) {
+        test mut&.fail(f"a minimized window has a frame");
+    }
+    if test.screen.device.errors() != 0 {
+        test mut&.fail(f"{test.screen.device.errors()} GPU errors");
+    }
+    if !gpu.is_web {
+        test.screen.device.destroy();
+        if test mut&.frame([W, H]) != .{ .err = .lost } {
+            test mut&.fail(f"a frame of a lost device");
+        }
+    }
+    test.groups.drop();
+    test.drawing.drop();
+    test.items.drop();
+    test.screen mut&.drop();
+    return test.wrong;
+};
+
+skipped := proc() -> i32 {
+    println("no window here: skipped");
+    return 0;
+};
+
+main := proc() -> Result(gpu.Error, i32) {
+    s := std.Stream.blocking();
+    window: std.WindowHandle = .{ .canvas = 1 };
+    if !gpu.is_web {
+        window = hidden.window(W, H)? orelse return skipped();
+    }
+    wrong := try run(s, window, .{ .depth = .depth24plus, .samples = 4, .usage = .{ .render_attachment = true, .copy_src = true } });
+    // (another screen in the same window, after the first lost its device)
+    wrong += try run(s, window, .{ .depth = .depth32float, .usage = .{ .render_attachment = true, .copy_src = true } });
+    println(f"screen test: {wrong} wrong");
+    return i32.from(wrong > 0);
+};

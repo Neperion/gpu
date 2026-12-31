@@ -6,6 +6,17 @@ which may break code. What does is marked **breaking** here.
 
 ## Unreleased
 
+- **`gpu.Screen`**: a window to draw in with its device, depth texture and
+  samples, which follows the window's size, passes over hidden windows and
+  says when the device is lost. It takes the place of about 100 lines in
+  every program with a window.
+- `device.read_texture(s, texture, out)` reads a texture back in one call.
+- Three more examples: a lit scene, particles moved by a kernel, a filter
+  over a photo. `examples/window.nox` has its shaders in Nox now.
+- The README has timings: kernels in Nox against WGSL by hand, gpu's calls
+  against those of wgpu-native from C.
+- In a page, a shader's messages that never come, because the page closes,
+  are no error of the page any more.
 - **Typed buffers** (breaking): `gpu.Buffer(T)` knows what it holds, and
   every place and count is in items. `docs/design.md` says why, the
   README's "Buffers" how.

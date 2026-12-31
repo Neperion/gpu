@@ -1,0 +1,194 @@
+// A hundred thousand particles that a kernel moves, each frame, toward the
+// mouse. They never leave the GPU: the buffer that the kernel writes is the
+// vertex buffer that they are drawn from.
+//
+//     nox run examples/particles.nox           (Escape or the close button quits)
+//     nox run examples/particles.nox -- 100    (stops after 100 frames)
+std := import("std.nox");
+using std.prelude;
+media := import("media");
+gpu := import("gpu");
+math := std.math;
+vec := std.math.vec;
+
+COUNT := 100_000;
+
+// ------------------------------------------------------------ on the GPU
+
+Particle := struct { at: Vec(2, f32), speed: Vec(2, f32) };
+
+// What the frame tells the GPU: places are in pixels.
+Now := struct { mouse: Vec(2, f32), size: Vec(2, f32), seconds: f32 };
+
+move := proc.kernel(64)(particles: *mut []Particle, now: *Now, id: gpu.Ids) {
+    p := particles[id.global.x] orelse return;           // (past the last one)
+    way := now*.mouse - p*.at;
+    round: Vec(2, f32) = [-way.y, way.x];                // (a little sideways, so that they swirl)
+    pull := (way + round * Vec(2, f32).splat(0.4)) * Vec(2, f32).splat(4e4 / (vec.dot(way, way) + 2e3));
+    slower := 1 - 0.4 * now*.seconds;
+    p*.speed = (p*.speed + pull * Vec(2, f32).splat(20 * now*.seconds)) * Vec(2, f32).splat(slower);
+    p*.at += p*.speed * Vec(2, f32).splat(now*.seconds);
+};
+
+Dot := struct { place: gpu.Position, color: Vec(4, f32) };
+
+// The four corners of a square of 2 pixels around the particle.
+place := proc.vertex(now: *Now, particle: Particle, ids: gpu.VertexIds) -> Dot {
+    corner: Vec(2, f32) = [f32.from(ids.vertex % 2) * 2 - 1, f32.from(ids.vertex / 2) * 2 - 1];
+    at := (particle.at + corner) / now*.size;
+    fast := math.min(vec.length(particle.speed) / 600, 1);
+    return .{
+        .place = .{ .x = at.x * 2 - 1, .y = 1 - at.y * 2 },
+        .color = [0.2 + fast * 0.8, 0.35, 1 - fast * 0.7, 0.5],
+    };
+};
+
+shade := proc.fragment(dot: Dot) -> Vec(4, f32) {
+    return dot.color;
+};
+
+// ------------------------------------------------------------ on the CPU
+
+App := struct {
+    win: media.Window,
+    screen: gpu.Screen,
+    mover: gpu.Kernel(move.type),
+    moved: gpu.BindGroup,
+    dots: gpu.Drawing(place.type, shade.type),
+    groups: gpu.DrawingGroups,
+    particles: gpu.Buffer(Particle),
+    now: gpu.Buffer(Now),
+    mouse: ?Vec(2, f32) = null,
+    last: f64,
+    frame: usize = 0,
+    stop_after: usize,
+};
+
+App.new := proc(win: media.Window, stop_after: usize) -> Result(gpu.Error, Self) {
+    screen := try gpu.Screen.open(std.Stream.blocking(), win&.handle(), win&.size());
+    device := screen.device;
+    particles := device.buffer(Particle, .{ .len = COUNT, .usage = .{ .storage = true, .vertex = true, .copy_dst = true } });
+    now := device.buffer(Now, .{ .len = 1 });
+    scatter(device, particles, win&.size());
+    mover := device.kernel(move);
+    dots := screen&.drawing(place, shade, .{
+        .targets = [gpu.ColorTarget{ .format = screen.format, .blend = gpu.BlendState.alpha_blending() }]&,
+        .primitive = .{ .topology = .triangle_strip },
+        .steps = [gpu.VertexStepMode{ .instance }]&,
+    });
+    return Self{
+        .win = win,
+        .screen = screen,
+        .mover = mover,
+        .moved = mover.bind((particles, now)),
+        .dots = dots,
+        .groups = dots.bind((now,), ()),
+        .particles = particles,
+        .now = now,
+        .last = media.seconds(),
+        .stop_after = stop_after,
+    };
+};
+
+// The particles anywhere in the window, standing still.
+scatter := proc(device: gpu.Device, particles: gpu.Buffer(Particle), size: [2]u32) {
+    numbers := std.random.Xoshiro256.new(1);
+    random := numbers mut&.random();
+    some: [1000]Particle = undefined;
+    for from: usize in 0..COUNT by 1000 {
+        for p: in some mut& {
+            p* = .{ .at = [random.float(f32) * f32.from(size[0]), random.float(f32) * f32.from(size[1])], .speed = [0, 0] };
+        }
+        device.queue.write(particles, from, some&);
+    }
+};
+
+// One frame: false to stop.
+App.step := proc(this: *mut Self) -> bool {
+    events: [16]media.Event = undefined;
+    for e: in this*.win mut&.poll(events mut&[..]) {
+        switch e* {
+            .quit do { return this.finish() }
+            .key => k: do {
+                if k.down and k.key == .escape { return this.finish() }
+            }
+            .motion => m: do { this*.mouse = [m.x, m.y] }
+            else { }
+        }
+    }
+    switch this*.screen mut&.frame(this*.win&.size()) {
+        .ok => frame: do {
+            if frame? => f: { this.draw(f) }
+        }
+        .err => why: do {
+            println(f"{why.describe()}");
+            return this.finish();
+        }
+    }
+    if this*.stop_after > 0 and this*.frame >= this*.stop_after {
+        return this.finish();
+    }
+    return true;
+};
+
+App.draw := proc(this: *mut Self, frame: gpu.Frame) {
+    seconds := media.seconds();
+    size: Vec(2, f32) = [f32.from(frame.size[0]), f32.from(frame.size[1])];
+    now := Now{
+        .mouse = this*.mouse? orelse size * Vec(2, f32).splat(0.5),
+        .size = size,
+        .seconds = math.min(f32.from(seconds - this*.last), 0.05),
+    };
+    this*.last = seconds;
+    this*.screen.device.queue.write(this*.now, 0, [now]&);
+
+    work := frame.encoder.compute_pass();
+    work.run(this*.mover, this*.moved, this*.mover.groups(COUNT));
+    work.end();
+
+    pass := frame.render_pass();                         // on black
+    pass.use(this*.dots, this*.groups, (this*.particles,));
+    pass.draw(4, COUNT);
+    pass.end();
+    frame.show();
+    this*.frame += 1;
+};
+
+App.finish := proc(this: *mut Self) -> bool {
+    println(f"{this*.frame} frames, GPU errors: {this*.screen.device.errors()}");
+    this*.groups.drop();
+    this*.dots.drop();
+    this*.moved.drop();
+    this*.mover.drop();
+    this*.particles.drop();
+    this*.now.drop();
+    this*.screen mut&.drop();
+    this*.win mut&.close();
+    return false;
+};
+
+// (it lives as long as the program: in a page, `main` returns before the
+// first frame)
+static app: App = undefined;
+
+main := proc() -> i32 {
+    args := std.process.args();
+    stop_after := usize.parse(args[1]*).ok orelse 0 if args.len > 1 else 0;
+    win: media.Window = undefined;
+    switch media.Window.open(.{ .title = "particles"&, .size = [960, 640] }) {
+        .ok => w: do { win = w }
+        .err => why: do {
+            println(f"no window: {why.describe()}");
+            return 1;
+        }
+    }
+    switch App.new(win, stop_after) {
+        .ok => a: do { app = a }
+        .err => why: do {
+            println(f"no GPU: {why.describe()}");
+            return 1;
+        }
+    }
+    media.run(app mut&, App.step);
+    return 0;
+};

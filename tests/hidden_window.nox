@@ -1,0 +1,38 @@
+// A window for tests that nobody sees: Windows' own calls make it, or
+// Xlib's on Linux. Null elsewhere, and without a display.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+c := import("c");
+
+export { window }
+
+Handle := [*mut]u8;
+
+extern "kernel32" GetModuleHandleW: proc.callconv(.winapi)(name: ?[*]u16) -> ?Handle;
+extern "user32" CreateWindowExW: proc.callconv(.winapi)(ex_style: u32, class: [*]u16, title: [*]u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?Handle, menu: ?Handle, instance: ?Handle, param: ?Handle) -> ?Handle;
+STATIC: [.]u16 = ['S', 't', 'a', 't', 'i', 'c', 0];
+
+extern dlopen: proc(name: c.str, flags: c.int) -> ?Handle;
+extern dlsym: proc(library: Handle, name: c.str) -> ?Handle;
+XOpenDisplay := proc.callconv(.C)(name: ?c.str) -> ?Handle;
+XDefaultRootWindow := proc.callconv(.C)(display: Handle) -> c.ulong;
+XCreateSimpleWindow := proc.callconv(.C)(display: Handle, parent: c.ulong, x: c.int, y: c.int, w: c.uint, h: c.uint, border: c.uint, color: c.ulong, background: c.ulong) -> c.ulong;
+
+window := proc(width: u32, height: u32) -> ?std.WindowHandle {
+    if builtin.target.os == .windows {
+        // (a tool window that is never activated, and never made visible)
+        module := GetModuleHandleW(null)? orelse return null;
+        hidden := CreateWindowExW(0x08000080, STATIC[&], STATIC[&], 0x80000000, 0, 0, i32.from(width), i32.from(height), null, null, module, null)? orelse return null;
+        return std.WindowHandle{ .win32 = .{ .hinstance = module, .hwnd = hidden } };
+    } else if builtin.target.os == .linux {
+        library := dlopen("libX11.so.6", 2)? orelse return null;
+        open := (*XOpenDisplay).from(dlsym(library, "XOpenDisplay")? orelse return null);
+        root := (*XDefaultRootWindow).from(dlsym(library, "XDefaultRootWindow")? orelse return null);
+        create := (*XCreateSimpleWindow).from(dlsym(library, "XCreateSimpleWindow")? orelse return null);
+        display := open*(null)? orelse return null;
+        made := create*(display, root*(display), 0, 0, c.uint.from(width), c.uint.from(height), 0, 0, 0);
+        return std.WindowHandle{ .xlib = .{ .display = display, .window = made } };
+    }
+    return null;
+};

@@ -1,0 +1,138 @@
+// What gpu's calls add to those of the C library behind them on the
+// desktop, wgpu-native: the same work through `gpu` and by calling
+// `webgpu/wgpu.h` straight away. The time is the processor's for one call,
+// in nanoseconds (the best of 30 rounds).
+//
+//   nox run -O fast tools/call_time.nox
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+w := import("webgpu/wgpu.h");
+
+CALLS := 5000;
+ROUNDS := 30;
+
+place := proc.vertex(at: *gpu.Uniform(Vec(4, f32)), ids: gpu.VertexIds) -> gpu.Position {
+    return .{ .x = at*.value.x + f32.from(ids.vertex & 1) * 0.01, .y = at*.value.y + f32.from(ids.vertex >> 1) * 0.01 };
+};
+
+shade := proc.fragment() -> Vec(4, f32) {
+    return [1, 1, 1, 1];
+};
+
+Bench := struct { s: std.Stream, device: gpu.Device };
+
+// The nanoseconds that one of the `CALLS` calls of `work` takes.
+Bench.time := proc(this: *Self, work: proc()) -> Result(gpu.Error, f64) {
+    timer := std.time.Timer.start(this*.s);
+    work();
+    ns := f64.from(timer&.read(this*.s)) / f64.from(CALLS);
+    this*.device.queue.submit([this*.device.encoder().finish()]&);       // (what was written goes with it)
+    try this*.device.queue.done(this*.s);
+    return ns;
+};
+
+Bench.compare := proc(this: *Self, what: *str, ours: proc(), theirs: proc()) -> Result(gpu.Error) {
+    a := 1e9;
+    b := 1e9;
+    for _ in 0..ROUNDS {
+        a = std.math.min(a, try this.time(ours));
+        b = std.math.min(b, try this.time(theirs));
+    }
+    println(f"{what#<36}{b#8.0} ns {a#8.0} ns   {a / b#.2}x");
+    return .ok;
+};
+
+main := proc() -> Result(gpu.Error) {
+    s := std.Stream.blocking();
+    instance := gpu.Instance.new();
+    adapter := try instance.adapter(s, .{ });
+    device := try adapter.device(s, .{ });
+    bench := Bench{ .s = s, .device = device };
+    name: [128]u8 = undefined;
+    println(f"{adapter.name(name mut&)}, {CALLS} calls a round");
+    println(f"{""#<36}    from C          gpu");
+
+    texture := device.texture(.{ .size = .{ .width = 64, .height = 64 }, .format = .rgba8unorm, .usage = .{ .render_attachment = true } });
+    view := texture.view();
+    dots := device.drawing(place, shade, .{ .targets = [gpu.ColorTarget{ .format = .rgba8unorm }]& });
+    corner := device.buffer_with("corner"&, .{ .uniform = true, .copy_dst = true }, [Vec(4, f32).splat(0)]&);
+    groups := dots.bind((corner,), ());
+    layout := dots.pipeline.bind_group_layout(0);
+
+    try bench&.compare("a draw, with its bind groups"&, proc() {
+        encoder := device.encoder();
+        pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+        for _ in 0..CALLS {
+            pass.use(dots, groups, ());
+            pass.draw(3);
+        }
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+    }, proc() {
+        encoder := w.wgpuDeviceCreateCommandEncoder(device.raw, null);
+        color := std.mem.zeroes(w.WGPURenderPassColorAttachment);
+        color.view = view.raw;
+        color.depthSlice = w.WGPU_DEPTH_SLICE_UNDEFINED;
+        color.loadOp = w.WGPULoadOp_Clear;
+        color.storeOp = w.WGPUStoreOp_Store;
+        desc := std.mem.zeroes(w.WGPURenderPassDescriptor);
+        desc.colorAttachmentCount = 1;
+        desc.colorAttachments = ([*]w.WGPURenderPassColorAttachment).from(color&);
+        pass := w.wgpuCommandEncoderBeginRenderPass(encoder, desc&);
+        for _ in 0..CALLS {
+            w.wgpuRenderPassEncoderSetPipeline(pass, dots.pipeline.raw);
+            w.wgpuRenderPassEncoderSetBindGroup(pass, 0, groups.vertex.raw, 0, null);
+            w.wgpuRenderPassEncoderSetBindGroup(pass, 1, groups.fragment.raw, 0, null);
+            w.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+        }
+        w.wgpuRenderPassEncoderEnd(pass);
+        w.wgpuRenderPassEncoderRelease(pass);
+        commands := w.wgpuCommandEncoderFinish(encoder, null);
+        w.wgpuCommandEncoderRelease(encoder);
+        w.wgpuQueueSubmit(device.queue.raw, 1, commands&);
+        w.wgpuCommandBufferRelease(commands);
+    });
+    try bench&.compare("16 bytes written to a buffer"&, proc() {
+        for k: in 0..CALLS {
+            device.queue.write(corner, 0, [Vec(4, f32).splat(f32.from(k))]&);
+        }
+    }, proc() {
+        for k: in 0..CALLS {
+            item := Vec(4, f32).splat(f32.from(k));
+            w.wgpuQueueWriteBuffer(device.queue.raw, corner.raw, 0, std.mem.as_bytes(item&).ptr, 16);
+        }
+    });
+    try bench&.compare("a bind group made and dropped"&, proc() {
+        for _ in 0..CALLS {
+            group := device.bind_group(""&, layout, [gpu.BindGroupEntry.buffer(0, corner)]&);
+            group.drop();
+        }
+    }, proc() {
+        for _ in 0..CALLS {
+            entry := std.mem.zeroes(w.WGPUBindGroupEntry);
+            entry.buffer = corner.raw;
+            entry.size = 16;
+            desc := std.mem.zeroes(w.WGPUBindGroupDescriptor);
+            desc.layout = layout.raw;
+            desc.entryCount = 1;
+            desc.entries = ([*]w.WGPUBindGroupEntry).from(entry&);
+            w.wgpuBindGroupRelease(w.wgpuDeviceCreateBindGroup(device.raw, desc&));
+        }
+    });
+    try bench&.compare("a buffer of 256 bytes made and dropped"&, proc() {
+        for _ in 0..CALLS {
+            buffer := device.buffer(u32, .{ .len = 64 });
+            buffer.drop();
+        }
+    }, proc() {
+        for _ in 0..CALLS {
+            desc := std.mem.zeroes(w.WGPUBufferDescriptor);
+            desc.size = 256;
+            desc.usage = w.WGPUBufferUsage_Storage | w.WGPUBufferUsage_CopySrc | w.WGPUBufferUsage_CopyDst;
+            w.wgpuBufferRelease(w.wgpuDeviceCreateBuffer(device.raw, desc&));
+        }
+    });
+    println(f"GPU errors: {device.errors()}");
+    return .ok;
+};

@@ -1,0 +1,132 @@
+// A filter over a photo, without a window: the picture goes to the GPU as a
+// texture, a kernel makes a drawing of it (dark lines where the colors
+// change, on flat colors), and the result comes back into a file.
+//
+//     nox run examples/photo.nox -- photo.jpg drawing.png
+//     nox run examples/photo.nox -- photo.jpg drawing.png 5     (from 5 x 5 pixels each: thicker lines)
+std := import("std.nox");
+using std.prelude;
+image := import("codec/image.nox");
+gpu := import("gpu");
+math := std.math;
+vec := std.math.vec;
+
+// ------------------------------------------------------------ on the GPU
+
+// Once for each pixel: the average of the pixels around it, and how much
+// they differ from one side to the other (Sobel's way: near ones count more).
+ink := proc.kernel(8, 8)(
+    photo: *gpu.Texture2d(f32),
+    out: *mut gpu.StorageTexture2d(.rgba8unorm),
+    reach: *i32,                         // how many pixels to each side
+    id: gpu.Ids,
+) {
+    size := photo.size();
+    at: Vec(2, u32) = [id.global.x, id.global.y];
+    if !(at < size).all() {
+        return;                          // (the last workgroups go past the edge)
+    }
+    sum := Vec(3, f32).splat(0);
+    across := Vec(3, f32).splat(0);
+    down := Vec(3, f32).splat(0);
+    count: f32 = 0;
+    for dy: i32 in -reach*..=reach* {
+        for dx: i32 in -reach*..=reach* {
+            c := near(photo, size, at, dx, dy);
+            sum += c;
+            count += 1;
+            far := f32.from(dx * dx + dy * dy);
+            if far > 0 {
+                across += c * Vec(3, f32).splat(f32.from(dx) / far);
+                down += c * Vec(3, f32).splat(f32.from(dy) / far);
+            }
+        }
+    }
+    line := math.clamp(1.3 - math.sqrt(vec.dot(across, across) + vec.dot(down, down)), 0, 1);
+    flat := sum / Vec(3, f32).splat(count);
+    out.store(at, [stepped(flat.x) * line, stepped(flat.y) * line, stepped(flat.z) * line, 1]);
+};
+
+// The nearest of 7 steps from 0 to 1.
+stepped := proc(x: f32) -> f32 {
+    return math.round(x * 6) / 6;
+};
+
+// The color `dx` and `dy` pixels away, or at the edge.
+near := proc(photo: *gpu.Texture2d(f32), size: Vec(2, u32), at: Vec(2, u32), dx: i32, dy: i32) -> Vec(3, f32) {
+    x := math.clamp(i32.from(at.x) + dx, 0, i32.from(size.x) - 1);
+    y := math.clamp(i32.from(at.y) + dy, 0, i32.from(size.y) - 1);
+    c := photo.load([u32.from(x), u32.from(y)])?;
+    return [c.x, c.y, c.z];
+};
+
+// ------------------------------------------------------------ on the CPU
+
+// `pic` through the kernel, in place.
+draw_over := proc(s: std.Stream, pic: *mut image.Image, reach: i32) -> Result(gpu.Error) {
+    instance := gpu.Instance.new();
+    defer instance.drop();
+    adapter := try instance.adapter(s, .{ });
+    defer adapter.drop();
+    // (all its limits: a photo may be larger than WebGPU promises)
+    device := try adapter.device(s, .{ .limits = adapter.limits() });
+    defer device.drop();
+
+    size := gpu.Extent3D{ .width = pic*.width, .height = pic*.height };
+    photo := device.texture_with(.{ .size = size, .format = .rgba8unorm, .usage = .{ .texture_binding = true } }, std.mem.bytes_of(pic*.pixels));
+    defer photo.drop();
+    drawing := device.texture(.{ .size = size, .format = .rgba8unorm, .usage = .{ .storage_binding = true, .copy_src = true } });
+    defer drawing.drop();
+    photo_view := photo.view();
+    defer photo_view.drop();
+    drawing_view := drawing.view();
+    defer drawing_view.drop();
+    around := device.buffer_with("reach"&, .{ .storage = true }, [reach]&);
+    defer around.drop();
+
+    inker := device.kernel(ink);
+    defer inker.drop();
+    group := inker.bind((photo_view, drawing_view, around));
+    defer group.drop();
+    encoder := device.encoder();
+    pass := encoder.compute_pass();
+    pass.run(inker, group, (size.width + 7) / 8, (size.height + 7) / 8);
+    pass.end();
+    device.queue.submit([encoder.finish()]&);
+    return device.read_texture(s, drawing, std.mem.mut_bytes_of(pic*.pixels));
+};
+
+main := proc() -> i32 {
+    args := std.process.args();
+    if args.len < 3 {
+        eprintln("photo FROM TO.png [PIXELS]");
+        return 2;
+    }
+    across := i32.parse(args[3]*).ok orelse 3 if args.len > 3 else 3;
+    s := std.Stream.blocking();
+    a := std.heap.allocator;
+    bytes := std.fs.read_file(s, a, args[1]*).ok orelse return problem(args[1]*, "it can't be read"&);
+    defer a.free(bytes);
+    pic: image.Image = undefined;
+    switch image.decode(a, bytes) {
+        .ok => read: do { pic = read }
+        .err => why: do { return problem(args[1]*, why.describe()) }
+    }
+    defer pic mut&.drop(a);
+    switch draw_over(s, pic mut&, math.clamp(across / 2, 1, 15)) {
+        .ok do { }
+        .err => why: do { return problem("the GPU"&, why.describe()) }
+    }
+    file := image.png.encode(a, pic&).ok orelse return problem(args[2]*, "it can't be made a PNG"&);
+    defer a.free(file);
+    if std.fs.write_file(s, args[2]*, file) == .err {
+        return problem(args[2]*, "it can't be written"&);
+    }
+    println(f"{args[2]*#s}: {pic.width} x {pic.height} pixels");
+    return 0;
+};
+
+problem := proc(what: *[]u8, why: *str) -> i32 {
+    eprintln(f"{what#s}: {why}");
+    return 1;
+};

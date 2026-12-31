@@ -44,6 +44,8 @@ layout := import("layout.nox");
 upload := import("upload.nox");
 kernels := import("kernel.nox");
 drawings := import("drawing.nox");
+screens := import("screen.nox");
+readback := import("readback.nox");
 
 export {
     Error,
@@ -78,6 +80,10 @@ export {
     RenderBundle,
     Surface,
     SurfaceError,
+    // a window with its device, depth and samples
+    Screen,
+    ScreenOptions,
+    Frame,
     Timer,
     TimerOptions,
     // errors, shader messages, the device lost
@@ -270,6 +276,9 @@ export {
 
 backend := impl;
 is_web := web;
+Screen := screens.Screen;
+ScreenOptions := screens.ScreenOptions;
+Frame := screens.Frame;
 check_layout := layout.check_layout;
 layout_difference := layout.layout_difference;
 LayoutDifference := layout.LayoutDifference;
@@ -1364,6 +1373,15 @@ Texture.mip_levels := proc(self: Self) -> u32 {
 // to the usage. With `mip_levels` above 1, `gpu.Mipmaps` draws the rest.
 Device.texture_with := proc(self: Self, d: TextureDescriptor, texels: *[]u8) -> Texture {
     return upload.texture_with(self, d, texels);
+};
+
+// What `texture` holds, into `out`: its rows packed, one layer after the
+// other, as `texture_with` takes them. It waits for the GPU, so it is right
+// for screenshots, tests and results, not for each frame. The texture needs
+// `.copy_src` among its usages; `mip` picks a smaller level. Any format but
+// depth and stencil.
+Device.read_texture := proc(self: Self, s: std.Stream, texture: Texture, out: *mut []u8, mip: u32 = 0) -> Result(Error) {
+    return readback.read_texture(self, s, texture, out, mip);
 };
 
 // Bytes, rows and size of a format's texel blocks (1 x 1 texels except

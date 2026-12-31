@@ -47,7 +47,7 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libxcb1-dev libasound2-dev
+          sudo apt-get install -y mesa-vulkan-drivers libwayland-dev libxcb1-dev libasound2-dev
       - name: Packages for Windows and a page
         if: runner.arch == 'X64'
         run: |
@@ -86,10 +86,14 @@ jobs:
           nox run tests/bundles.nox
           nox run tests/arrays.nox
           xvfb-run -a nox run tests/slow_frame.nox
+          xvfb-run -a nox run tests/screen.nox
+          for e in window scene particles; do xvfb-run -a nox run examples/$e.nox -- 30 | tee /tmp/$e.txt && grep -q "30 frames, GPU errors: 0" /tmp/$e.txt; done
+          nox run examples/photo.nox -- examples/scene.png /tmp/drawing.png
           nox build tools/shader_time.nox -o /tmp/shader_time
           /tmp/shader_time tests/compute.wgsl tests/timer.wgsl
           /tmp/shader_time --parallel tests/compute.wgsl tests/timer.wgsl
           nox run -O fast tools/kernel_time.nox -- --rounds 2
+          nox run -O fast tools/call_time.nox
           nox build tools/wgsl_check.nox -o /tmp/wgsl_check
           /tmp/wgsl_check tests/compute.wgsl tests/timer.wgsl tests/layout.wgsl
       - name: Quality bar (docs/reference/libraries.md in Nox)
@@ -106,7 +110,7 @@ jobs:
           nox build examples/window.nox --target wasm32-freestanding -o /tmp/window.wasm --js /tmp/window.js
           mkdir /tmp/pages
           cp ../nox/lib/js/nox.js /tmp/pages
-          for t in compute buffers kernels kernel_cases kernel_textures shaders subgroups render timer surface pipelines errors layout newer upload bundles arrays external; do
+          for t in compute buffers kernels kernel_cases kernel_textures shaders subgroups render timer surface screen pipelines errors layout newer upload bundles arrays external; do
             nox build --target wasm32-freestanding tests/$t.nox -o /tmp/pages/$t.wasm --js /tmp/pages/$t.js
           done
       - name: Tests in a page (Chrome and Firefox)
@@ -231,7 +235,7 @@ jobs:
         shell: bash
         run: |
           failed=
-          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
+          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays screen; do
             echo "== $t"
             timeout 300 nox run tests/$t.nox || failed="$failed $t"
           done

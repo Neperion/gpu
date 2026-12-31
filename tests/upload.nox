@@ -86,23 +86,28 @@ main := proc() -> Result(gpu.Error) {
     mipmaps mut&.make(picture);
 
     // the 1 x 1 level of each layer: grey, then red
-    smallest := device.buffer(u8, .{ .len = 512, .usage = .{ .map_read = true, .copy_dst = true } });
-    defer smallest.drop();
-    {
-        encoder := device.encoder();
-        encoder.copy_texture_to_buffer(.{ .texture = picture, .mip = 2 }, .{ .buffer = smallest.any(), .bytes_per_row = 256, .rows_per_image = 1 }, .{ .width = 1, .height = 1, .depth = 2 });
-        device.queue.submit([encoder.finish()]&);
-    }
-    try smallest.map(s, .read);
-    level: [512]u8 = undefined;
-    smallest.read(0, level mut&[..]);
-    smallest.unmap();
-    println(f"level 2: {level[0]} {level[1]} {level[2]} {level[3]}, {level[256]} {level[257]} {level[258]} {level[259]}");
+    level: [8]u8 = undefined;
+    try device.read_texture(s, picture, level mut&, 2);
+    println(f"level 2: {level[0..4]#d}, {level[4..8]#d}");
     near := proc(v: u8, want: i32) -> bool {
         return std.math.abs(i32.from(v) - want) <= 2;
     };
-    if !near(level[0], 128) or !near(level[1], 128) or !near(level[3], 255) or level[256] != 255 or level[257] != 0 or level[259] != 255 {
+    if !near(level[0], 128) or !near(level[1], 128) or !near(level[3], 255) or level[4] != 255 or level[5] != 0 or level[7] != 255 {
         return fail("mipmaps"&);
+    }
+
+    // back as it went in: rows of a width that copies have to pad, a format
+    // of its own size, two layers
+    given: [2 * 5 * 67 * 8]u8 = undefined;
+    for byte: in given mut&, k: usize in 0.. {
+        byte* = u8.truncate(k * 7 + k / 256);
+    }
+    wide := device.texture_with(.{ .size = .{ .width = 67, .height = 5, .depth = 2 }, .format = .rg32uint, .usage = .{ .copy_src = true } }, given&);
+    defer wide.drop();
+    back: [2 * 5 * 67 * 8]u8 = undefined;
+    try device.read_texture(s, wide, back mut&);
+    if !back&.eq(given&) {
+        return fail("read_texture"&);
     }
     println(f"upload test passed, errors: {device.errors()}");
     return .ok;
