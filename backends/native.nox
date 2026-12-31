@@ -70,6 +70,8 @@ export {
     adapter_backend,
     adapter_info,
     device_push_scope,
+    device_memory,
+    device_out_of_memory,
     device_pop_scope,
     device_lost,
     device_destroy,
@@ -315,7 +317,7 @@ static devices: [32]Device = [null].repeat(32);
 static device_backends: [32]gpu.Backend = undefined;
 static device_makers: [32]u32 = undefined;       // each card's maker, by PCI id
 static device_adapters: [32]Adapter = [null].repeat(32);     // each one's adapter (a reference of its own), which a window is asked about
-static device_allocators: [32]std.mem.Allocator = undefined;     // `DeviceOptions.allocator`, for what error scopes catch
+static device_allocators: [32]std.mem.Allocator = undefined;     // (`device_memory`), for what error scopes catch
 static device_error_counts: [32]Word = [Word{ .raw = 0 }].repeat(32);
 static device_taken: [32]bool = [false].repeat(32);    // a place kept for a device on its way
 static tables: std.atomic.SpinLock = .{ };
@@ -822,7 +824,6 @@ adapter_device := proc(a: Adapter, s: Stream, options: *gpu.DeviceOptions) -> Re
     }
     tables mut&.unlock();
     index := place? orelse std.panic("gpu: more than 32 devices");
-    device_allocators[index] = options*.allocator;
     device_error_counts[index] mut&.store(0, .relaxed);
     lost_states[index] mut&.store(NOT_LOST, .relaxed);
     desc := std.mem.zeroes(w.WGPUDeviceDescriptor);
@@ -1005,6 +1006,16 @@ scope_pop := proc(device: usize, message: *mut []u8) -> ?gpu.DeviceError {
         }
     }
     std.panic("gpu: pop_error_scope without a scope (on this thread)");
+};
+
+// What keeps the texts of a new device's errors (`Device.memory`).
+device_memory := proc(d: Device, a: std.mem.Allocator) {
+    device_allocators[device_index(d)? orelse return] = a;
+};
+
+// The program's allocator had no more for gpu (memory.nox).
+device_out_of_memory := proc(d: Device, message: *str) {
+    refuse(device_index(d)? orelse return, message, .out_of_memory);
 };
 
 device_push_scope := proc(d: Device, kind: gpu.ErrorKind) {
@@ -1401,12 +1412,12 @@ naga_message := proc(whole: *str) -> gpu.WholeMessage {
 
 // The module's error as a message line (`gpu.ShaderSource.messages`).
 shader_messages := proc(m: ShaderModule, source: *mut gpu.ShaderSource, s: Stream, a: std.mem.Allocator) -> Result(gpu.Error, *mut []u8) {
-    kept := source*.error;
+    kept := source*.error.text;
     if kept.len == 0 {
         return std.mem.empty(u8);
     }
-    out := a.alloc(u8, kept.len).ok orelse std.panic("gpu: no memory for a shader's messages");
-    std.mem.copy(out, kept);
+    out := a.alloc(u8, kept.len).ok orelse return .out_of_memory;
+    std.mem.copy(out, kept[..]);
     return out;
 };
 
@@ -1499,8 +1510,11 @@ device_bind_group := proc(a: std.mem.Allocator, d: Device, label: *str, layout: 
             else { }
         }
     }
-    handles := a.alloc(usize, total).ok orelse std.panic("gpu: no memory for a bind group's arrays");
-    defer a.free(handles);
+    handles := std.mem.empty(usize);
+    if total > 0 {
+        handles = a.alloc(usize, total).ok orelse std.panic("gpu: no memory for a bind group's arrays");
+    }
+    defer if total > 0 { a.free(handles) };
     at: usize = 0;
     for e: in entries, o: in out mut&[0..entries.len], x: in arrays mut&[0..entries.len] {
         o* = std.mem.zeroes(w.WGPUBindGroupEntry);
@@ -1617,7 +1631,7 @@ device_render_pipeline_start := proc(device: gpu.Device, desc: gpu.RenderPipelin
 start := proc(device: gpu.Device, what: What, kind: Kind, first: ?gpu.ShaderPart, second: ?gpu.ShaderPart) -> u32 {
     slot := take_wait();
     waits[slot].kind = kind;
-    a := device.allocator();
+    a := device.memory();
     job := a.create(Job).ok orelse std.panic(NO_MEMORY);
     job* = .{ .device = device.raw, .a = a, .slot = slot, .what = what, .first = first, .second = second, .memory = std.heap.ArenaAllocator.new(a) };
     job.keep();
@@ -2675,8 +2689,8 @@ same_texels := proc(a: gpu.TextureFormat, b: gpu.TextureFormat) -> bool {
 };
 
 // An error of gpu's own about a device, told and counted as wgpu's are.
-refuse := proc(device: usize, message: *str) {
-    if scope_catch(device, .validation, message) {
+refuse := proc(device: usize, message: *str, kind: gpu.ErrorKind = .validation) {
+    if scope_catch(device, kind, message) {
         return;
     }
     eprintln(f"gpu error: {message}");

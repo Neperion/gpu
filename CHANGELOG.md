@@ -63,7 +63,10 @@ which may break code. What does is marked **breaking** here.
 - On a Mac, a window's colours are sRGB's. They were the screen's own, too
   strong on nearly every one.
 - `DeviceOptions.allocator` is where gpu takes the memory that it keeps for
-  a device: uploads, shaders' names and errors, a `Timer`'s times.
+  a device: uploads, shaders' names and errors, a `Timer`'s times. When it
+  has no more, the device has an `.out_of_memory` error and the frame goes
+  on with the system's memory: the program stopped before. `gpu.Error` has
+  `.out_of_memory` for the calls that give a `Result`.
 - `set_vertex_buffer`, `set_index_buffer`, `draw_indirect` and
   `BindGroupEntry.buffer` take a range of a buffer too.
 - `backends/` holds the desktop's and the page's halves (`native.nox` and

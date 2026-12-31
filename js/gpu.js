@@ -138,6 +138,7 @@ export class Gpu {
         this.adapters = new WeakMap();  // device -> its adapter (see request_device)
         this.lost = new WeakMap();      // device -> its GPUDeviceLostInfo, once lost
         this.sources = new WeakMap();   // shader module -> { code, label, parts }
+        this.scopes = new WeakMap();    // device -> its open error scopes: { filter, caught }, the innermost last
         this.texts = new Map();         // a wait's word -> the text its answer left
         this.program = null;
         this.frame = null;              // the canvas of drawVideo, once needed
@@ -296,14 +297,32 @@ export class Gpu {
                     const kind = (i.isFallbackAdapter ?? adapter.isFallbackAdapter) ? "cpu" : "";
                     return give([i.vendor ?? "", i.architecture ?? "", i.device ?? "", i.description ?? "", kind, i.subgroupMinSize ?? 0, i.subgroupMaxSize ?? 0, ""].join("\0"), into);
                 },
-                push_error_scope: (device, filter) => device.pushErrorScope(filter),
+                push_error_scope(device, filter) {
+                    if (!self.scopes.has(device)) self.scopes.set(device, []);
+                    self.scopes.get(device).push({ filter, caught: null });
+                    device.pushErrorScope(filter);
+                },
+                // (gpu's own error: the browser's scopes know nothing of it)
+                out_of_memory(device, message) {
+                    const scope = self.scopes.get(device)?.findLast((s) => s.filter === "out-of-memory");
+                    if (scope) {
+                        scope.caught ??= message;
+                        return;
+                    }
+                    self.errors.set(device, (self.errors.get(device) ?? 0) + 1);
+                    self.log(`gpu: ${message}`);
+                },
                 pop_error_scope(device, word, out) {
                     const kinds = { GPUValidationError: 1, GPUOutOfMemoryError: 2, GPUInternalError: 3 };
+                    const caught = self.scopes.get(device)?.pop()?.caught ?? null;
                     device.popErrorScope().then(
                         (error) => {
                             if (error) {
                                 self.texts.set(word, error.message ?? "");
                                 new Uint32Array(self.program.memory.buffer, out, 1)[0] = kinds[error.constructor?.name] ?? 1;
+                            } else if (caught !== null) {
+                                self.texts.set(word, caught);
+                                new Uint32Array(self.program.memory.buffer, out, 1)[0] = kinds.GPUOutOfMemoryError;
                             } else {
                                 new Uint32Array(self.program.memory.buffer, out, 1)[0] = 0;
                             }

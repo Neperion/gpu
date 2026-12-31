@@ -410,7 +410,7 @@ prepare := proc(K: type, device: gpu.Device, name: *str, wgsl: *str, uses: *[]bu
     layout := device.bind_group_layout(name, entries&[..n]);
     text := Wgsl{ .part = .{ .name = name, .wgsl = wgsl } };
     if told {
-        text.changed = told_layers(device.allocator(), wgsl, bindings_of(K), group, n - 1).ok orelse panic("gpu: no memory for a shader's WGSL");
+        text.changed = told_layers(device.memory(), wgsl, bindings_of(K), group, n - 1).ok orelse panic("gpu: no memory for a shader's WGSL");
         text.part.wgsl = text.changed.text;
     }
     return (Bindings(K){ .device = device, .layout = layout, .record = faults, .told = told }, text);
@@ -448,7 +448,7 @@ parts_of := proc(K: type, device: gpu.Device, k: compl) -> Parts(K) {
 with K: type {
     Parts(K).drop := proc(this: *mut Self) {
         this*.layout.drop();
-        this*.text mut&.drop(this*.bindings.device.allocator());
+        this*.text mut&.drop(this*.bindings.device.memory());
     };
 
     Parts(K).descriptor := proc(this: *Self, module: gpu.ShaderModule) -> gpu.ComputePipelineDescriptor {

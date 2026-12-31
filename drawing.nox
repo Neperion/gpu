@@ -179,7 +179,7 @@ parts_of := proc(F: type, device: gpu.Device, vertex: compl, fragment: compl, op
     corner_number := kernels.know(known_corner mut&, .vertex, corner.name, corner.checks);
     pixel_number := kernels.know(known_pixel mut&, .fragment, pixel.name, pixel.checks);
     names: String = .{ };
-    if options.label.len == 0 and names mut&.print(device.allocator(), f"{corner.name}, {pixel.name}") != .ok {
+    if options.label.len == 0 and names mut&.print(device.memory(), f"{corner.name}, {pixel.name}") != .ok {
         panic("gpu: no memory for a drawing");
     }
     label := options.label if options.label.len > 0 else names.text;
@@ -198,7 +198,7 @@ parts_of := proc(F: type, device: gpu.Device, vertex: compl, fragment: compl, op
 
 with V: type, F: type {
     Parts(V, F).drop := proc(this: *mut Self) {
-        a := this*.vertex.device.allocator();
+        a := this*.vertex.device.memory();
         this*.layout.drop();
         this*.names mut&.drop(a);
         for t: in this*.texts mut& {

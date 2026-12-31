@@ -725,6 +725,13 @@ it is lost (`.unknown`: the driver reset the GPU, the system slept, ...;
 `.destroyed`: the program called `device.destroy()`). A lost device does
 nothing: ask for an adapter and a device again, and make everything again.
 
+What gpu keeps in the program's memory (what `upload` wrote, shaders'
+names, the parts of a pipeline made in the background) comes from
+`DeviceOptions.allocator`. When that has no more, gpu takes the system's
+memory, and the device has an `.out_of_memory` error like those of the GPU's
+memory: a scope catches it, `errors()` counts it, and the frame goes on. Calls
+that give a `Result` return `.out_of_memory`.
+
 For graphics debuggers (RenderDoc, PIX, Xcode, a browser's tools),
 encoders and passes have `push_debug_group(label)`, `pop_debug_group()`
 and `insert_debug_marker(label)`, and `device.start_capture()` /
@@ -1124,7 +1131,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/open.nox` | a device in one call, and kernels run by themselves over a list, a box and a picture |
 | `tests/told.nox` | checks that fail in a kernel and a vertex shader, told of without being asked about (desktop) |
 | `tests/everyday.nox` | the programs of `docs/everyday.md`, built and run as a program of yours (it runs `nox`; without a screen those with a window are only built) |
-| `tests/leaks.nox` | everything made and dropped over and over: wgpu holds as many objects after as before (desktop) |
+| `tests/leaks.nox` | everything made and dropped over and over: wgpu holds as many objects after as before; the same with room for no block of the program's memory, for one, for two, until there is enough (desktop) |
 | `tests/refused.nox` | programs that must not compile, one for each way to mix up what buffers hold (`tests/refused/`), and what the compiler says of them (it runs `nox`) |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/kernel_cases.nox` | what goes wrong easily between Nox and WGSL, each on the GPU and on the CPU (`tests/kernels/`): the order things are worked out in, std.math, memory of an invocation and of a workgroup, uniform buffers, pointers in structs, WGSL of the program's own |
@@ -1147,7 +1154,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
 | `tests/external.nox` | a page's canvas (as it is and flipped) and a VideoFrame of it copied into a texture, and the frame read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (a browser only: it needs the page's pictures from `tests/page/browser.mjs`) |
 | `tests/threads.nox` | four threads on one device, each with its own buffers, commands and read-backs through a shared pipeline, and its own error scopes (one thread's errors never land in another's); devices made and dropped on two threads at once; `-- ROUNDS` |
-| `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
+| `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), a device whose allocator has no more, debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
 (`VK_ICD_FILENAMES=.../lvp_icd.json`) runs them on the processor.
@@ -1179,6 +1186,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js MEDIA        # examples/web, after
 - `docs/everyday.md`: a whole program for each common job.
 - `docs/design.md`: what was chosen and why, and the tests that show it.
 - `layout.nox`, `upload.nox`, `readback.nox`: struct layout checks; buffers and textures made with their data, the memory behind `encoder.upload`, mipmaps; textures read back.
+- `memory.nox`: what gpu keeps in the program's memory, and what it does when there is no more.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
 - `tools/kernel_time.nox`: four kernels in Nox timed beside the same in WGSL by hand.
