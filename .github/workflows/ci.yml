@@ -85,9 +85,12 @@ jobs:
           nox run tests/upload.nox
           nox run tests/bundles.nox
           nox run tests/arrays.nox
-          xvfb-run -a nox run tests/slow_frame.nox
-          xvfb-run -a nox run tests/screen.nox
-          for e in window scene particles; do xvfb-run -a nox run examples/$e.nox -- 30 | tee /tmp/$e.txt && grep -q "30 frames, GPU errors: 0" /tmp/$e.txt; done
+          # (a pretend screen; without -noreset it starts again when its last window closes, and drops the
+          # program that opens the next one at that moment)
+          screen() { xvfb-run -a -s "-noreset -screen 0 1280x1024x24" "$@"; }
+          screen nox run tests/slow_frame.nox
+          screen nox run tests/screen.nox
+          for e in window scene particles; do screen nox run examples/$e.nox -- 30 | tee /tmp/$e.txt && grep -q "30 frames, GPU errors: 0" /tmp/$e.txt; done
           nox run examples/photo.nox -- examples/scene.png /tmp/drawing.png
           nox build tools/shader_time.nox -o /tmp/shader_time
           /tmp/shader_time tests/compute.wgsl tests/timer.wgsl
