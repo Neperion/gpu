@@ -11,7 +11,8 @@ builtin := import("builtin");
 fs := std.fs;
 process := std.process;
 
-SECONDS := 3;                            // how long a window stays open
+OPEN := 3 * std.time.ns_per_s;           // how long a window stays open
+LONGEST := 60 * std.time.ns_per_s;       // the others, on a processor playing the card too
 FENCE := "```nox\n"&;
 
 main := proc() -> Result(std.Error) {
@@ -71,7 +72,7 @@ run_one := proc(s: std.Stream, a: Allocator, nox: *[]u8, tmp: *fs.TempDir, progr
     if window and !screen {
         return .{ .ok = null };
     }
-    r := try process.run(s, a, [out]&, .{ .cwd = tmp*.path, .timeout = SECONDS * std.time.ns_per_s });
+    r := try process.run(s, a, [out]&, .{ .cwd = tmp*.path, .timeout = OPEN if window else LONGEST });
     ended := r.term == .{ .exited = 0 } and !r.timed_out;
     if (r.timed_out if window else ended) and !wrong(r.stderr) {
         return .{ .ok = null };

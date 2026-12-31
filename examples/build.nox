@@ -5,13 +5,13 @@ nox_version := "0.1.0-dev.1";
 deps := .{
     .gpu = .{ .path = ".." },
     .media = .{
-        .url = "https://github.com/Neperion/media/archive/c5ebe2f356cef173f53597a80d03af53ddf81469.tar.gz",
-        .hash = "sha256-0a6c7a96106104668e49269fab90b06f8d407453cb1a7e1d66bb5aba9ca3b2ed",
+        .url = "https://github.com/Neperion/media/archive/0cc940623e6e4029e1f3d26d92250b34131e2ca1.tar.gz",
+        .hash = "sha256-0a618c60e1b2607ef4505b073fc68ea3c2717869006771b8c7d1362a3bbf2698",
         .strip = 1,
     },
     .codec = .{
-        .url = "https://github.com/Neperion/codec/archive/eebf44e9d2c5ffca085dc8da3ed01c836bcfd0a4.tar.gz",
-        .hash = "sha256-7aa2fd836dd6378693cd9e3339fd7791cbe3529a2dd6383469c9f191c3adbccd",
+        .url = "https://github.com/Neperion/codec/archive/d772b51f9720d54d0cb6063e48bcccf261ccb944.tar.gz",
+        .hash = "sha256-64df0e53de023635b4db50731e609e1d062e4f4abe7f402214a6e5330c75e373",
         .strip = 1,
     },
 };
