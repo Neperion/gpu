@@ -1,0 +1,44 @@
+// The program of the README's Getting started, built and run as a reader
+// would: in a folder of its own, with a build.nox that names gpu. Runs
+// `nox`, or the compiler named as the first argument, in gpu's folder.
+std := import("std.nox");
+using std.prelude;
+
+main := proc() -> Result(std.Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    nox: *[]u8 = "nox"&;
+    args := std.process.args();
+    if args.len > 1 {
+        nox = args[1]*;
+    }
+    page := try (*str).parse(try std.fs.read_file(s, a, "README.md"&));
+    start := page.index_of("```nox\n"&)? orelse std.panic("README.md has no program");
+    rest := page.part(start + "```nox\n".len, page.len);
+    program := rest.part(0, rest.index_of("```"&)? orelse rest.len);
+    // what the README says that it prints
+    says := "`nox run double.nox` prints `"&;
+    at := page.index_of(says)? orelse std.panic("README.md doesn't say what the program prints");
+    after := page.part(at + says.len, page.len);
+    prints := after.part(0, after.index_of("`"&)? orelse after.len);
+
+    buffer: [std.os.path_max + 1]u8 = undefined;
+    here := try std.os.current_dir(buffer mut&);
+    tmp := try std.fs.TempDir.create(s, a, "gpu-readme-"&);
+    defer tmp mut&.drop(s, a);
+    file := try tmp&.join(a, "double.nox"&);
+    try std.fs.write_file(s, file, program);
+    build := try f"deps := .\{ .gpu = .\{ .path = \"{here#s}\" \} \};\n".allocate(a);
+    for c: in build.bytes_unchecked() {
+        c* = '/' if c* == '\\' else c*;               // (Windows)
+    }
+    try std.fs.write_file(s, try tmp&.join(a, "build.nox"&), build);
+    r := try std.process.run(s, a, [nox, "run"&, file]&, .{ });
+    out := (try (*str).parse(r.stdout)).trim(" \r\n"&);
+    if r.term != .{ .exited = 0 } or !out.eq(prints) {
+        eprintln(f"README.md's program printed {out}, not {prints}\n{r.stderr#s}");
+        std.os.exit(1);
+    }
+    println(f"README.md's program: {out}");
+    return .ok;
+};

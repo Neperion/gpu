@@ -11,7 +11,7 @@
 // answer and wakes it (`Stream.wait_while`).
 std := import("std.nox");
 using std.prelude;
-gpu := import("gpu.nox");
+gpu := import("../gpu.nox");
 js := std.js;
 Object := js.Object;
 Stream := std.Stream;

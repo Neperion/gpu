@@ -1,17 +1,16 @@
 // A window (media's) with a triangle the GPU draws, turning. The
 // window's `std.WindowHandle` goes to gpu as it is: neither library
-// imports the other. The media library must sit next to gpu
-// (../../media/).
+// imports the other. examples/build.nox says where media comes from.
 //
-//     nox run examples/window.nox WGPU_FLAGS           (Escape or the close button quits)
-//     nox run examples/window.nox WGPU_FLAGS -- 100    (stops after 100 frames)
+//     nox run examples/window.nox              (Escape or the close button quits)
+//     nox run examples/window.nox -- 100       (stops after 100 frames)
 //
-// WGPU_FLAGS: wgpu-native's, as in the README. In a page: examples/web/.
+// In a page: examples/web/.
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
-media := import("../../media/media.nox");
-gpu := import("../gpu.nox");
+media := import("media");
+gpu := import("gpu");
 
 SHADER := builtin.read_file("window.wgsl");
 

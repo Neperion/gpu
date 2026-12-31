@@ -5,6 +5,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Only the newest commit is tested: a push to a pull request stops the run
+# of the push before it, and on main it takes the place of those waiting.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
@@ -54,6 +60,8 @@ jobs:
         run: |
           nox run tests/compute.nox
           nox run tests/buffers.nox
+          nox run tests/readme.nox
+          nox run tests/leaks.nox
           nox run tests/refused.nox
           nox run tests/kernels.nox
           nox run -O fast tests/kernels.nox
@@ -84,6 +92,10 @@ jobs:
           nox run -O fast tools/kernel_time.nox -- --rounds 2
           nox build tools/wgsl_check.nox -o /tmp/wgsl_check
           /tmp/wgsl_check tests/compute.wgsl tests/timer.wgsl tests/layout.wgsl
+      - name: Quality bar (docs/reference/libraries.md in Nox)
+        if: runner.arch == 'X64' && hashFiles('nox/tools/library.nox') != ''
+        working-directory: gpu
+        run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target wasm32-freestanding
       - name: Build for Windows and a page
         if: runner.arch == 'X64'
         working-directory: gpu
@@ -161,7 +173,7 @@ jobs:
         working-directory: gpu
         run: |
           failed=
-          for t in compute buffers kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
+          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
             echo "== $t"
             nox run tests/$t.nox || failed="$failed $t"
           done
@@ -180,4 +192,57 @@ jobs:
           for target in aarch64 x86_64; do
             nox build --target $target-macos examples/window.nox -o /tmp/window && perl -e 'alarm 60; exec @ARGV' /tmp/window 100 || failed="$failed window-$target"
           done
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+
+  windows:
+    runs-on: windows-latest   # Direct3D 12 on the processor (WARP): the machine has no graphics card
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: gpu
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Put gcc on the PATH
+        shell: pwsh
+        run: |
+          echo "${{ runner.temp }}\msys64\ucrt64\bin" >> $env:GITHUB_PATH
+          echo "$env:GITHUB_WORKSPACE\nox\bin" >> $env:GITHUB_PATH
+          # DXC, the newer shader compiler of Direct3D 12, of the Windows SDK
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxcompiler.dll" | Sort-Object FullName | Select-Object -Last 1
+          echo $dxc.DirectoryName >> $env:GITHUB_PATH
+      - id: nox
+        shell: bash
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: cd nox && call bootstrap\build.cmd --from seed
+      - name: Tests (Direct3D 12)
+        working-directory: gpu
+        shell: bash
+        run: |
+          failed=
+          for t in compute buffers readme leaks kernels kernel_cases kernel_textures shaders subgroups render timer pipelines errors threads layout reload newer upload bundles arrays; do
+            echo "== $t"
+            timeout 300 nox run tests/$t.nox || failed="$failed $t"
+          done
+          for t in kernel_cases kernel_textures shaders subgroups; do
+            echo "== $t -O fast"
+            timeout 300 nox run -O fast tests/$t.nox || failed="$failed $t-fast"
+          done
+          # (with DXC, WARP never comes back from one of these kernels, and a
+          # newer one, 1.0.23, does but counts wrong in another: FXC then)
+          echo "== kernels -O fast (FXC)"
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -v "Windows Kits" | paste -sd:) timeout 300 nox run -O fast tests/kernels.nox || failed="$failed kernels-fast"
           if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi

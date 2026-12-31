@@ -1,4 +1,4 @@
-// gpu.js: the page's half of gpu (web.nox): the functions of the
+// gpu.js: the page's half of gpu (backends/web.nox): the functions of the
 // module "gpu", one each, over the browser's WebGPU. The program is built
 // with `--js app.js`, and that glue calls them with JavaScript's own
 // values: WebGPU's objects themselves, descriptors as WebGPU's

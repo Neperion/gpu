@@ -253,6 +253,7 @@ drawing := proc(device: gpu.Device, vertex: compl, fragment: compl, options: Dra
     return .{ .pipeline = device.render_pipeline(parts mut&.descriptor(first, second)), .vertex = parts.vertex, .fragment = parts.fragment };
 };
 
+// `drawing` without waiting (`Device.drawing_start`).
 drawing_start := proc(device: gpu.Device, vertex: compl, fragment: compl, options: DrawingOptions) -> PendingDrawing(vertex.type, fragment.type) {
     parts := parts_of(device, vertex, fragment, options);
     defer parts mut&.drop();
@@ -324,10 +325,11 @@ feeds := proc(V: type, X: type) -> compl bool {
     }
 };
 
+// What is wrong when `feeds` says no.
 FEEDS := "`use` takes a tuple with a `gpu.Buffer(T)`, or a range of one, for each value of type `T` that the vertex shader takes, in order: `pass.use(quads, groups, (corners, offsets))`, `()` when it takes none";
 
-// What `RenderPass.use` and `RenderBundleEncoder.use` do.
 with P: type, V: type, F: type, X: type {
+    // What `RenderPass.use` and `RenderBundleEncoder.use` do.
     use := proc(pass: P, drawing: Drawing(V, F), groups: DrawingGroups, vertices: X) {
         pass.set_pipeline(drawing.pipeline);
         pass.set_bind_group(0, groups.vertex);

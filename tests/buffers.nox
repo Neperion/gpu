@@ -148,6 +148,33 @@ main := proc() -> Result(gpu.Error) {
         return fail("a mapped buffer"&);
     }
 
+    // many recordings submitted at once, run in order
+    numbers: [40]u32 = undefined;
+    for n: in numbers mut&, i: u32 in 0.. {
+        n* = i + 1;
+    }
+    from := device.buffer_with("from"&, .{ .copy_src = true }, numbers&);
+    defer from.drop();
+    all := device.buffer(u32, .{ .len = numbers.len });
+    defer all.drop();
+    last := device.buffer(u32, .{ .len = 1 });
+    defer last.drop();
+    recorded: [40]gpu.CommandBuffer = undefined;
+    for r: in recorded mut&, i: usize in 0.. {
+        encoder := device.encoder();
+        encoder.copy_buffer_to_buffer(from, i, all, i, 1);
+        encoder.copy_buffer_to_buffer(from, i, last, 0, 1);
+        r* = encoder.finish();
+    }
+    device.queue.submit(recorded&);
+    copied: [40]u32 = undefined;
+    try device.read(s, all, 0, copied mut&);
+    latest: [1]u32 = undefined;
+    try device.read(s, last, 0, latest mut&);
+    if copied != numbers or latest[0] != 40 {
+        return fail("40 command buffers in one submit"&);
+    }
+
     if (try device.kernel_fault(s))? => f: {
         println(f"{f&.fmt()}");
         return fail("a fault"&);

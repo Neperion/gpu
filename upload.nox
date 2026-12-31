@@ -20,6 +20,7 @@ export {
 // that a copy can name for the whole texel: `bytes` is 0.
 Block := struct { bytes: u32, width: u32, height: u32 };
 
+// The texel block of `format` (`TextureFormat.block`).
 block_of := proc(format: gpu.TextureFormat) -> Block {
     return BLOCKS[gpu.TextureFormat.tag_of(format)];
 };
@@ -44,6 +45,7 @@ buffer_with := proc(device: gpu.Device, label: *str, usage: gpu.BufferUsage, byt
     return buffer;
 };
 
+// A texture made with its texels in it (`Device.texture_with`).
 texture_with := proc(device: gpu.Device, d: gpu.TextureDescriptor, texels: *[]u8) -> gpu.Texture {
     block := block_of(d.format);
     assert(block.bytes > 0);    // (a depth or stencil texture is drawn, not written)
@@ -85,6 +87,8 @@ Mipmaps := struct {
 
 MIPMAP_SHADER := "@group(0) @binding(0) var above: texture_2d<f32>;\n@group(0) @binding(1) var blend: sampler;\nstruct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f }\n@vertex fn corner(@builtin(vertex_index) i: u32) -> Corner {\n    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return Corner(vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);\n}\n@fragment fn texel(c: Corner) -> @location(0) vec4f {\n    return textureSampleLevel(above, blend, c.uv, 0.0);\n}\n";
 
+// Nothing is drawn yet: the pipeline of a format is made when the first
+// texture of it comes.
 Mipmaps.new := proc(device: gpu.Device) -> Self {
     return .{
         .device = device,
@@ -102,6 +106,7 @@ Mipmaps.drop := proc(self: *mut Self) {
     self*.module.drop();
 };
 
+// The pipeline for `format`, kept from before or made now. Internal.
 Mipmaps.pipeline := proc(self: *mut Self, format: gpu.TextureFormat) -> gpu.RenderPipeline {
     for f: in self*.formats&[0..self*.count], i: usize in 0.. {
         if f* == format {
