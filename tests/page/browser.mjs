@@ -31,7 +31,7 @@ const DRIVERS = {
             "goog:chromeOptions": {
                 binary: process.env.CHROME,
                 // (ANGLE on Vulkan: with GL, SwiftShader imports no external textures)
-                args: ["--headless=new", "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--no-sandbox", "--use-angle=vulkan", "--enable-features=Vulkan", "--use-vulkan=swiftshader"],
+                args: ["--headless=new", "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--no-sandbox", "--use-angle=vulkan", "--enable-features=Vulkan", "--use-vulkan=swiftshader", ...(process.env.CHROME_ARGS?.split(" ") ?? [])],
             },
         },
     },

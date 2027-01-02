@@ -1,8 +1,8 @@
 // A window whose frames take longer than wgpu waits for a picture: 1.5
 // seconds of work before one of them, on the way to the card or already
 // there. `current_texture` says `.timeout` until it is done, and the
-// program goes on. Elsewhere than on Linux and Windows, or without a
-// display, it is skipped.
+// program goes on. The window is never shown (hidden_window.nox). Without a
+// display this is skipped, and on a Mac, where wgpu waits for no fence.
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
@@ -39,6 +39,9 @@ skip := proc() -> Result(gpu.Error) {
 
 main := proc() -> Result(gpu.Error) {
     s := std.Stream.blocking();
+    if builtin.target.os == .macos {
+        return skip();
+    }
     handle := window(320, 200)? orelse return skip();
     instance := gpu.Instance.new();
     defer instance.drop();

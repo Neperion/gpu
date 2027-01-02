@@ -91,6 +91,49 @@ A device has every feature and the highest limits of its GPU, and
 - **Shown by**: `tests/features.nox`, which runs one program on a full
   device and on a plain one; `tests/refused/other_kernel.nox`.
 
+## A window does the nearest it can
+
+`surface.configure` takes wishes: a window without `.mailbox` or without
+transparency gets the nearest it has, and `surface.output(device, .{ .hdr =
+true })` gives the format and the numbers for colours brighter than white, or
+the ordinary ones.
+
+- **The mistakes elsewhere**: what a window can do differs with the card, the
+  driver and the desktop. In wgpu and in Vulkan a program reads lists of
+  modes, formats and transparencies and picks from them itself; asking for one
+  that isn't there is an error, and with wgpu-native, on which this library
+  stands, the end of the program. This library had no list to read either: on
+  Direct3D 12 `.fifo_relaxed` ended the program, on X11 and Windows
+  `.premultiplied` did, and a window of no size everywhere. wgpu added two modes
+  that choose by themselves (`AutoVsync`, `AutoNoVsync`) and left the others
+  as they were, and so programs have a setting that works on their author's
+  computer.
+- **HDR elsewhere** is a format, and then the system's own business: 1.0 is
+  white on a Mac, 80 candelas on Windows, where white is what the user set (an
+  HDR game whose menus are grey beside every other window has missed that);
+  numbers are amounts of light on the desktop and sRGB's in a page; and that a
+  window takes the format doesn't mean that its screen is an HDR one: Direct3D
+  12 always lists it, and OpenGL does and cuts the colours off.
+- **Here**: one question gives all of it, and the answer goes as it is into
+  the shader, whose last line, `display.color(light)`, is the same for an HDR
+  window and any other. What the system doesn't tell (how bright the screen
+  goes, on Linux and in a page) is an option with a default, not a guess that
+  one can't see.
+- **A wish or a demand**: `present` and `alpha` are wishes, since the program
+  goes on the same way with the nearest. `format` is a demand: the pipelines
+  are made for it. Of the nearest ones, `.mailbox` gives `.fifo` and not
+  `.immediate`: it promises whole pictures.
+- **Also**: on a Mac the window's colours are said to be sRGB's. wgpu 29 says
+  nothing, and then macOS takes them for the screen's own, which makes every
+  strong colour too strong.
+- **What it costs**: a question to the driver at each `configure`, 0.15 ms of
+  its 0.6 on Mesa. Nothing for each frame.
+- **Not tried**: a screen in HDR on Windows or a Mac. What the systems answer
+  for one is worked out from made-up answers (`tests/window.nox`), and Chrome
+  was told to take its screen for one.
+- **Shown by**: `tests/window.nox`, which runs hidden on Vulkan, OpenGL,
+  Direct3D 12 and Metal, and in a page.
+
 ## Shaders in Nox, beside WGSL
 
 `proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids)`

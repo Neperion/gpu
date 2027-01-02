@@ -1,0 +1,330 @@
+// What the screen behind a window can show beyond white, as Windows and macOS
+// tell it, and the colour space of macOS's windows: what wgpu-native (v29)
+// has no word for. Linux doesn't say: there a window that takes HDR pictures
+// is all one knows of.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+c := import("c");
+
+export {
+    Screen,
+    of,
+    use_colors,
+    // for tests/window.nox
+    windows_light,
+    mac_light,
+    has_colors,
+}
+
+// How bright a window's screen goes.
+Screen := struct {
+    hdr: bool,                   // it shows more than white now
+    white: f32 = 1.0,            // white, in the numbers of a window of 16-bit floats
+    headroom: ?f32 = null,       // how many times brighter than white it goes; null: nobody says
+};
+
+// The screen that most of the window is on.
+of := proc(window: std.WindowHandle) -> Screen {
+    if builtin.target.os == .windows {
+        if window.win32 => x: {
+            return windows_screen(x.hwnd);
+        }
+    } else if builtin.target.os == .macos {
+        if window.metal_layer => layer: {
+            return mac_screen(layer);
+        }
+    } else {
+        return .{ .hdr = true };
+    }
+    return .{ .hdr = false };
+};
+
+// Tells macOS what the numbers in a window's pictures mean, after each
+// `configure`: amounts of light that go on above 1 (`linear`), or sRGB's.
+// wgpu says nothing, and macOS then takes them for the screen's own colours,
+// which are stronger than sRGB's on every Mac of the last ten years.
+use_colors := proc(window: std.WindowHandle, linear: bool) {
+    if builtin.target.os == .macos {
+        if window.metal_layer => layer: {
+            mac_use_colors(layer, linear);
+        }
+    }
+};
+
+// Whether macOS has taken in what `use_colors` said.
+has_colors := proc(window: std.WindowHandle, linear: bool) -> bool {
+    if builtin.target.os == .macos {
+        if window.metal_layer => layer: {
+            space := usize.from(send(layer, "colorspace"));
+            name_of := (*proc.callconv(.C)(space: usize) -> usize).from(found("CGColorSpaceGetName"));
+            equal := (*proc.callconv(.C)(a: usize, b: usize) -> u8).from(found("CFEqual"));
+            return space != 0 and equal*(name_of*(space), (*usize).from(found(colors_name(linear)))*) != 0;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ Windows
+//
+// DXGI knows each screen's brightness and whether HDR is on (IDXGIOutput6),
+// the display configuration how bright white is in the other windows: the
+// slider "SDR content brightness" in Windows' settings. A window of 16-bit
+// floats is scRGB there: 1.0 is 80 candelas a square metre, whatever white is.
+
+Object := [*mut]u8;
+Guid := struct.ordered { a: u32, b: u16, c: u16, d: [8]u8 };
+
+FACTORY := Guid{ .a = 0x770aae78, .b = 0xf26f, .c = 0x4dba, .d = [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87] };       // IDXGIFactory1
+OUTPUT6 := Guid{ .a = 0x068346e8, .b = 0xaaec, .c = 0x4b84, .d = [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1] };
+// places in the objects' tables of procedures (dxgi1_6.h)
+RELEASE: usize = 2;
+ENUM_ADAPTERS: usize = 7;            // IDXGIFactory
+ENUM_OUTPUTS: usize = 7;             // IDXGIAdapter
+GET_DESC1: usize = 27;               // IDXGIOutput6
+PQ: u32 = 12;                        // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: the screen runs in HDR
+SCRGB_ONE := 80.0;                   // candelas a square metre
+USUAL_WHITE := 203.0;                // white where Windows doesn't say (the ITU's reference, and browsers')
+
+ScreenDesc := struct.ordered { // DXGI_OUTPUT_DESC1
+    name: [32]u16,
+    desktop: [4]i32,
+    attached: i32,
+    rotation: u32,
+    monitor: usize,
+    bits: u32,
+    color_space: u32,
+    primaries: [8]f32,
+    darkest: f32,
+    brightest: f32,                  // of a small part of the screen
+    brightest_full: f32,
+};
+Path := struct.ordered { // DISPLAYCONFIG_PATH_INFO
+    source_adapter: [2]u32,
+    source: u32,
+    source_rest: [2]u32,
+    target_adapter: [2]u32,
+    target: u32,
+    target_rest: [9]u32,
+    flags: u32,
+};
+AskHeader := struct.ordered { kind: u32, size: u32, adapter: [2]u32, id: u32 };       // DISPLAYCONFIG_DEVICE_INFO_HEADER
+AskName := struct.ordered { header: AskHeader, name: [32]u16 = [0].repeat(32) };
+AskWhite := struct.ordered { header: AskHeader, level: u32 = 0 };                     // (in thousandths of 80 cd/m2)
+SOURCE_NAME: u32 = 1;
+SDR_WHITE_LEVEL: u32 = 11;
+ACTIVE_PATHS: u32 = 2;
+
+extern "dxgi" CreateDXGIFactory1: proc.callconv(.winapi)(id: *Guid, out: *mut ?Object) -> i32;
+extern "user32" MonitorFromWindow: proc.callconv(.winapi)(window: Object, otherwise: u32) -> usize;
+extern "user32" QueryDisplayConfig: proc.callconv(.winapi)(flags: u32, path_count: *mut u32, paths: [*mut]Path, mode_count: *mut u32, modes: [*mut]u64, topology: ?*mut u32) -> i32;
+extern "user32" DisplayConfigGetDeviceInfo: proc.callconv(.winapi)(ask: *mut AskHeader) -> i32;
+
+// The procedure at `index` of a COM object's table.
+method := proc(object: Object, index: usize) -> usize {
+    table := (*[*]usize).from(object)*;
+    return table[index]*;
+};
+
+release := proc(object: Object) {
+    f := (*proc.callconv(.C)(this: Object) -> u32).from(method(object, RELEASE));
+    _ = f*(object);
+};
+
+// The `i`th of the things that `object` lists, null past the last.
+listed := proc(object: Object, index: usize, i: u32) -> ?Object {
+    out: ?Object = null;
+    f := (*proc.callconv(.C)(this: Object, i: u32, out: *mut ?Object) -> i32).from(method(object, index));
+    return out if f*(object, i, out mut&) >= 0 else null;
+};
+
+// What DXGI says of an output.
+describe := proc(output: Object) -> ?ScreenDesc {
+    newer: ?Object = null;
+    query := (*proc.callconv(.C)(this: Object, id: *Guid, out: *mut ?Object) -> i32).from(method(output, 0));
+    if query*(output, OUTPUT6&, newer mut&) < 0 {
+        return null;                     // (Windows before 1703)
+    }
+    six := newer? orelse return null;
+    defer release(six);
+    desc := std.mem.zeroes(ScreenDesc);
+    f := (*proc.callconv(.C)(this: Object, out: *mut ScreenDesc) -> i32).from(method(six, GET_DESC1));
+    return desc if f*(six, desc mut&) >= 0 else null;
+};
+
+windows_screen := proc(window: Object) -> Screen {
+    monitor := MonitorFromWindow(window, 2);        // (the nearest one)
+    made: ?Object = null;
+    if CreateDXGIFactory1(FACTORY&, made mut&) < 0 {
+        return .{ .hdr = false };
+    }
+    factory := made? orelse return .{ .hdr = false };
+    defer release(factory);
+    for i: u32 in 0..16 {
+        adapter := listed(factory, ENUM_ADAPTERS, i)? orelse break;
+        defer release(adapter);
+        for j: u32 in 0..64 {
+            output := listed(adapter, ENUM_OUTPUTS, j)? orelse break;
+            defer release(output);
+            if describe(output)? => desc: and desc.monitor == monitor {
+                return windows_light(desc.color_space, desc.brightest, white_level(desc.name&));
+            }
+        }
+    }
+    return .{ .hdr = false };
+};
+
+// From what Windows says: the screen's colour space, its brightest light and
+// that of white (null: it doesn't say), both in candelas a square metre.
+windows_light := proc(color_space: u32, brightest: f32, white: ?f32) -> Screen {
+    if color_space != PQ {
+        return .{ .hdr = false };
+    }
+    usual: f32 = USUAL_WHITE;
+    level := white? orelse usual;
+    if level <= 0.0 {
+        level = usual;
+    }
+    // (a screen that doesn't tell its brightness gives 0)
+    headroom: ?f32 = std.math.max(brightest / level, 1.0) if brightest > 0.0 else null;
+    return .{ .hdr = true, .white = level / SCRGB_ONE, .headroom = headroom };
+};
+
+// How bright white is on the screen of this name (`\\.\DISPLAY1`).
+white_level := proc(name: *[32]u16) -> ?f32 {
+    paths: [32]Path = undefined;
+    modes: [64][8]u64 = undefined;       // (DISPLAYCONFIG_MODE_INFO, 64 bytes, for nothing: Windows wants the room)
+    path_count: u32 = 32;
+    mode_count: u32 = 64;
+    if QueryDisplayConfig(ACTIVE_PATHS, path_count mut&, paths[mut&], mode_count mut&, modes[0][mut&], null) != 0 {
+        return null;
+    }
+    for p: in paths&[0..usize.from(path_count)] {
+        source := AskName{ .header = .{ .kind = SOURCE_NAME, .size = AskName.size, .adapter = p*.source_adapter, .id = p*.source } };
+        if DisplayConfigGetDeviceInfo(source.header mut&) != 0 or !same(source.name&, name) {
+            continue;
+        }
+        white := AskWhite{ .header = .{ .kind = SDR_WHITE_LEVEL, .size = AskWhite.size, .adapter = p*.target_adapter, .id = p*.target } };
+        if DisplayConfigGetDeviceInfo(white.header mut&) == 0 {
+            return f32.from(white.level) / 1000.0 * SCRGB_ONE;
+        }
+    }
+    return null;
+};
+
+// Whether two names that end in a 0 are the same.
+same := proc(a: *[32]u16, b: *[32]u16) -> bool {
+    for x: in a, y: in b {
+        if x* != y* {
+            return false;
+        }
+        if x* == 0 {
+            return true;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ macOS
+//
+// NSScreen knows how far above white a screen can go now, and at best. The
+// Objective-C runtime and the frameworks are looked up in the program: one
+// with a window has them.
+
+Obj := ?[*mut]u8;
+
+extern dlopen: proc(path: ?c.str, mode: c.int) -> ?[*mut]u8;
+extern dlsym: proc(handle: ?[*mut]u8, name: c.str) -> ?[*mut]u8;
+
+found := proc(name: c.str) -> usize {
+    return usize.from(dlsym(dlopen(null, 1), name));
+};
+
+class := proc(name: c.str) -> Obj {
+    f := (*proc.callconv(.C)(name: c.str) -> Obj).from(found("objc_getClass"));
+    return f*(name);
+};
+
+selector := proc(name: c.str) -> Obj {
+    f := (*proc.callconv(.C)(name: c.str) -> Obj).from(found("sel_registerName"));
+    return f*(name);
+};
+
+// `[object name]`, for a message that gives an object or a whole number.
+send := proc(object: Obj, name: c.str) -> Obj {
+    f := (*proc.callconv(.C)(object: Obj, name: Obj) -> Obj).from(found("objc_msgSend"));
+    return f*(object, selector(name));
+};
+
+// `[object name: value]`, for an object or a whole number.
+send_with := proc(object: Obj, name: c.str, value: usize) -> Obj {
+    f := (*proc.callconv(.C)(object: Obj, name: Obj, value: usize) -> Obj).from(found("objc_msgSend"));
+    return f*(object, selector(name), value);
+};
+
+// A property that is a number, 0 where the object doesn't have it.
+number := proc(object: Obj, name: c.str) -> f64 {
+    if object == null or usize.from(send_with(object, "respondsToSelector:", usize.from(selector(name)))) & 0xff == 0 {
+        return 0.0;
+    }
+    f := (*proc.callconv(.C)(object: Obj, name: Obj) -> f64).from(found("objc_msgSend"));
+    return f*(object, selector(name));
+};
+
+mac_screen := proc(layer: [*mut]u8) -> Screen {
+    if found("objc_msgSend") == 0 {
+        return .{ .hdr = false };
+    }
+    push := (*proc.callconv(.C)() -> Obj).from(found("objc_autoreleasePoolPush"));
+    pop := (*proc.callconv(.C)(pool: Obj)).from(found("objc_autoreleasePoolPop"));
+    pool := push*();
+    defer pop*(pool);
+    screen := screen_of(layer);
+    return mac_light(number(screen, "maximumExtendedDynamicRangeColorComponentValue"), number(screen, "maximumPotentialExtendedDynamicRangeColorComponentValue"));
+};
+
+// From what a screen says: how far it goes now, which is 1 until something
+// on it is brighter than white, and at best.
+mac_light := proc(now: f64, best: f64) -> Screen {
+    if best <= 1.0 and now <= 1.0 {
+        return .{ .hdr = false };
+    }
+    return .{ .hdr = true, .headroom = f32.from(now if now > 1.0 else best) };
+};
+
+// The screen of the window that this layer is in.
+screen_of := proc(layer: [*mut]u8) -> Obj {
+    windows := send(send(class("NSApplication"), "sharedApplication"), "windows");
+    for i: in 0..usize.from(send(windows, "count")) {
+        window := send_with(windows, "objectAtIndex:", i);
+        whole := send(send(window, "contentView"), "layer");
+        at: Obj = layer;
+        while at != null {
+            if at == whole {
+                return send(window, "screen");
+            }
+            at = send(at, "superlayer");
+        }
+    }
+    return send(class("NSScreen"), "mainScreen");
+};
+
+// Core Graphics' name for a colour space (a CFString constant).
+colors_name := proc(linear: bool) -> c.str {
+    return "kCGColorSpaceExtendedLinearSRGB" if linear else "kCGColorSpaceSRGB";
+};
+
+mac_use_colors := proc(layer: [*mut]u8, linear: bool) {
+    make := found("CGColorSpaceCreateWithName");
+    name := found(colors_name(linear));
+    if make == 0 or name == 0 or found("objc_msgSend") == 0 {
+        return;
+    }
+    f := (*proc.callconv(.C)(name: usize) -> usize).from(make);
+    space := f*((*usize).from(name)*);
+    if space != 0 {
+        _ = send_with(layer, "setColorspace:", space);        // (the layer keeps it)
+        g := (*proc.callconv(.C)(space: usize)).from(found("CGColorSpaceRelease"));
+        g*(space);
+    }
+};

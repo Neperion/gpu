@@ -1,11 +1,14 @@
-// A window for tests that nobody sees: Windows' own calls make it, or
-// Xlib's on Linux. Null elsewhere, and without a display.
+// A window for a test, never shown: Windows' own calls make it, Xlib's on
+// Linux, on a Mac it is the layer that a window would have. In a page it is
+// the first canvas. Null without a display.
 std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 c := import("c");
 
-export { window }
+export { window, PAGE }
+
+PAGE := builtin.target.arch == .wasm32;
 
 Handle := [*mut]u8;
 
@@ -18,9 +21,13 @@ extern dlsym: proc(library: Handle, name: c.str) -> ?Handle;
 XOpenDisplay := proc.callconv(.C)(name: ?c.str) -> ?Handle;
 XDefaultRootWindow := proc.callconv(.C)(display: Handle) -> c.ulong;
 XCreateSimpleWindow := proc.callconv(.C)(display: Handle, parent: c.ulong, x: c.int, y: c.int, w: c.uint, h: c.uint, border: c.uint, color: c.ulong, background: c.ulong) -> c.ulong;
+Named := proc.callconv(.C)(name: c.str) -> ?Handle;                       // objc_getClass, sel_registerName
+Send := proc.callconv(.C)(object: ?Handle, name: ?Handle) -> ?Handle;      // objc_msgSend
 
 window := proc(width: u32, height: u32) -> ?std.WindowHandle {
-    if builtin.target.os == .windows {
+    if PAGE {
+        return std.WindowHandle{ .canvas = 1 };
+    } else if builtin.target.os == .windows {
         // (a tool window that is never activated, and never made visible)
         module := GetModuleHandleW(null)? orelse return null;
         hidden := CreateWindowExW(0x08000080, STATIC[&], STATIC[&], 0x80000000, 0, 0, i32.from(width), i32.from(height), null, null, module, null)? orelse return null;
@@ -33,6 +40,14 @@ window := proc(width: u32, height: u32) -> ?std.WindowHandle {
         display := open*(null)? orelse return null;
         made := create*(display, root*(display), 0, 0, c.uint.from(width), c.uint.from(height), 0, 0, 0);
         return std.WindowHandle{ .xlib = .{ .display = display, .window = made } };
+    } else if builtin.target.os == .macos {
+        objc := dlopen("/usr/lib/libobjc.A.dylib", 1)? orelse return null;
+        _ = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", 9);
+        class := (*Named).from(dlsym(objc, "objc_getClass")? orelse return null);
+        selector := (*Named).from(dlsym(objc, "sel_registerName")? orelse return null);
+        send := (*Send).from(dlsym(objc, "objc_msgSend")? orelse return null);
+        layer := send*(send*(class*("CAMetalLayer"), selector*("alloc")), selector*("init"))? orelse return null;
+        return std.WindowHandle{ .metal_layer = layer };
     }
     return null;
 };

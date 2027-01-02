@@ -1,0 +1,315 @@
+// What a window can do, and what happens when it can't: a wish it hasn't got
+// takes the nearest there is, and what can't be done at all is an error, not
+// the end of the program. The window is never shown (hidden_window.nox);
+// without a display it is skipped.
+//
+//   nox run tests/window.nox [-- vulkan|dx12|metal|gl]
+std := import("std.nox");
+using std.prelude;
+gpu := import("../gpu.nox");
+hidden := import("hidden_window.nox");
+screens := import("../backends/screens.nox");
+
+math := std.math;
+PAGE := hidden.PAGE;
+
+static failures: u32 = 0;
+
+with M: type {
+    check := proc(good: bool, what: M) {
+        println(f"{"ok  "& if good else "FAIL"&} {what}");
+        if !good {
+            failures += 1;
+        }
+    };
+}
+
+// ------------------------------------------------------------ drawing in it
+
+Place := struct { at: gpu.Position };
+
+cover := proc.vertex(ids: gpu.VertexIds) -> Place {
+    corners: [3]Vec(2, f32) = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+    at := corners[ids.vertex];
+    return .{ .at = .{ .x = at.x, .y = at.y } };
+};
+
+LIGHT: Vec(4, f32) = [1.5, 0.5, 0.25, 1.0];
+
+light_up := proc.fragment(display: *gpu.Uniform(gpu.Display), light: *gpu.Uniform(Vec(4, f32)), place: Place) -> Vec(4, f32) {
+    return display*.value.color(light*.value.shuffle([0, 1, 2]));
+};
+
+// The same in a kernel, whose numbers can be read back: a display inside a
+// struct, one light after the other.
+Look := struct { display: gpu.Display, scale: f32 };
+
+colors := proc.kernel(16)(look: *gpu.Uniform(Look), lights: *[]Vec(4, f32), out: *mut []Vec(4, f32), id: gpu.Ids) {
+    light := lights[id.global.x] orelse return;
+    to := out[id.global.x] orelse return;
+    to* = look*.display.color(light*.shuffle([0, 1, 2]) * look*.scale);
+};
+
+Window := struct { s: std.Stream, device: gpu.Device, surface: gpu.Surface };
+
+// Draws `count` frames of one light: whether each had a picture of the size
+// asked for.
+Window.frames := proc(self: Self, output: gpu.Output, count: u32) -> bool {
+    d := self.device;
+    drawing := d.drawing(cover, light_up, .{ .targets = [gpu.ColorTarget{ .format = output.format }]& });
+    defer drawing.drop();
+    display := d.buffer_with("display"&, .{ .uniform = true }, [output.display]&);
+    defer display.drop();
+    light := d.buffer_with("light"&, .{ .uniform = true }, [LIGHT]&);
+    defer light.drop();
+    groups := drawing.bind((), (display, light));
+    defer groups.drop();
+    for _ in 0..count {
+        texture := self.picture()? orelse return false;
+        defer texture.drop();
+        if texture.width() != 320 or texture.height() != 200 {
+            return false;
+        }
+        view := texture.view();
+        defer view.drop();
+        encoder := d.encoder();
+        pass := encoder.render_pass(.{ .colors = [gpu.ColorAttachment{ .view = view }]& });
+        pass.use(drawing, groups, ());
+        pass.draw(3);
+        pass.end();
+        d.queue.submit([encoder.finish()]&);
+        self.surface.present();
+    }
+    return true;
+};
+
+// The next picture, which a slow machine may not have in time at once.
+Window.picture := proc(self: Self) -> ?gpu.Texture {
+    for _ in 0..10 {
+        switch self.surface.current_texture() {
+            .ok => texture: do { return texture }
+            .err => e: do {
+                if e != .timeout {
+                    println(f"     no picture: {e.describe()}");
+                    return null;
+                }
+            }
+        }
+    }
+    return null;
+};
+
+// Whether the last `configure` was refused as it should be: one error more,
+// and no picture.
+Window.refused := proc(self: Self, errors: *mut u32) -> bool {
+    now := self.device.errors();
+    told := now == errors* + 1;
+    errors* = now;
+    return told and self.answers(.failed);
+};
+
+Window.answers := proc(self: Self, wanted: gpu.SurfaceError) -> bool {
+    switch self.surface.current_texture() {
+        .ok => t: do {
+            t.drop();
+            return false;
+        }
+        .err => e: do { return e == wanted }
+    }
+};
+
+skip := proc() -> Result(gpu.Error, u32) {
+    println("no window here: skipped");
+    return .{ .ok = failures };
+};
+
+run := proc(s: std.Stream) -> Result(gpu.Error, u32) {
+    what_screens_say();
+    handle := hidden.window(320, 200)? orelse return skip();
+    options := gpu.InstanceOptions{ .window = handle };
+    if !PAGE {
+        for a: in std.process.args() {
+            for v: in gpu.Backend.variants {
+                if (*str).from(a*).eq(v.name&) {
+                    b: gpu.Backend;
+                    v.set(b mut&, ());
+                    options.backend = b;
+                }
+            }
+        }
+    }
+    instance := gpu.Instance.new(options);
+    defer instance.drop();
+    surface := instance.surface(handle).ok orelse return skip();
+    defer surface.drop();
+    adapter := try instance.adapter(s, .{ .surface = surface });
+    defer adapter.drop();
+    device := try adapter.device(s, .{ });
+    defer device.drop();
+    win := Window{ .s = s, .device = device, .surface = surface };
+    plain := surface.output(device);
+    size := gpu.SurfaceConfiguration{ .format = plain.format, .width = 320, .height = 200 };
+    errors := device.errors();
+    // (before the frames: in headless Chrome on SwiftShader every GPU promise
+    // fails after a canvas's first)
+    try the_same_colors(s, device);
+
+    // the ways to show a frame
+    if !PAGE {
+        check(win.answers(.outdated), "a window that isn't configured says so"&);
+    }
+    check(plain.format == surface.preferred_format(adapter) and !plain.hdr, "without asking for more, the output is the plain format"&);
+    for v: in gpu.PresentMode.variants {
+        wanted: gpu.PresentMode;
+        v.set(wanted mut&, ());
+        got := surface.present_mode(device, wanted);
+        println(f"     .{wanted.tag_name()} gives .{got.tag_name()}");
+        check(surface.present_mode(device, got) == got, "what it gives, it has"&);
+        config := size;
+        config.present = wanted;
+        surface.configure(device, config);
+        check(win.frames(plain, 3), "three frames that way"&);
+    }
+    check(surface.present_mode(device, .fifo) == .fifo, "every window has .fifo"&);
+    for v: in gpu.AlphaMode.variants {
+        wanted: gpu.AlphaMode;
+        v.set(wanted mut&, ());
+        got := surface.alpha_mode(device, wanted);
+        println(f"     .{wanted.tag_name()} gives .{got.tag_name()}");
+        config := size;
+        config.alpha = wanted;
+        surface.configure(device, config);
+        check(win.frames(plain, 1), "a frame that way"&);
+    }
+    check(device.errors() == errors, "no errors"&);
+
+    // every format it has, and HDR where it says that it has it
+    formats: [6]gpu.TextureFormat = [.bgra8unorm, .rgba8unorm, .bgra8unorm_srgb, .rgba8unorm_srgb, .rgb10a2unorm, .rgba16float];
+    for f: in formats& {
+        if !surface.can_show(device, f*) {
+            continue;
+        }
+        config := size;
+        config.format = f*;
+        surface.configure(device, config);
+        output := gpu.Output{ .format = f*, .hdr = false, .display = .{ .white = 2.5, .headroom = 4.0, .encoded = 0 } };
+        check(win.frames(output, 2), f"two frames of .{f*.tag_name()}");
+        if !PAGE {
+            check(screens.has_colors(handle, f* == .rgba16float), "the system knows what its numbers mean (macOS)"&);
+        }
+    }
+    bright := surface.output(device, .{ .hdr = true, .headroom = 6.0 });
+    println(f"     HDR: {bright.hdr}, .{bright.format.tag_name()}, white {bright.display.white #.2}, headroom {bright.display.headroom #.2}, encoded {bright.display.encoded}");
+    check(surface.can_show(device, bright.format) and bright.hdr == (bright.format == .rgba16float), "the output for HDR is one that the window has"&);
+    check(bright.display.headroom >= 1.0 and (bright.hdr or bright.display.headroom == 1.0), "its headroom is above 1 only with HDR"&);
+    config := size;
+    config.format = bright.format;
+    surface.configure(device, config);
+    check(win.frames(bright, 3), "three frames of it"&);
+    check(device.errors() == errors, "no errors"&);
+
+    // what can't be done
+    config = size;
+    config.width = 0;
+    surface.configure(device, config);
+    check(win.answers(.occluded) and device.errors() == errors, "a window of no size can't be seen, and that is no error"&);
+    config = size;
+    config.format = .r8unorm;
+    surface.configure(device, config);
+    check(win.refused(errors mut&), "a format that it hasn't got is an error"&);
+    if !PAGE {
+        config = size;
+        config.width = 1000000;
+        surface.configure(device, config);
+        check(win.refused(errors mut&), "so is a size beyond the device's"&);
+        config = size;
+        config.view_formats = [gpu.TextureFormat{ .r32float }]&;
+        surface.configure(device, config);
+        check(win.refused(errors mut&), "and a view of another format"&);
+        device.push_error_scope(.validation);
+        config = size;
+        config.format = .depth32float;
+        surface.configure(device, config);
+        message: [256]u8 = undefined;
+        caught := try device.pop_error_scope(s, message mut&);
+        check(caught != null and device.errors() == errors, "an error scope catches it"&);
+    }
+    surface.configure(device, size);
+    check(win.frames(plain, 2), "and then the window goes on"&);
+    if PAGE {
+        _ = s.sleep(100_000_000);        // (a page's errors come as events)
+    }
+    check(device.errors() == errors, "no errors"&);
+    return .{ .ok = failures };
+};
+
+// `Display.color` on the GPU, against the processor's.
+the_same_colors := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    lights: [6]Vec(4, f32) = [[0.0, 0.0031308, 0.5, 0], [1.0, 0.18, 4.0, 0], [-1.0, 0.002, 12.5, 0], [0.0033, 0.9999, 1.0001, 0], [0.214, 0.01, 0.05, 0], [100.0, 2.0, 3.0, 0]];
+    from := device.buffer_with("lights"&, .{ .storage = true }, lights&[..]);
+    defer from.drop();
+    to := device.buffer(Vec(4, f32), .{ .len = lights.len, .usage = .{ .storage = true, .copy_src = true } });
+    defer to.drop();
+    kernel := device.kernel(colors);
+    defer kernel.drop();
+    displays: [3]gpu.Display = [.{ }, .{ .white = 2.5, .headroom = 5.0, .encoded = 0 }, .{ .headroom = 4.0 }];
+    for display: in displays& {
+        look := device.buffer_with("look"&, .{ .uniform = true }, [Look{ .scale = 1.0, .display = display* }]&);
+        defer look.drop();
+        group := kernel.bind((look, from, to));
+        defer group.drop();
+        encoder := device.encoder();
+        pass := encoder.compute_pass(.{ });
+        pass.run(kernel, group, 1);
+        pass.end();
+        device.queue.submit([encoder.finish()]&);
+        got: [6]Vec(4, f32) = undefined;
+        try device.read(s, to, 0, got mut&[..]);
+        worst := 0.0;
+        for g: in got&, l: in lights& {
+            want := display*.color(l*.shuffle([0, 1, 2]));
+            for k: in 0..4 {
+                worst = math.max(worst, f64.from(math.fabs(g*[k] - want[k])) / math.max(f64.from(want[k]), 0.01));
+            }
+        }
+        check(worst < 0.001, f"the GPU's colours are the processor's (white {display*.white #.1}, encoded {display*.encoded})");
+    }
+    // sRGB's own numbers: half as bright as white is 188 of 255
+    half := displays[0].color([0.5, 1.0, 0.0]) * 255.0;
+    check(math.round(half.x) == 188.0 and math.round(half.y) == 255.0 and half.z == 0.0, "half of white's light is #bc"&);
+    return .ok;
+};
+
+// Windows' and macOS's answers, as light: no machine of ours has an HDR screen.
+what_screens_say := proc() {
+    if PAGE {
+        return;
+    }
+    windows := screens.windows_light;
+    mac := screens.mac_light;
+    pq: u32 = 12;
+    is := proc(headroom: ?f32, wanted: f32) -> bool {
+        return (headroom? orelse 0.0) == wanted;
+    };
+    check(!windows(0, 270.0, 200.0).hdr, "Windows: a screen that isn't in HDR"&);
+    lit := windows(pq, 1000.0, 200.0);
+    check(lit.hdr and lit.white == 2.5 and is(lit.headroom, 5.0), "Windows: white at 200 candelas, on a screen of 1,000"&);
+    check(windows(pq, 0.0, 200.0).headroom == null, "Windows: a screen that doesn't say how bright it goes"&);
+    check(is(windows(pq, 100.0, 200.0).headroom, 1.0), "Windows: a screen no brighter than its white"&);
+    check(windows(pq, 1000.0, null).white > 2.5 and windows(pq, 1000.0, 0.0).white > 2.5, "Windows: no answer for white"&);
+    check(!mac(1.0, 1.0).hdr and !mac(0.0, 0.0).hdr, "macOS: a screen without HDR"&);
+    check(is(mac(1.0, 16.0).headroom, 16.0) and is(mac(2.5, 16.0).headroom, 2.5), "macOS: what the screen gives now, once it gives more than white"&);
+};
+
+main := proc() -> i32 {
+    switch run(std.Stream.blocking()) {
+        .ok => bad: do {
+            println(f"{bad} failed");
+            return 1 if bad > 0 else 0;
+        }
+        .err => e: do {
+            println(f"FAIL {e.describe()}");
+            return 1;
+        }
+    }
+};
