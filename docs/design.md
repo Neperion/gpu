@@ -164,6 +164,30 @@ doesn't wait (`map_start`, `compute_pipeline_start`), polled by the frame.
   stops the frame for milliseconds, and nothing in the code says so.
 - **Shown by**: `tests/slow_frame.nox` and `tests/pipelines.nox`.
 
+## Running out of memory is an error like the others
+
+`encoder.upload`, `device.shader` and `device.bind_group` keep something in
+the program's memory, and none of them gives a `Result`.
+
+- **The mistake elsewhere**: wgpu [stops the
+  program](https://doc.rust-lang.org/std/alloc/fn.handle_alloc_error.html), as
+  Rust does by default. gpu did too, with a message. A program that gives
+  its renderer a budget wants to know, not to end.
+- **Why not a `Result`**: WebGPU already has a place for errors of calls that
+  only describe work: the device, whose scopes catch them. The GPU's own
+  memory runs out that way. A second way for the program's would put a `try`
+  before every draw.
+- **Here**: the block comes from the system instead of the program's
+  allocator, so what the call promised holds and the frame is right, and the
+  device has an `.out_of_memory` error. Where there is a `Result` (opening a
+  device, a shader's messages), it says so. When the system has no memory
+  either, the program stops: wgpu and the browser do so by then.
+- **What it costs**: a few short locks for each block. A frame that is like
+  the one before takes none.
+- **Shown by**: `tests/leaks.nox`, which makes and uses everything with room for
+  no block, for one, for two, until there is enough: the same results each
+  time, and nothing left behind.
+
 ## A window's frame is written once
 
 `gpu.Screen` holds what a program with a window needs around its drawing:
@@ -184,6 +208,16 @@ picture this frame.
   gone. Nothing is hidden: `render_pass` and `show` are calls the program
   makes, and every part (`device`, `surface`, `encoder`, `view`) is there
   for a program that needs more.
+- **The format stays** what it was when the window opened, though a window
+  can be dragged from an HDR screen to an ordinary one: a format that changes
+  makes every pipeline of the program unusable, and a program finds that out
+  on somebody's desk with two screens. 16-bit floats show the right colours
+  on both, so only the numbers in `screen.display` follow the window, and
+  the program has nothing to do. The price: a window that opened on the
+  ordinary screen has no colours brighter than white on the other one until
+  its `Screen` is opened again.
+- `render_pass` takes its colour in sRGB's numbers whatever the window
+  takes, as every colour picker gives them.
 - `screen&.drawing` fills in the window's format, samples and depth, since
   a pipeline that differs from its pass in one of them is WebGPU's most
   common error.

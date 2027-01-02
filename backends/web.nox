@@ -52,6 +52,7 @@ export {
     render_pipeline_of,
     instance_drop,
     instance_adapter,
+    instance_has_adapters,
     instance_surface,
     adapter_drop,
     adapter_name,
@@ -84,6 +85,8 @@ export {
     device_errors,
     adapter_info,
     device_push_scope,
+    device_memory,
+    device_out_of_memory,
     device_pop_scope,
     device_lost,
     device_destroy,
@@ -176,6 +179,8 @@ export {
     surface_drop,
     surface_format,
     surface_output,
+    surface_display,
+    surface_screen,
     surface_can_show,
     surface_present_mode,
     surface_alpha_mode,
@@ -468,6 +473,7 @@ extern "gpu" adapter_details: proc(adapter: Object, into: js.Bytes) -> u32;
 extern "gpu" push_error_scope: proc(device: Object, filter: *str);
 // The error's kind (0 none, 1 validation, 2 out of memory, 3 internal)
 // goes to `out`, its text is kept for `take_text`, then DONE to `word`.
+extern "gpu" out_of_memory: proc(device: Object, message: *str);
 extern "gpu" pop_error_scope: proc(device: Object, word: usize, out: usize);
 // -1 while it works, 0 destroyed, 1 lost otherwise.
 extern "gpu" destroy_device: proc(device: Object);
@@ -694,6 +700,11 @@ instance_adapter := proc(i: Instance, s: Stream, options: *gpu.AdapterOptions) -
         .ok => found: do { return Object{ .id = found } }
         .err => e: do { return .canceled if e == .canceled else .no_adapter }
     }
+};
+
+// (what a page has can only be asked for: `instance_adapter`)
+instance_has_adapters := proc(_: Instance) -> bool {
+    return true;
 };
 
 instance_surface := proc(i: Instance, h: std.WindowHandle) -> ?Surface {
@@ -941,12 +952,17 @@ device_shader := proc(d: Device, label: *str, wgsl: *str, source: *mut gpu.Shade
 };
 
 // The text an answer left, in new memory of `a`.
-text_of := proc(slot_word: usize, length: u32, a: std.mem.Allocator) -> *mut []u8 {
+text_of := proc(slot_word: usize, length: u32, a: std.mem.Allocator) -> Result(gpu.Error, *mut []u8) {
     if length == 0 {
         _ = take_text(slot_word, .{ .data = std.mem.empty(u8) });
         return std.mem.empty(u8);
     }
-    out := a.alloc(u8, usize.from(length)).ok orelse std.panic("gpu: no memory for a shader's messages");
+    made := a.alloc(u8, usize.from(length));
+    if made == .err {
+        _ = take_text(slot_word, .{ .data = std.mem.empty(u8) });
+        return .out_of_memory;
+    }
+    out := made.ok;
     _ = take_text(slot_word, .{ .data = out });
     return out;
 };
@@ -988,6 +1004,14 @@ adapter_info := proc(a: Adapter, buffer: *mut []u8) -> gpu.AdapterInfo {
 };
 
 ERROR_FILTER := ["validation"&, "out-of-memory"&, "internal"&];
+
+// (the browser keeps the texts of errors)
+device_memory := proc(d: Device, a: std.mem.Allocator) { };
+
+// The program's allocator had no more for gpu (memory.nox).
+device_out_of_memory := proc(d: Device, message: *str) {
+    out_of_memory(d, message);
+};
 
 device_push_scope := proc(d: Device, kind: gpu.ErrorKind) {
     push_error_scope(d, ERROR_FILTER[gpu.ErrorKind.tag_of(kind)]);
@@ -1709,6 +1733,14 @@ surface_output := proc(s: Surface, d: Device, options: gpu.OutputOptions) -> gpu
         return .{ .format = .rgba16float, .hdr = true, .display = .{ .headroom = options.headroom } };
     }
     return .{ .format = surface_format(s, d), .hdr = false, .display = .{ } };
+};
+
+surface_display := proc(s: Surface, d: Device, format: gpu.TextureFormat, options: gpu.OutputOptions) -> gpu.Display {
+    return .{ .headroom = options.headroom } if format == .rgba16float and shows_hdr(d) else .{ };
+};
+
+surface_screen := proc(s: Surface) -> u64 {
+    return 0;
 };
 
 // WebGPU's "supported context formats", of which a browser may lack the last

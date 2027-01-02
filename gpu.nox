@@ -400,6 +400,7 @@ Error := union {
     lost:,               // the device was lost
     canceled:,           // the task waiting was canceled
     pipeline_failed:,    // a pipeline made in the background couldn't be made (its shader's errors are logged)
+    out_of_memory:,      // the allocator given has no more
 };
 
 // What the error means, in a few words: `e.describe()`.
@@ -413,6 +414,7 @@ Error.describe := proc(self: Self) -> *str {
         .lost do { return "the GPU device was lost"& }
         .canceled do { return "canceled"& }
         .pipeline_failed do { return "a GPU pipeline couldn't be made"& }
+        .out_of_memory do { return "out of memory"& }
     }
 };
 
@@ -872,8 +874,11 @@ Instance.adapter := proc(self: Self, s: std.Stream, options: AdapterOptions) -> 
 // A window's surface, from its `std.WindowHandle` (what a window
 // library's `handle()` gives): `.no_surface` for a kind of window this
 // backend can't draw in (a page's canvas on the desktop, an X11 window in
-// a page).
+// a page), `.no_adapter` on a computer without a GPU or a driver for one.
 Instance.surface := proc(self: Self, window: std.WindowHandle) -> Result(Error, Surface) {
+    if !impl.instance_has_adapters(self.raw) {
+        return .no_adapter;
+    }
     raw := impl.instance_surface(self.raw, window)? orelse return .no_surface;
     return Surface{ .raw = raw };
 };
@@ -945,7 +950,9 @@ DeviceOptions := struct {
     // for what gpu keeps in the program's memory: what `upload` wrote,
     // shaders' names and errors, a `Timer`'s times. The threads that share
     // the device use it at the same time, and so do those that make
-    // pipelines in the background
+    // pipelines in the background. When it has no more, gpu takes the
+    // system's memory and the device has an `.out_of_memory` error: a scope
+    // catches it (`Device.push_error_scope`), and the frame goes on
     allocator: std.mem.Allocator = std.heap.allocator,
 };
 
@@ -1009,8 +1016,14 @@ Adapter.lacks := proc(self: Self, options: *DeviceOptions) -> bool {
 Adapter.open := proc(self: Self, s: std.Stream, options: DeviceOptions) -> Result(Error, Device) {
     switch impl.adapter_device(self.raw, s, options&) {
         .ok => raw: do {
-            device := Device{ .raw = raw, .queue = .{ .raw = impl.device_queue(raw) }, .uploads = upload.Pool.new(options.allocator) };
+            pool := upload.Pool.new(options.allocator, raw);
+            if pool == .err {
+                impl.device_drop(raw);
+                return .out_of_memory;
+            }
+            device := Device{ .raw = raw, .queue = .{ .raw = impl.device_queue(raw) }, .uploads = pool.ok };
             device.uploads*.device = device;
+            impl.device_memory(raw, device.memory());
             return device;
         }
         .err => e: do { return e }
@@ -1108,6 +1121,12 @@ Device.has := proc(self: Self, feature: Feature) -> bool {
 
 // The allocator it was made with (`DeviceOptions.allocator`).
 Device.allocator := proc(self: Self) -> std.mem.Allocator {
+    return self.uploads*.memory*.own;
+};
+
+// The same for gpu's own use: it goes on when that one has no more
+// (memory.nox). Internal.
+Device.memory := proc(self: Self) -> std.mem.Allocator {
     return self.uploads*.a;
 };
 
@@ -1538,14 +1557,17 @@ Device.texture_with := proc(self: Self, d: TextureDescriptor, texels: *[]u8) -> 
     return upload.texture_with(self, d, texels);
 };
 
-// What `texture` holds, into `out`: its rows packed, one layer after the
-// other, as `texture_with` takes them. It waits for the GPU, so it is right
-// for screenshots, tests and results, not for each frame. The texture needs
-// `.copy_src` among its usages; `mip` picks a smaller level. Any format but
-// depth and stencil.
-Device.read_texture := proc(self: Self, s: std.Stream, texture: Texture, out: *mut []u8, mip: u32 = 0) -> Result(Error) {
-    return readback.read_texture(self, s, texture, out, mip);
-};
+with T: type {
+    // What `texture` holds, into `out`: its rows packed, one layer after the
+    // other, as `texture_with` takes them: a picture's pixels, `[4]f16` for
+    // `.rgba16float`, or bytes. It waits for the GPU, so it is right for
+    // screenshots, tests and results, not for each frame. The texture needs
+    // `.copy_src` among its usages; `mip` picks a smaller level. Any format
+    // but depth and stencil.
+    Device.read_texture := proc(self: Self, s: std.Stream, texture: Texture, out: *mut []T, mip: u32 = 0) -> Result(Error) {
+        return readback.read_texture(self, s, texture, std.mem.mut_bytes_of(out), mip);
+    };
+}
 
 // Bytes, rows and size of a format's texel blocks (1 x 1 texels except
 // compressed formats; `bytes` 0 for depth and stencil).
@@ -1757,7 +1779,7 @@ ShaderPart := struct { name: *str, wgsl: *str };
 //       gpu.ShaderPart{ .name = "shaders/lighting.wgsl"&, .wgsl = LIGHTING& },
 //   ]&);
 Device.shader_parts := proc(self: Self, label: *str, parts: *[]ShaderPart) -> ShaderModule {
-    return shader_of(self.allocator(), self.raw, label, parts);
+    return shader_of(self.memory(), self.raw, label, parts);
 };
 
 // The same with only a device's handle, for the threads that make pipelines
@@ -1973,7 +1995,7 @@ ShaderSource := struct {
     offsets: [*]u64,                     // and its first byte
     block: *mut []u8,
     a: std.mem.Allocator,
-    error: *mut []u8 = std.mem.empty(u8),  // the desktop's: its message line, once there is one
+    error: std.String = .{ },            // the desktop's: its message line, once there is one
 };
 
 // A shader's error as the desktop's backend reads it from wgpu's text,
@@ -2033,9 +2055,7 @@ ShaderSource.new := proc(a: std.mem.Allocator, label: *str, parts: *[]ShaderPart
 // Frees the record and its message. Internal.
 ShaderSource.free := proc(this: *mut Self) {
     a := this*.a;
-    if this*.error.len > 0 {
-        a.free(this*.error);
-    }
+    this*.error mut&.drop(a);
     a.free(this*.block);
 };
 
@@ -2087,10 +2107,8 @@ ShaderSource.keep_error := proc(this: *mut Self, wgsl: *str, m: WholeMessage) {
         _ = line mut&.append_char(a, ' ' if c == '\t' or c == '\n' else c);
     }
     _ = line mut&.append(a, "\n"&);
-    if this*.error.len > 0 {
-        a.free(this*.error);
-    }
-    this*.error = line.text.bytes_unchecked();
+    this*.error mut&.drop(a);
+    this*.error = line;
     // printed: `gpu: shaders/a.wgsl:12:5: error: ...`, the line, the marks
     if m.line == 0 {
         eprintln(f"gpu: {this*.label}: error: {text.text}");
@@ -2138,7 +2156,12 @@ ShaderSource.messages := proc(this: *Self, lines: *mut []u8, a: std.mem.Allocato
         }
         return ShaderMessages{ };
     }
-    items := a.alloc(ShaderMessage, count).ok orelse std.panic("gpu: no memory for a shader's messages");
+    made := a.alloc(ShaderMessage, count);
+    if made == .err {
+        a.free(lines);
+        return .out_of_memory;
+    }
+    items := made.ok;
     n: usize = 0;
     rest := (*str).from(lines);
     while rest.len > 0 and n < count {
@@ -2331,7 +2354,7 @@ BindGroup := struct { raw: impl.BindGroup };
 
 // A group with something at every binding of `layout`.
 Device.bind_group := proc(self: Self, label: *str, layout: BindGroupLayout, entries: *[]BindGroupEntry) -> BindGroup {
-    return .{ .raw = impl.device_bind_group(self.allocator(), self.raw, label, layout.raw, entries) };
+    return .{ .raw = impl.device_bind_group(self.memory(), self.raw, label, layout.raw, entries) };
 };
 
 BindGroup.drop := proc(self: Self) {
@@ -3384,6 +3407,21 @@ Surface.output := proc(self: Self, device: Device, options: OutputOptions = .{ }
     return impl.surface_output(self.raw, device.raw, options);
 };
 
+// `output`'s numbers for a window whose pictures stay of `format`, wherever it
+// is moved and however its screen is set: one of 16-bit floats shows the right
+// colours on an ordinary screen too, with a `headroom` of 1.
+Surface.display := proc(self: Self, device: Device, format: TextureFormat, options: OutputOptions = .{ }) -> Display {
+    return impl.surface_display(self.raw, device.raw, format, options);
+};
+
+// A number that changes when `output` and `display` may give something else:
+// one for each screen the window can be on, and on a Mac for how bright that
+// goes now. It is there to be asked for each frame, which `display` is too slow
+// for. (Always 0 on Linux and in a page, which don't say.)
+Surface.screen := proc(self: Self) -> u64 {
+    return impl.surface_screen(self.raw);
+};
+
 // Whether the window can show pictures of `format`: `.rgb10a2unorm`, for one,
 // whose shades are four times finer (most desktops have it, no page does).
 Surface.can_show := proc(self: Self, device: Device, format: TextureFormat) -> bool {
@@ -3482,7 +3520,7 @@ Timer.new := proc(device: Device, options: TimerOptions = .{ }) -> ?Self {
     if frames == 0 or spans == 0 or frames * spans > 2048 {
         panic(f"gpu: a timer of {frames} frames of {spans} spans: `frames * spans` goes from 1 to 2048");
     }
-    a := device.allocator();
+    a := device.memory();
     stamps := spans * 2;
     stride := (stamps + 31) / 32 * 32;           // (where WebGPU can resolve to)
     all := a.alloc(TimerFrame, frames).ok orelse panic("gpu: no memory for a timer");

@@ -1,0 +1,93 @@
+// The memory gpu keeps on the program's side: what `encoder.upload` wrote,
+// shaders' names and errors, a `Timer`'s times, the parts of a pipeline made
+// in the background. It comes from `DeviceOptions.allocator`.
+//
+// Most calls that need some give no `Result`, as WebGPU's give none: the
+// device tells of errors by itself (`Device.errors`). So does this. When the
+// program's allocator has no more, the block comes from the system's
+// instead, the device has an `.out_of_memory` error, which an error scope
+// catches, and the frame goes on. Only when the system has none either does
+// the program stop.
+std := import("std.nox");
+using std.prelude;
+gpu := import("gpu.nox");
+
+export { Memory }
+
+Allocator := std.mem.Allocator;
+
+// A device's. It stays until the device is dropped and the last block is
+// back: a shader module may be dropped after its device, and a pipeline
+// still be made in the background.
+Memory := struct {
+    own: Allocator,                      // the program's (`DeviceOptions.allocator`)
+    both: std.heap.FallbackAllocator,    // and the system's
+    device: gpu.backend.Device,          // whose errors these are,
+    dropped: std.atomic.Value(bool) = .{ .raw = false },    // until then
+    users: std.atomic.Value(usize) = .{ .raw = 1 },     // the device and each block
+};
+
+// A new device's.
+Memory.new := proc(own: Allocator, device: gpu.backend.Device) -> Result(std.mem.AllocError, *mut Self) {
+    this := try own.create(Self);
+    this* = .{
+        .own = own,
+        .both = std.heap.FallbackAllocator.new(own, std.heap.allocator),
+        .device = device,
+    };
+    return this;
+};
+
+// The device is dropped.
+Memory.drop := proc(this: *mut Self) {
+    this*.dropped mut&.store(true, .release);
+    this.less();
+};
+
+// What gpu takes its blocks with. (Several threads may at once, if they may
+// with the program's.)
+Memory.allocator := proc(this: *mut Self) -> Allocator {
+    return .{ .ctx = usize.from(this), .vtable = CALLS& };
+};
+
+CALLS := std.mem.AllocatorVTable{ .alloc = alloc&, .resize = resize&, .free = free& };
+
+alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    this := (*mut Memory).from(ctx);
+    both := this*.both mut&.allocator();
+    before := this*.both mut&.fell_back();
+    p := both.vtable*.alloc*(both.ctx, len, alignment)? orelse return null;
+    _ = this*.users mut&.fetch_add(1, .relaxed);
+    this.tell(before);
+    return p;
+};
+
+resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    this := (*mut Memory).from(ctx);
+    both := this*.both mut&.allocator();
+    before := this*.both mut&.fell_back();
+    p := both.vtable*.resize*(both.ctx, memory, alignment, new_len)? orelse return null;
+    this.tell(before);
+    return p;
+};
+
+free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    this := (*mut Memory).from(ctx);
+    both := this*.both mut&.allocator();
+    both.vtable*.free*(both.ctx, memory, alignment);
+    this.less();
+};
+
+// The device's error, if the system's memory was asked since `before`.
+Memory.tell := proc(this: *mut Self, before: usize) {
+    if !this*.dropped&.load(.acquire) and this*.both mut&.fell_back() != before {
+        gpu.backend.device_out_of_memory(this*.device, "the device's allocator is out of memory: gpu goes on with the system's"&);
+    }
+};
+
+// One user less; the last one frees this.
+Memory.less := proc(this: *mut Self) {
+    if this*.users mut&.fetch_sub(1, .acq_rel) == 1 {
+        this*.own.destroy(this);
+    }
+};

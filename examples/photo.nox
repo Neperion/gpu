@@ -93,7 +93,7 @@ draw_over := proc(s: std.Stream, pic: *mut image.Image, reach: i32) -> Result(gp
     pass.run(inker, group, (size.width + 7) / 8, (size.height + 7) / 8);
     pass.end();
     device.queue.submit([encoder.finish()]&);
-    return device.read_texture(s, drawing, std.mem.mut_bytes_of(pic*.pixels));
+    return device.read_texture(s, drawing, pic*.pixels);
 };
 
 main := proc() -> i32 {

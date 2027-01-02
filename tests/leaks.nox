@@ -1,7 +1,8 @@
 // Nothing stays behind: everything gpu makes is made and dropped over and
 // over, and wgpu must hold as many objects of each kind after as before
-// (`instance.report()`, so the desktop only). The message about `wrong` is
-// one of a mistake made on purpose.
+// (`instance.report()`, so the desktop only). The messages about `wrong` are
+// of a mistake made on purpose. Then the same with too little memory: with
+// none, with room for one block, for two, ... until there is enough.
 std := import("std.nox");
 using std.prelude;
 gpu := import("../gpu.nox");
@@ -125,6 +126,10 @@ round := proc(s: std.Stream, a: std.mem.Allocator, device: gpu.Device, mipmaps: 
     device.queue.submit([encoder.finish()]&);
     out: [SIZE]u32 = undefined;
     try device.read(s, numbers, 0, out mut&);
+    if out[0] != 1 {
+        eprintln(f"the kernels gave {out[0]}");
+        std.os.exit(1);
+    }
     if (try device.kernel_fault(s)) != null {
         eprintln("a check failed in the kernel");
         std.os.exit(1);
@@ -139,6 +144,67 @@ round := proc(s: std.Stream, a: std.mem.Allocator, device: gpu.Device, mipmaps: 
         _ = timer mut&.span("round"&);
     }
     return .ok;
+};
+
+// What an encoder uploads arrives. (Not part of `round`: a debug build keeps
+// the handles of its buffers for a while.)
+sent := proc(s: std.Stream, device: gpu.Device) -> Result(gpu.Error) {
+    numbers := device.buffer(u32, .{ .len = SIZE });
+    defer numbers.drop();
+    encoder := device.encoder();
+    for i: u32 in 0..SIZE {
+        encoder.write(numbers, usize.from(i), [i * i]&);
+    }
+    device.queue.submit([encoder.finish()]&);
+    out: [SIZE]u32 = undefined;
+    try device.read(s, numbers, 0, out mut&);
+    for n: in out&, i: u32 in 0.. {
+        if n* != i * i {
+            eprintln(f"{i * i} was uploaded, and {n*} arrived");
+            std.os.exit(1);
+        }
+    }
+    return .ok;
+};
+
+// A device whose allocator gives `blocks` blocks and no more. Everything
+// works as with enough, and the device says that it ran out: whether it did.
+short := proc(s: std.Stream, adapter: gpu.Adapter, blocks: usize) -> Result(gpu.Error, bool) {
+    checked := std.heap.DebugAllocator.new(std.heap.allocator);
+    some := std.heap.FailingAllocator.new(checked mut&.allocator(), blocks);
+    ran_out := false;
+    switch adapter.device(s, .{ .allocator = some mut&.allocator() }) {
+        .ok => device: do {
+            mipmaps := gpu.Mipmaps.new(device);
+            message: [512]u8 = undefined;
+            device.push_error_scope(.out_of_memory);
+            try round(s, std.heap.allocator, device, mipmaps mut&);
+            try sent(s, device);
+            ran_out = (try device.pop_error_scope(s, message mut&[..])) != null or device.errors() > 1;
+            // (a module may be dropped after its device)
+            last := device.shader("last"&, WGSL&);
+            mipmaps mut&.drop();
+            try device.queue.done(s);
+            device.drop();
+            last.drop();
+        }
+        .err => e: do {
+            if e != .out_of_memory {
+                return e;
+            }
+            ran_out = true;
+        }
+    }
+    // (the pipeline given up on is still made, with memory of the device's)
+    for _ in 0..200 {
+        if checked&.live_count() == 0 { break }
+        _ = s.sleep(10_000_000);
+    }
+    if checked mut&.drop() != 0 {
+        eprintln(f"with room for {blocks} blocks, some of the program's memory was left behind");
+        std.os.exit(1);
+    }
+    return ran_out;
 };
 
 // What wgpu holds once nothing changes any more: a pipeline that was given up
@@ -191,5 +257,9 @@ main := proc() -> Result(gpu.Error) {
         std.os.exit(1);
     }
     println(f"nothing left behind after {ROUNDS} rounds");
+
+    blocks: usize = 0;
+    while try short(s, adapter, blocks) { blocks += 1 }
+    println(f"the same with room for 0 to {blocks} blocks of the program's memory");
     return .ok;
 };

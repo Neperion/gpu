@@ -414,7 +414,7 @@ main := proc() -> Result(Wrong) {
     to := device.texture(.{ .size = size, .format = .rgba8unorm, .usage = .{ .storage_binding = true, .copy_src = true } });
     defer to.drop();
     device.kernel(grey).run((from.view(), to.view()), photo.width, photo.height);
-    try device.read_texture(s, to, std.mem.mut_bytes_of(photo.pixels));
+    try device.read_texture(s, to, photo.pixels);
 
     png := try image.png.encode(a, photo&);
     defer a.free(png);
@@ -490,7 +490,7 @@ main := proc() -> Result(Wrong) {
     a := std.heap.allocator;
     out := try image.Image.new(a, SIZE, SIZE);
     defer out mut&.drop(a);
-    try device.read_texture(s, picture, std.mem.mut_bytes_of(out.pixels));
+    try device.read_texture(s, picture, out.pixels);
     png := try image.png.encode(a, out&);
     defer a.free(png);
     try std.fs.write_file(s, "star.png"&, png);
@@ -668,7 +668,7 @@ main := proc() -> Result(Wrong) {
     all := mover.bind((balls, world));
     defer all.drop();
     round := screen&.drawing(place, shade, .{
-        .targets = [gpu.ColorTarget{ .format = screen.format, .blend = gpu.BlendState.alpha_blending() }]&,
+        .targets = [gpu.ColorTarget{ .format = screen.output.format, .blend = gpu.BlendState.alpha_blending() }]&,
         .steps = [gpu.VertexStepMode{ .vertex }, .instance]&,
     });
     defer round.drop();
@@ -865,6 +865,68 @@ main := proc() -> Result(Wrong) {
             pass := frame.render_pass(.{ .r = 0.08, .g = 0.09, .b = 0.1 });
             pass.use(line, groups, ());
             pass.draw(COUNT * 2);
+            pass.end();
+            frame.show();
+        }
+    }
+};
+```
+
+### Brighter than white
+
+A sun with its glow, as bright as the screen goes. On an HDR screen it
+outshines a white page beside it, on any other it is a white sun, and the
+program is the same. `display*.color(light)` turns amounts of light, 1 being
+white, into the numbers that this window takes.
+
+```nox
+std := import("std.nox");
+using std.prelude;
+gpu := import("gpu");
+media := import("media");
+vec := std.math.vec;
+
+// One triangle, which covers the window.
+place := proc.vertex(ids: gpu.VertexIds) -> gpu.Position {
+    return .{ .x = 3 if ids.vertex == 1 else -1, .y = 3 if ids.vertex == 2 else -1 };
+};
+
+shade := proc.fragment(display: *gpu.Display, size: *Vec(2, f32), at: gpu.Position) -> Vec(4, f32) {
+    away := Vec(2, f32).from([at.x, at.y]) - size* * 0.5;
+    distance := vec.length(away) / size*.y;
+    glow: Vec(3, f32) = [0.02, 0.012, 0.005];
+    light := glow / (0.02 + distance * distance);
+    if distance < 0.1 {
+        light = Vec(3, f32).splat(display*.headroom);    // (1 without HDR)
+    }
+    return display*.color(vec.min(light, Vec(3, f32).splat(display*.headroom)));
+};
+
+Wrong := union { window: media.MediaError, gpu: gpu.Error };
+
+main := proc() -> Result(Wrong) {
+    win := try media.Window.open(.{ .title = "Sun"&, .size = [640, 480], .scaled = true });
+    defer win mut&.close();
+    screen := try gpu.Screen.open(std.Stream.blocking(), win&.handle(), win&.size(), .{ .output = .{ .hdr = true } });
+    defer screen mut&.drop();
+    println(f"HDR: {screen.output.hdr}, {screen.output.display.headroom#.1} times as bright as white");
+    size := screen.device.buffer(Vec(2, f32), .{ .len = 1 });
+    defer size.drop();
+    sun := screen&.drawing(place, shade);
+    defer sun.drop();
+    groups := sun.bind((), (screen.display, size));      // (`screen.display` follows the window to other screens)
+    defer groups.drop();
+
+    events: [64]media.Event = undefined;
+    while true {
+        for e: in win mut&.wait(events mut&[..]) {
+            if e* == .quit { return .ok }
+        }
+        if (try screen mut&.frame(win&.size()))? => frame: {
+            screen.device.queue.write(size, 0, [Vec(2, f32).from([f32.from(frame.size[0]), f32.from(frame.size[1])])]&);
+            pass := frame.render_pass();
+            pass.use(sun, groups, ());
+            pass.draw(3);
             pass.end();
             frame.show();
         }

@@ -6,6 +6,7 @@ std := import("std.nox");
 using std.prelude;
 builtin := import("builtin");
 gpu := import("gpu.nox");
+Memory := import("memory.nox").Memory;
 
 export {
     Block,
@@ -121,7 +122,8 @@ Spent := struct { buffer: gpu.Buffer(u8), turn: u64 };
 
 // A device's memory for uploads that no encoder has at the moment.
 Pool := struct {
-    a: std.mem.Allocator,                // the device's (`Device.allocator`)
+    memory: *mut Memory,                 // of the device's allocator,
+    a: std.mem.Allocator,                // and what takes blocks of it (`Device.memory`)
     device: gpu.Device = undefined,
     lock: std.atomic.SpinLock = .{ },
     free: List(Chunk) = .{ },
@@ -137,9 +139,15 @@ Pool := struct {
 NO_MEMORY := "gpu: no memory for uploads";
 
 // A new device's; `Adapter.device` says whose.
-Pool.new := proc(a: std.mem.Allocator) -> *mut Self {
-    this := a.create(Self).ok orelse std.panic(NO_MEMORY);
-    this* = .{ .a = a };
+Pool.new := proc(own: std.mem.Allocator, device: gpu.backend.Device) -> Result(std.mem.AllocError, *mut Self) {
+    memory := try Memory.new(own, device);
+    made := own.create(Self);
+    if made == .err {
+        memory.drop();
+        return .out_of_memory;
+    }
+    this := made.ok;
+    this* = .{ .memory = memory, .a = memory.allocator() };
     return this;
 };
 
@@ -158,7 +166,9 @@ Pool.drop := proc(this: *mut Self) {
         u*.chunks mut&.drop(a);
         a.destroy(u);
     }
-    a.destroy(this);
+    memory := this*.memory;
+    memory*.own.destroy(this);
+    memory.drop();
 };
 
 // Only one thread at a time from here to `leave`.

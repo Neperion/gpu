@@ -1,7 +1,7 @@
 // Errors a program acts on: a shader of two parts whose error names the
 // second part and its line; error scopes catching a bad buffer, nesting,
-// and finding nothing; debug groups and markers; what the adapter says
-// of itself; and a device destroyed on purpose, which `lost` reports.
+// and finding nothing; an allocator with no more memory; debug groups and
+// markers; what the adapter says of itself; and a device destroyed on purpose, which `lost` reports.
 std := import("std.nox");
 using std.prelude;
 gpu := import("../gpu.nox");
@@ -93,6 +93,32 @@ main := proc() -> Result(gpu.Error) {
     ok.drop();
     if try device.pop_error_scope(s, text mut&[..]) != null or try device.pop_error_scope(s, text mut&[..]) != null {
         return fail("a scope caught an error where there was none"&);
+    }
+
+    // a device whose memory is used up works on with the system's, and says so
+    room: [600]u8 = undefined;
+    small := std.heap.FixedBufferAllocator.new(room mut&);
+    tight := try gpu.Device.open(s, .{ .device = .{ .allocator = small mut&.allocator() } });
+    defer tight.drop();
+    tight.push_error_scope(.out_of_memory);
+    lights: [4]gpu.ShaderModule = undefined;
+    for l: in lights mut& {
+        l* = tight.shader("the lights of a scene, by day and by night"&, COMMON&);
+    }
+    for l: in lights& {
+        l*.drop();
+    }
+    short := try tight.pop_error_scope(s, text mut&[..]);
+    if short? => e: {
+        println(f"caught: {e.kind.tag_name()}: {e.message}");
+        if e.kind != .out_of_memory {
+            return fail("the error's kind"&);
+        }
+    } else {
+        return fail("the device had memory left"&);
+    }
+    if tight.errors() != 0 {
+        return fail("the scope's errors were counted"&);
     }
 
     // debug groups and markers

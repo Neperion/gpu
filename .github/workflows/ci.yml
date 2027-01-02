@@ -133,7 +133,7 @@ jobs:
           export PATH="$CHROMEWEBDRIVER:$GECKOWEBDRIVER:$PATH"
           node tests/page/browser.mjs chrome /tmp/pages/nox.js /tmp/pages/*.wasm
           # (an HDR screen, as far as Chrome knows)
-          CHROME_ARGS=--force-color-profile=hdr10 node tests/page/browser.mjs chrome /tmp/pages/nox.js /tmp/pages/window.wasm > /tmp/hdr.txt || { cat /tmp/hdr.txt; exit 1; }
+          CHROME_ARGS=--force-color-profile=hdr10 node tests/page/browser.mjs chrome /tmp/pages/nox.js /tmp/pages/window.wasm /tmp/pages/screen.wasm > /tmp/hdr.txt || { cat /tmp/hdr.txt; exit 1; }
           grep "HDR: true" /tmp/hdr.txt
           node tests/page/browser.mjs firefox /tmp/pages/nox.js /tmp/pages/*.wasm
       - uses: actions/upload-artifact@v4   # for Safari, below

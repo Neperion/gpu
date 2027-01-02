@@ -575,6 +575,45 @@ if (try screen mut&.frame(win&.size()))? => frame: {
   `Instance.new`, `instance.adapter` and `adapter.device` take: `.device =
   .{ .features = ... }`.
 
+**Colours brighter than white**, on an HDR screen: open the window with
+`.output = .{ .hdr = true }`, and let the shader write its colours through
+`screen.display`. The same program draws in an ordinary window too:
+
+```nox
+screen := try gpu.Screen.open(s, win&.handle(), win&.size(), .{ .output = .{ .hdr = true } });
+sun := screen&.drawing(place, shade);
+groups := sun.bind((), (screen.display, glow));
+
+shade := proc.fragment(display: *gpu.Display, glow: *Vec(3, f32)) -> Vec(4, f32) {
+    // amounts of light, 1 as bright as white; `headroom` is how far above that the screen goes
+    light := vec.min(glow*, Vec(3, f32).splat(display*.headroom));
+    return display*.color(light);
+};
+```
+
+- Each system takes such colours in its own way: a desktop window of 16-bit
+  floats wants amounts of light, a page's canvas sRGB's numbers going on
+  above 1, and on Windows white is not 1 but what the user has set
+  ("SDR content brightness"). `Display.color` knows them all; without HDR it
+  is the usual sRGB. In WGSL, `white`, `headroom` and `encoded` are three
+  numbers to do it with.
+- `screen.output.hdr` is true where the window can and its screen is
+  switched to HDR: on Windows (Direct3D 12 and Vulkan), macOS and in Chrome.
+  On Linux it is true wherever the desktop takes HDR windows (Vulkan on
+  Wayland), as nobody says how the screen is set, and the desktop then cuts
+  off what the screen hasn't got. Firefox and Safari don't show HDR canvases
+  yet.
+- The window's format is chosen once, so that pipelines go on fitting it.
+  `screen.display` follows the window to other screens: colours stay right on
+  an ordinary one, with a `headroom` of 1. A window that opened on an ordinary
+  screen stays an ordinary one until its `Screen` is opened again.
+- Linux and pages don't say how bright the screen goes: `.headroom` in
+  `.output` is what is taken there (4).
+- `render_pass`'s colour is in sRGB's numbers in every window.
+- Without HDR, `.format = .rgb10a2unorm` has finer shades than 8 bits at the
+  same cost. It is a wish, as `.present` is: `screen.output.format` says what
+  the window has.
+
 What it does can be written out too, for several windows on one device or
 a frame unlike this one:
 
@@ -615,39 +654,20 @@ the same way (`surface.alpha_mode`).
 surface.configure(device, .{ .format = format, .width = size[0], .height = size[1], .present = .immediate });
 ```
 
-**Colours brighter than white**, on an HDR screen: ask for them, and let the
-shader write its colours through the output's `display`. The same program
-draws in an ordinary window too:
+Without a `Screen`, `surface.output(device, .{ .hdr = true })` gives the
+format for colours brighter than white, and the `gpu.Display` for the
+shaders:
 
 ```nox
 out := surface.output(device, .{ .hdr = true });       // 16-bit floats where the screen is HDR, else the ordinary format
-display := device.buffer_with("display"&, .{ .storage = true }, [out.display]&);
+display := device.buffer_with("display"&, .{ .storage = true, .copy_dst = true }, [out.display]&);
 surface.configure(device, .{ .format = out.format, .width = size[0], .height = size[1] });
-
-shade := proc.fragment(display: *gpu.Display, glow: *Vec(3, f32)) -> Vec(4, f32) {
-    // amounts of light, 1 as bright as white; `headroom` is how far above that the screen goes
-    light := vec.min(glow*, Vec(3, f32).splat(display*.headroom));
-    return display*.color(light);
-};
+// each frame:
+if surface.screen() != on { // another screen, or another brightness: `display` takes up to a few milliseconds
+    on = surface.screen();
+    device.queue.write(display, 0, [surface.display(device, out.format)]&);
+}
 ```
-
-- Each system takes such colours in its own way: a desktop window of 16-bit
-  floats wants amounts of light, a page's canvas sRGB's numbers going on
-  above 1, and on Windows white is not 1 but what the user has set
-  ("SDR content brightness"). `Display.color` knows them all; without HDR it
-  is the usual sRGB. In WGSL, `white`, `headroom` and `encoded` are three
-  numbers to do it with.
-- `out.hdr` is true where the window can and its screen is switched to HDR:
-  on Windows (Direct3D 12 and Vulkan), macOS and in Chrome. On Linux it is
-  true wherever the desktop takes HDR windows (Vulkan on Wayland), as nobody
-  says how the screen is set, and the desktop then cuts off what the screen
-  hasn't got. Firefox and Safari don't show HDR canvases yet.
-- `headroom` changes with the screen's brightness, and the format when a
-  window moves to another screen: ask `output` again then (it takes a few
-  milliseconds at most). Linux and pages don't say how bright the screen
-  goes: `.headroom` in the options is what is taken there (4).
-- Without HDR, `.rgb10a2unorm` has finer shades than 8 bits at the same cost:
-  `surface.can_show(device, .rgb10a2unorm)`.
 
 What a window can't do at all (another format, a size beyond the device's) is
 an error like others: printed, counted in `device.errors()`, and
@@ -704,6 +724,13 @@ if try device.pop_error_scope(s, text mut&[..]) => e: {
 it is lost (`.unknown`: the driver reset the GPU, the system slept, ...;
 `.destroyed`: the program called `device.destroy()`). A lost device does
 nothing: ask for an adapter and a device again, and make everything again.
+
+What gpu keeps in the program's memory (what `upload` wrote, shaders'
+names, the parts of a pipeline made in the background) comes from
+`DeviceOptions.allocator`. When that has no more, gpu takes the system's
+memory, and the device has an `.out_of_memory` error like those of the GPU's
+memory: a scope catches it, `errors()` counts it, and the frame goes on. Calls
+that give a `Result` return `.out_of_memory`.
 
 For graphics debuggers (RenderDoc, PIX, Xcode, a browser's tools),
 encoders and passes have `push_debug_group(label)`, `pop_debug_group()`
@@ -1104,7 +1131,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/open.nox` | a device in one call, and kernels run by themselves over a list, a box and a picture |
 | `tests/told.nox` | checks that fail in a kernel and a vertex shader, told of without being asked about (desktop) |
 | `tests/everyday.nox` | the programs of `docs/everyday.md`, built and run as a program of yours (it runs `nox`; without a screen those with a window are only built) |
-| `tests/leaks.nox` | everything made and dropped over and over: wgpu holds as many objects after as before (desktop) |
+| `tests/leaks.nox` | everything made and dropped over and over: wgpu holds as many objects after as before; the same with room for no block of the program's memory, for one, for two, until there is enough (desktop) |
 | `tests/refused.nox` | programs that must not compile, one for each way to mix up what buffers hold (`tests/refused/`), and what the compiler says of them (it runs `nox`) |
 | `tests/kernels.nox` | kernels in Nox that do on the GPU what the same procedures do on the CPU (integers, structs, unions, optionals, slices, floats, vectors, matrices, `try`, `defer`, labels), workgroup memory, atomics, and each kind of failed check reported |
 | `tests/kernel_cases.nox` | what goes wrong easily between Nox and WGSL, each on the GPU and on the CPU (`tests/kernels/`): the order things are worked out in, std.math, memory of an invocation and of a workgroup, uniform buffers, pointers in structs, WGSL of the program's own |
@@ -1114,7 +1141,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/shaders.nox` | vertex and fragment shaders in Nox: every kind of value from vertex buffers and on to the pixel, textures sampled without a level and in a vertex shader, two colors and a depth as results, discarded pixels, front and back, samples, a render bundle, and the checks of both reported |
 | `tests/render.nox` | a textured quad and a blended triangle with a depth buffer, the picture read back and checked |
 | `tests/timer.nox` | two timed compute passes over ten frames |
-| `tests/screen.nox` | `gpu.Screen` in a hidden window or a page's canvas: depth, samples, two passes, other sizes, a minimized window, a lost device and another screen after it (skipped where no window can be made) |
+| `tests/screen.nox` | `gpu.Screen` in a hidden window or a page's canvas: depth, samples, two passes, 16-bit floats and HDR, other sizes, a minimized window, a lost device and another screen after it (skipped where no window can be made) |
 | `tests/window.nox` | a hidden window or a page's canvas: frames in every present mode, alpha mode and format that it has, and in the nearest where it hasn't; HDR; what it can't do is an error; the colours of `Display` on the GPU against the processor's; `-- vulkan`, `-- gl` or another (skipped where no window can be made) |
 | `tests/pipelines.nox` | pipelines made in the background: eight at once, one polled, one abandoned, sixty pipelines and kernels for a few threads, a render pipeline, one that fails; `-- --backend NAME` |
 | `tests/layout.nox` | struct layouts checked against `tests/layout.wgsl`: at compile time where they agree, and each kind of difference found at run time |
@@ -1127,7 +1154,7 @@ they stand for (`tools/call_time.nox`, `-O fast`):
 | `tests/arrays.nox` | four textures in one binding array, each read by another invocation; two storage buffers in one; i64 and f64 sums (each where the adapter has them) |
 | `tests/external.nox` | a page's canvas (as it is and flipped) and a VideoFrame of it copied into a texture, and the frame read as an external texture by a shader in WGSL, a kernel in Nox and a fragment shader in Nox that draws it (a browser only: it needs the page's pictures from `tests/page/browser.mjs`) |
 | `tests/threads.nox` | four threads on one device, each with its own buffers, commands and read-backs through a shared pipeline, and its own error scopes (one thread's errors never land in another's); devices made and dropped on two threads at once; `-- ROUNDS` |
-| `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), debug groups, adapter info, the report, a device destroyed and reported lost |
+| `tests/errors.nox` | a shader of two parts whose error names its part and line, error scopes (caught, nested, nothing), a device whose allocator has no more, debug groups, adapter info, the report, a device destroyed and reported lost |
 
 Desktop: `nox run tests/X.nox` in gpu's folder. Without a GPU, Mesa's lavapipe
 (`VK_ICD_FILENAMES=.../lvp_icd.json`) runs them on the processor.
@@ -1159,6 +1186,7 @@ node tests/page/example.mjs NOX/lib/js/nox.js MEDIA        # examples/web, after
 - `docs/everyday.md`: a whole program for each common job.
 - `docs/design.md`: what was chosen and why, and the tests that show it.
 - `layout.nox`, `upload.nox`, `readback.nox`: struct layout checks; buffers and textures made with their data, the memory behind `encoder.upload`, mipmaps; textures read back.
+- `memory.nox`: what gpu keeps in the program's memory, and what it does when there is no more.
 - `tools/shader_time.nox`: how long shaders take to become pipelines.
 - `tools/wgsl_check.nox`: WGSL checked ahead, errors at their file and line.
 - `tools/kernel_time.nox`: four kernels in Nox timed beside the same in WGSL by hand.

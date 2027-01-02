@@ -17,8 +17,12 @@ which may break code. What does is marked **breaking** here.
   fails in a debug or safe build is printed with its line at the next
   `device.read`, `read_texture` or frame of a `gpu.Screen`. Before, only a
   program that asked `device.kernel_fault` heard of it.
-- [Everyday tasks](docs/everyday.md): twelve programs to copy, built and run
+- [Everyday tasks](docs/everyday.md): thirteen programs to copy, built and run
   by the tests.
+- **A computer without a graphics card, or without a driver for it, is an
+  error**: on Linux, asking for a window's surface there ended the program.
+  In a page without WebGPU, the canvas stays free, so that the program can
+  draw in it another way.
 - `timer.flush` alone is enough: without a `collect` before it, it gave no
   times.
 - `device.read_texture(s, texture, out)` reads a texture back in one call.
@@ -53,11 +57,16 @@ which may break code. What does is marked **breaking** here.
 - **HDR windows**: `surface.output(device, .{ .hdr = true })` gives the format
   for colours brighter than white where the screen has them, and
   `gpu.Display`, with which one shader writes the right colours in every
-  window. The README's "Windows" has them.
+  window. In a `gpu.Screen` it is the option `.output = .{ .hdr = true }`,
+  and `screen.display` is the buffer to bind, which follows the window to
+  other screens. The README's "Windows" has them.
 - On a Mac, a window's colours are sRGB's. They were the screen's own, too
   strong on nearly every one.
 - `DeviceOptions.allocator` is where gpu takes the memory that it keeps for
-  a device: uploads, shaders' names and errors, a `Timer`'s times.
+  a device: uploads, shaders' names and errors, a `Timer`'s times. When it
+  has no more, the device has an `.out_of_memory` error and the frame goes
+  on with the system's memory: the program stopped before. `gpu.Error` has
+  `.out_of_memory` for the calls that give a `Result`.
 - `set_vertex_buffer`, `set_index_buffer`, `draw_indirect` and
   `BindGroupEntry.buffer` take a range of a buffer too.
 - `backends/` holds the desktop's and the page's halves (`native.nox` and
@@ -72,3 +81,6 @@ which may break code. What does is marked **breaking** here.
   checks that nothing gpu makes is left behind.
 - The README starts with a whole program, which the tests build and run,
   and lists gpu's limits.
+- A name that people know from WebGPU, wgpu, OpenGL, Vulkan, Metal or CUDA is
+  answered with how gpu does it: the error for `device.createBuffer(...)` says
+  "it is `device.buffer(f32, .{ .len = 1000 })`" (`guesses.nox`, 450 words).
