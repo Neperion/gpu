@@ -142,6 +142,7 @@ export class Gpu {
         this.program = null;
         this.frame = null;              // the canvas of drawVideo, once needed
         this.extended = null;           // whether canvases show more than white (see shows_hdr), once asked
+        this.floats = null;             // whether canvases take 16-bit floats (see takes_floats), once asked
     }
 
     // After the glue's `load`: the program, whose memory gets the answers
@@ -455,9 +456,12 @@ export class Gpu {
                 },
                 preferred_format: (name) => give(gpu.getPreferredCanvasFormat(), name),
                 configure(surface, config, width, height) {
+                    // (the canvas keeps the size it had: Firefox 165 reports
+                    // an error for a configured one that shrinks to nothing)
+                    surface.empty = width === 0 || height === 0;
+                    if (surface.empty) return;
                     if (surface.canvas.width !== width) surface.canvas.width = width;
                     if (surface.canvas.height !== height) surface.canvas.height = height;
-                    if (width === 0 || height === 0) return;
                     // (16-bit floats are for colours brighter than white; a
                     // browser that can't show them leaves toneMapping out)
                     config.toneMapping = { mode: config.format === "rgba16float" ? "extended" : "standard" };
@@ -470,7 +474,22 @@ export class Gpu {
                         self.log(`gpu: Surface.configure: ${e.message ?? e}`);
                     }
                 },
-                has_size: (surface) => surface.canvas.width > 0 && surface.canvas.height > 0,
+                has_size: (surface) => !surface.empty && surface.canvas.width > 0 && surface.canvas.height > 0,
+                // Whether a canvas can have 16-bit floats, which no property
+                // says: a tiny one tries (Firefox 165 can't).
+                takes_floats(device) {
+                    if (self.floats === null) {
+                        try {
+                            const context = new OffscreenCanvas(1, 1).getContext("webgpu");
+                            context.configure({ device, format: "rgba16float" });
+                            context.unconfigure();
+                            self.floats = true;
+                        } catch {
+                            self.floats = false;
+                        }
+                    }
+                    return self.floats;
+                },
                 // Whether a canvas shows colours brighter than white: the
                 // screen can, and the browser takes the mode for it, which it
                 // says of a canvas that has it (Chrome; not Firefox 165 or

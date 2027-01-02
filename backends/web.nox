@@ -539,6 +539,7 @@ extern "gpu" preferred_format: proc(name: js.Bytes) -> u32;
 extern "gpu" configure: proc(surface: Object, config: GPUCanvasConfiguration, width: u32, height: u32);
 extern "gpu" has_size: proc(surface: Object) -> bool;
 extern "gpu" shows_hdr: proc(device: Object) -> bool;
+extern "gpu" takes_floats: proc(device: Object) -> bool;
 extern "gpu" current_texture: proc(surface: Object) -> ?Object;
 
 // ------------------------------------------------------------ lists and names
@@ -1710,9 +1711,9 @@ surface_output := proc(s: Surface, d: Device, options: gpu.OutputOptions) -> gpu
     return .{ .format = surface_format(s, d), .hdr = false, .display = .{ } };
 };
 
-// WebGPU's "supported context formats"
+// WebGPU's "supported context formats", of which a browser may lack the last
 surface_can_show := proc(s: Surface, d: Device, format: gpu.TextureFormat) -> bool {
-    return format == .bgra8unorm or format == .rgba8unorm or format == .rgba16float;
+    return format == .bgra8unorm or format == .rgba8unorm or (format == .rgba16float and takes_floats(d));
 };
 
 surface_present_mode := proc(s: Surface, d: Device, wanted: gpu.PresentMode) -> gpu.PresentMode {
